@@ -254,7 +254,7 @@ func TestPlaceholderSerialAndUnverifiedMACAreNotIdentity(t *testing.T) {
 	repo, _ := setup(t)
 	for i, serial := range []string{"N/A", "0", "AAAAAAA", "unknown"} {
 		obs := core(i, "192.0.2."+strconv.Itoa(100+i), serial, "")
-		obs.ChassisID = "fc:9d:05:1a:b5:41"
+		obs.ChassisID = "02:9d:05:1a:b5:41" // synthetic, locally administered
 		obs.ChassisVerified = false
 		if keys := obs.StrongKeys(); len(keys) != 0 {
 			t.Fatalf("serial %q produced strong keys %v", serial, keys)

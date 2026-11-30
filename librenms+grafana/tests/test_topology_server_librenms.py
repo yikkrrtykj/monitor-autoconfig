@@ -126,7 +126,7 @@ def test_librenms_arp_normalizes_only_configured_servers_without_snmp(two_switch
     )
 
     assert devices["10.0.0.1"]["arp"] == {
-        "192.168.42.201": {"mac": "fc:9d:05:1a:b5:41", "vlan": 42}
+        "192.168.42.201": {"mac": "02:9d:05:1a:b5:41", "vlan": 42}
     }
     assert client.calls == [("10.0.0.1", "arp")]
 
@@ -139,7 +139,7 @@ def test_hybrid_arp_failure_walks_only_needed_l3_device(two_switches, monkeypatc
     monkeypatch.setattr(
         gte, "poll_snmp_arp",
         lambda ip, *_args: calls.append(ip) or {
-            "192.168.42.201": {"mac": "fc:9d:05:1a:b5:41", "vlan": 42}
+            "192.168.42.201": {"mac": "02:9d:05:1a:b5:41", "vlan": 42}
         },
     )
 
@@ -158,7 +158,7 @@ def test_missing_librenms_arp_falls_back_to_one_l3_walk(two_switches, monkeypatc
     monkeypatch.setattr(
         gte, "poll_snmp_arp",
         lambda ip, *_args: calls.append(ip) or {
-            "192.168.42.201": {"mac": "fc:9d:05:1a:b5:41", "vlan": 42}
+            "192.168.42.201": {"mac": "02:9d:05:1a:b5:41", "vlan": 42}
         },
     )
     gte.collect_server_arp(
@@ -193,7 +193,7 @@ def test_stale_arp_falls_back_but_unknown_timestamp_is_accepted(two_switches, mo
     monkeypatch.setattr(
         gte, "poll_snmp_arp",
         lambda ip, *_args: calls.append(ip) or {
-            "192.168.42.201": {"mac": "fc:9d:05:1a:b5:41", "vlan": 42}
+            "192.168.42.201": {"mac": "02:9d:05:1a:b5:41", "vlan": 42}
         },
     )
     gte.collect_server_arp(
@@ -223,7 +223,7 @@ def test_fdb_index_maps_port_id_and_filters_uplink_lag_down_stale(two_switches):
 
     index, status = gte.build_librenms_fdb_candidates(devices, edges, client, True)
 
-    assert index["fc:9d:05:1a:b5:41"][0]["ifindex"] == 10110
+    assert index["02:9d:05:1a:b5:41"][0]["ifindex"] == 10110
     assert index["00:11:22:aa:bb:cc"][0]["port_name"] == "Gi1/0/12"
     assert "00:aa:bb:cc:dd:ee" not in index
     assert "11:11:11:11:11:11" not in index
@@ -262,8 +262,8 @@ def test_sw45_sw46_fixtures_cover_access_move_and_filtered_rows(monkeypatch):
         "192.168.10.46": fixture("server-fdb-sw46.json")["ports_fdb"],
     })
     index, _status = gte.build_librenms_fdb_candidates(devices, edges, client, True)
-    assert index["fc:9d:05:1a:b5:41"][0]["switch_ip"] == "192.168.10.45"
-    assert index["fc:9d:05:1a:b5:41"][0]["port_name"] == "Gi1/0/10"
+    assert index["02:9d:05:1a:b5:41"][0]["switch_ip"] == "192.168.10.45"
+    assert index["02:9d:05:1a:b5:41"][0]["port_name"] == "Gi1/0/10"
     assert index["00:11:22:aa:bb:cc"][0]["switch_ip"] == "192.168.10.46"
     assert index["00:11:22:aa:bb:cc"][0]["port_name"] == "Gi1/0/20"
     # The old SW45 row is explicitly stale; the unknown-time SW46 row remains
@@ -280,7 +280,7 @@ def test_sw45_sw46_fixtures_cover_access_move_and_filtered_rows(monkeypatch):
 def test_vlan_conflict_skips_candidate_and_uses_full_fallback(two_switches, monkeypatch):
     devices, edges = two_switches
     server_ip = "192.168.42.201"
-    mac = "fc:9d:05:1a:b5:41"
+    mac = "02:9d:05:1a:b5:41"
     devices["10.0.0.1"]["arp"][server_ip] = {"mac": mac, "vlan": 42}
     monkeypatch.setattr(
         gte, "lookup_fdb_ifindex",
@@ -307,12 +307,12 @@ def test_cached_owner_is_validated_before_api_candidate(two_switches, monkeypatc
     devices, edges = two_switches
     server_ip = "192.168.42.201"
     devices["10.0.0.1"]["arp"][server_ip] = {
-        "mac": "fc:9d:05:1a:b5:41", "vlan": 42,
+        "mac": "02:9d:05:1a:b5:41", "vlan": 42,
     }
     cached = [{
         "from_ip": "10.0.0.11", "from_ifindex": 10110,
         "from_port": "Gi1/0/10", "to_ip": server_ip,
-        "source": "fdb", "server_mac": "fc:9d:05:1a:b5:41", "server_vlan": 42,
+        "source": "fdb", "server_mac": "02:9d:05:1a:b5:41", "server_vlan": 42,
     }]
     calls = []
     monkeypatch.setattr(
@@ -324,9 +324,9 @@ def test_cached_owner_is_validated_before_api_candidate(two_switches, monkeypatc
     found = gte.discover_server_edges(
         devices, edges, {server_ip: "server-1"}, "community", cached,
         source="hybrid", fdb_candidates={
-            "fc:9d:05:1a:b5:41": [{
+            "02:9d:05:1a:b5:41": [{
                 "switch_ip": "10.0.0.1", "ifindex": 2, "port_name": "Te1/0/1",
-                "mac": "fc:9d:05:1a:b5:41", "vlan": 42, "depth": 0,
+                "mac": "02:9d:05:1a:b5:41", "vlan": 42, "depth": 0,
             }]
         }, server_stats=stats,
     )
@@ -342,14 +342,14 @@ def test_api_candidate_is_exactly_validated_and_snmp_mismatch_wins(two_switches,
     devices["10.0.0.11"]["ifoper"][10112] = 1
     server_ip = "192.168.42.201"
     devices["10.0.0.1"]["arp"][server_ip] = {
-        "mac": "fc:9d:05:1a:b5:41", "vlan": 42,
+        "mac": "02:9d:05:1a:b5:41", "vlan": 42,
     }
     monkeypatch.setattr(gte, "lookup_fdb_ifindex", lambda *_args, **_kwargs: 10112)
     found = gte.discover_server_edges(
         devices, edges, {server_ip: "server-1"}, "community", source="hybrid",
-        fdb_candidates={"fc:9d:05:1a:b5:41": [{
+        fdb_candidates={"02:9d:05:1a:b5:41": [{
             "switch_ip": "10.0.0.11", "ifindex": 10110,
-            "port_name": "Gi1/0/10", "mac": "fc:9d:05:1a:b5:41",
+            "port_name": "Gi1/0/10", "mac": "02:9d:05:1a:b5:41",
             "vlan": 42, "depth": 1,
         }]},
     )
@@ -363,12 +363,12 @@ def test_server_move_uses_new_candidate_after_cached_owner_fails(two_switches, m
     devices["10.0.0.1"]["ifname"][3] = "Gi1/0/3"
     devices["10.0.0.1"]["ifoper"][3] = 1
     devices["10.0.0.1"]["arp"][server_ip] = {
-        "mac": "fc:9d:05:1a:b5:41", "vlan": 42,
+        "mac": "02:9d:05:1a:b5:41", "vlan": 42,
     }
     cached = [{
         "from_ip": "10.0.0.11", "from_port": "Gi1/0/10",
         "from_ifindex": 10110, "to_ip": server_ip, "source": "fdb",
-        "server_mac": "fc:9d:05:1a:b5:41", "server_vlan": 42,
+        "server_mac": "02:9d:05:1a:b5:41", "server_vlan": 42,
     }]
     calls = []
     monkeypatch.setattr(
@@ -379,9 +379,9 @@ def test_server_move_uses_new_candidate_after_cached_owner_fails(two_switches, m
     )
     found = gte.discover_server_edges(
         devices, edges, {server_ip: "server-1"}, "community", cached,
-        source="hybrid", fdb_candidates={"fc:9d:05:1a:b5:41": [{
+        source="hybrid", fdb_candidates={"02:9d:05:1a:b5:41": [{
             "switch_ip": "10.0.0.1", "ifindex": 3, "port_name": "Gi1/0/3",
-            "mac": "fc:9d:05:1a:b5:41", "vlan": 42, "depth": 0,
+            "mac": "02:9d:05:1a:b5:41", "vlan": 42, "depth": 0,
         }]},
     )
     assert found[0]["from_ip"] == "10.0.0.1"
@@ -394,7 +394,7 @@ def test_multiple_api_candidates_keep_only_exact_current_owner(two_switches, mon
     devices["10.0.0.1"]["ifname"][3] = "Gi1/0/3"
     devices["10.0.0.1"]["ifoper"][3] = 1
     server_ip = "192.168.42.201"
-    mac = "fc:9d:05:1a:b5:41"
+    mac = "02:9d:05:1a:b5:41"
     devices["10.0.0.1"]["arp"][server_ip] = {"mac": mac, "vlan": 42}
     monkeypatch.setattr(
         gte, "lookup_fdb_ifindex",
@@ -416,7 +416,7 @@ def test_multiple_api_candidates_keep_only_exact_current_owner(two_switches, mon
 def test_cached_mac_avoids_direct_arp_and_still_verifies_owner(two_switches, monkeypatch):
     devices, edges = two_switches
     server_ip = "192.168.42.201"
-    mac = "fc:9d:05:1a:b5:41"
+    mac = "02:9d:05:1a:b5:41"
     cached = [{
         "from_ip": "10.0.0.11", "from_port": "Gi1/0/10",
         "from_ifindex": 10110, "to_ip": server_ip, "source": "fdb",
@@ -443,7 +443,7 @@ def test_current_arp_mac_replaces_cached_mac(two_switches, monkeypatch):
     devices, edges = two_switches
     server_ip = "192.168.42.201"
     old_mac = "00:00:00:00:00:01"
-    new_mac = "fc:9d:05:1a:b5:41"
+    new_mac = "02:9d:05:1a:b5:41"
     devices["10.0.0.1"]["arp"][server_ip] = {"mac": new_mac, "vlan": 42}
     cached = [{
         "from_ip": "10.0.0.11", "from_port": "Gi1/0/10",
@@ -472,7 +472,7 @@ def test_one_fdb_api_failure_is_counted_without_aborting_other_switch(two_switch
     })
     client.failures[("10.0.0.1", "fdb")] = LibreNMSUnavailable("token=hidden")
     index, status = gte.build_librenms_fdb_candidates(devices, edges, client, True)
-    assert "fc:9d:05:1a:b5:41" in index
+    assert "02:9d:05:1a:b5:41" in index
     assert status == {"usable_switches": 1, "failed_switches": 1}
 
 
@@ -482,7 +482,7 @@ def test_failed_candidates_trigger_one_server_full_fallback(
     devices, edges = two_switches
     server_ip = "192.168.42.201"
     devices["10.0.0.1"]["arp"][server_ip] = {
-        "mac": "fc:9d:05:1a:b5:41", "vlan": 42,
+        "mac": "02:9d:05:1a:b5:41", "vlan": 42,
     }
     monkeypatch.setattr(gte, "lookup_fdb_ifindex", lambda *_args, **_kwargs: None)
     fallback = [{"from_ip": "10.0.0.11", "to_ip": server_ip, "source": "fdb"}]
@@ -494,9 +494,9 @@ def test_failed_candidates_trigger_one_server_full_fallback(
     stats = {}
     found = gte.discover_server_edges(
         devices, edges, {server_ip: "server-1"}, "community", source="hybrid",
-        fdb_candidates={"fc:9d:05:1a:b5:41": [{
+        fdb_candidates={"02:9d:05:1a:b5:41": [{
             "switch_ip": "10.0.0.11", "ifindex": 10110,
-            "port_name": "Gi1/0/10", "mac": "fc:9d:05:1a:b5:41",
+            "port_name": "Gi1/0/10", "mac": "02:9d:05:1a:b5:41",
             "vlan": 42, "depth": 1,
         }]}, server_stats=stats,
     )
@@ -510,7 +510,7 @@ def test_librenms_only_uses_unique_candidate_and_rejects_ambiguity(two_switches,
     devices, edges = two_switches
     server_ip = "192.168.42.201"
     devices["10.0.0.1"]["arp"][server_ip] = {
-        "mac": "fc:9d:05:1a:b5:41", "vlan": 42,
+        "mac": "02:9d:05:1a:b5:41", "vlan": 42,
     }
     monkeypatch.setattr(
         gte, "lookup_fdb_ifindex",
@@ -518,12 +518,12 @@ def test_librenms_only_uses_unique_candidate_and_rejects_ambiguity(two_switches,
     )
     candidate = {
         "switch_ip": "10.0.0.11", "ifindex": 10110,
-        "port_name": "Gi1/0/10", "mac": "fc:9d:05:1a:b5:41",
+        "port_name": "Gi1/0/10", "mac": "02:9d:05:1a:b5:41",
         "vlan": 42, "depth": 1,
     }
     found = gte.discover_server_edges(
         devices, edges, {server_ip: "server-1"}, "community", source="librenms",
-        fdb_candidates={"fc:9d:05:1a:b5:41": [candidate]},
+        fdb_candidates={"02:9d:05:1a:b5:41": [candidate]},
     )
     assert found[0]["from_ifindex"] == 10110
     old_required_fields = {
@@ -539,7 +539,7 @@ def test_librenms_only_uses_unique_candidate_and_rejects_ambiguity(two_switches,
     assert "protocols" not in found[0]
     assert gte.discover_server_edges(
         devices, edges, {server_ip: "server-1"}, "community", source="librenms",
-        fdb_candidates={"fc:9d:05:1a:b5:41": [candidate, dict(candidate, ifindex=10111)]},
+        fdb_candidates={"02:9d:05:1a:b5:41": [candidate, dict(candidate, ifindex=10111)]},
     ) == []
 
 

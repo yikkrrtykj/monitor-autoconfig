@@ -1,0 +1,98 @@
+{
+  "schema": 1,
+  "quality": "synthetic",
+  "now": 120,
+  "scenarios": [
+    {
+      "id": "continuous",
+      "sequence": [
+        100,
+        200,
+        300
+      ],
+      "expectedValidity": "VALID",
+      "expectedRx": 26.666666666666668
+    },
+    {
+      "id": "true-zero",
+      "sequence": [
+        400,
+        400,
+        400
+      ],
+      "expectedValidity": "VALID",
+      "expectedRx": 0
+    },
+    {
+      "id": "reset",
+      "sequence": [
+        400,
+        450,
+        2
+      ],
+      "expectedValidity": "UNKNOWN",
+      "expectedRx": null
+    },
+    {
+      "id": "gap",
+      "sequence": [
+        100,
+        300
+      ],
+      "timestamps": [
+        60,
+        120
+      ],
+      "expectedValidity": "UNKNOWN",
+      "expectedRx": null
+    },
+    {
+      "id": "stale",
+      "sequence": [
+        100,
+        200,
+        300
+      ],
+      "timestamps": [
+        0,
+        30,
+        60
+      ],
+      "expectedValidity": "UNKNOWN",
+      "expectedRx": null
+    },
+    {
+      "id": "counter64-wrap",
+      "sequence": [
+        18446744071709551616,
+        18446744072709551616,
+        500000000
+      ],
+      "expectedValidity": "UNKNOWN",
+      "expectedRx": null,
+      "note": "a 64-bit wrap is a reset: no healed or negative rate"
+    },
+    {
+      "id": "counter64-above-exact",
+      "sequence": [
+        18446744070709551616,
+        18446744071709551616,
+        18446744072709551616
+      ],
+      "expectedValidity": "UNKNOWN",
+      "expectedRx": null,
+      "note": "above 2^53-1 float64 samples cannot prove a delta (V1 MAX_EXACT_COUNTER)"
+    },
+    {
+      "id": "counter64-large-exact",
+      "sequence": [
+        1099511627776,
+        1099514627776,
+        1099517627776
+      ],
+      "expectedValidity": "VALID",
+      "expectedRx": 800000.0,
+      "note": "within the exact range a 64-bit counter keeps full width"
+    }
+  ]
+}

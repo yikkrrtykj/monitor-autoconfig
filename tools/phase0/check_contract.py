@@ -18,6 +18,15 @@ REQUIRED = {
 }
 
 
+class ContractError(SystemExit):
+    """Raised for any failed contract check (never stripped by python -O)."""
+
+
+def require(condition, message):
+    if not condition:
+        raise ContractError(f"contract check failed: {message}")
+
+
 def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT, text=True, timeout=15)
 
@@ -27,22 +36,26 @@ def main():
     parser.add_argument('--phase0-scope', action='store_true')
     args = parser.parse_args()
     for path in REQUIRED:
-        assert (DOCS / path).is_file(), path
+        require((DOCS / path).is_file(), f"missing {path}")
     for file in DOCS.rglob("*.md"):
         for link in LINK.findall(file.read_text(encoding="utf-8")):
             route = link.partition("#")[0]
             if route and not route.startswith(("http://", "https://")):
                 target = (file.parent / route).resolve()
-                assert target.is_relative_to(ROOT) and target.exists(), (file.name, link)
+                require(target.is_relative_to(ROOT) and target.exists(), f"broken link {link} in {file.name}")
     road = (DOCS / "MASTER-ROADMAP.md").read_text(encoding="utf-8")
     requirements = road.split("## 七、全量需求", 1)[1].split("## 八、", 1)[0]
-    assert re.findall(r"^\| (\d\d) \|", requirements, re.M) == [f"{i:02}" for i in range(1, 31)]
-    assert "ECharts / uPlot" not in road and "保留 AP 证据模型" not in road
+    require(re.findall(r"^\| (\d\d) \|", requirements, re.M) == [f"{i:02}" for i in range(1, 31)],
+            "the requirement table must list 01-30 in order")
+    require("ECharts / uPlot" not in road and "保留 AP 证据模型" not in road, "retired wording reappeared")
     if args.phase0_scope:
         changed = git("diff", "--name-only", BASE, "--").splitlines()
+        # Untracked files are invisible to git diff but still part of the tree.
+        changed += git("ls-files", "--others", "--exclude-standard").splitlines()
         allowed = ("docs/v2/", "fixtures/v1/", "tools/phase0/")
-        assert all(path.startswith(allowed) or path in ("AGENTS.md", ".github/workflows/phase0.yml")
-                   for path in changed), changed
+        outside = [path for path in changed
+                   if not path.startswith(allowed) and path not in ("AGENTS.md", ".github/workflows/phase0.yml")]
+        require(not outside, f"files outside the Phase 0 scope: {outside}")
         print("Phase 0 candidate scope passed")
     print("Contract references and requirements passed")
 

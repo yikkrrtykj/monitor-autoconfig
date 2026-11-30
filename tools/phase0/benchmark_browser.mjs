@@ -30,16 +30,23 @@ let startupError;
 child.on("error", error => { startupError = error.code; });
 let socket;
 const LIMIT = 10000;
+// Cold Chromium start on shared CI runners can exceed the per-page budget.
+// Startup has its own explicit, bounded budget and is reported; it is never
+// retried, so a real startup failure still fails the run.
+const STARTUP_LIMIT = 30000;
 const blocked = {requests: 0};
+const launched = Date.now();
+let startupMs = null;
 try {
-  const startup = Date.now() + LIMIT;
+  const startup = Date.now() + STARTUP_LIMIT;
   let debuggerPort;
   while (Date.now() < startup && !debuggerPort && !startupError && child.exitCode === null) {
     const active = await readFile(join(profile, "DevToolsActivePort"), "utf8").catch(() => "");
     debuggerPort = active.split("\n")[0].trim();
     if (!debuggerPort) await delay(50);
   }
-  if (!/^\d+$/.test(debuggerPort ?? "")) throw Error("Browser debugging endpoint unavailable (" + (startupError ?? child.exitCode ?? "timeout") + ")");
+  if (!/^\d+$/.test(debuggerPort ?? "")) throw Error("Browser debugging endpoint unavailable after " + (Date.now() - launched) + " ms (" + (startupError ?? child.exitCode ?? "timeout") + ")");
+  startupMs = Date.now() - launched;
   const reply = await fetch("http://127.0.0.1:" + debuggerPort + "/json/list",
                             {signal: AbortSignal.timeout(2000), redirect: "error"});
   const target = (await reply.json()).find(item => item.type === "page");
@@ -142,7 +149,7 @@ try {
     pages.push({path, ...timing, key_area_ready_ms:readyMs});
   }
   if (blocked.requests) throw Error("Blocked " + blocked.requests + " non-local or write requests");
-  console.log(JSON.stringify({schema:1, pages, intercepted_nonlocal_or_write:blocked.requests}, null, 2));
+  console.log(JSON.stringify({schema:1, browser_startup_ms:startupMs, pages, intercepted_nonlocal_or_write:blocked.requests}, null, 2));
 } finally {
   socket?.close();
   if (child.exitCode === null && child.signalCode === null) child.kill();

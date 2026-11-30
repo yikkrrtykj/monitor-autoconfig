@@ -1,0 +1,25 @@
+{
+  "python": {
+    "test_ap_ping": 5,
+    "test_ap_reachability": 12,
+    "test_bridge_delivery": 4,
+    "test_bridge_isp_watcher": 2,
+    "test_bridge_pending_delete_safety": 55,
+    "test_contract": 3,
+    "test_custom_ping_dns": 12,
+    "test_fixture_behaviors": 4,
+    "test_isp_discovery": 1,
+    "test_platform_apply_runtime": 31,
+    "test_platform_auth": 17,
+    "test_platform_incidents": 32,
+    "test_platform_network_ha": 31,
+    "test_platform_traffic_bc": 32,
+    "test_platform_transactions": 22,
+    "test_player_targets": 131,
+    "test_switch_discovery": 57,
+    "test_topology_edges": 1,
+    "test_topology_librenms": 1,
+    "test_topology_server_librenms": 2
+  },
+  "node_entries": 11
+}

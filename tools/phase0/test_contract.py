@@ -9,7 +9,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 V1 = ROOT / "librenms+grafana"
-FIXTURES = ROOT / "fixtures/v1/v1.0.0"
+FIXTURES = ROOT / "fixtures/v1/v1.0.1"
 
 
 def test_physical_stage_fixture():
@@ -73,3 +73,12 @@ def test_frozen_traffic_history():
             assert result["rx"]["bps"] == sample["expectedRx"], (domain, sample["id"])
             if domain == "remote_ob":
                 assert result["sa_status"] == "UNKNOWN"
+
+
+def test_contract_checks_survive_python_optimize():
+    """check_contract must fail under python -O, where asserts are stripped."""
+    probe = ("import sys; sys.path.insert(0, sys.argv[1]); import check_contract; "
+             "check_contract.require(False, 'probe')")
+    result = subprocess.run([sys.executable, "-O", "-c", probe, str(ROOT / "tools/phase0")],
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode != 0 and "contract check failed: probe" in result.stderr

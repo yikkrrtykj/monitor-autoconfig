@@ -76,7 +76,7 @@ func TestParserEdgeCases(t *testing.T) {
 
 func TestStageLayoutsMatchFrozenFixture(t *testing.T) {
 	var frozen map[string][][]int
-	if err := json.Unmarshal(read(t, "fixtures/v1/v1.0.0/stage-layout.json"), &frozen); err != nil {
+	if err := json.Unmarshal(read(t, "fixtures/v1/v1.0.1/stage-layout.json"), &frozen); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"tournament-64-2layer", "tournament-64-233", "tournament-64-332"} {

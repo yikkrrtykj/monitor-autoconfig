@@ -24,7 +24,7 @@ import (
 const MaxInputBytes = 4 << 20
 
 // StageLayouts is the frozen V1 physical stage order (BS pages.js; fixture
-// fixtures/v1/v1.0.0/stage-layout.json). Row order is top-to-bottom as built.
+// fixtures/v1/v1.0.1/stage-layout.json). Row order is top-to-bottom as built.
 var StageLayouts = map[string][][]int{
 	"tournament-64-2layer": {{9, 10, 11, 12, 13, 14, 15, 16}, {1, 2, 3, 4, 5, 6, 7, 8}},
 	"tournament-64-233":    {{11, 12, 13, 14, 15, 16}, {5, 6, 7, 8, 9, 10}, {1, 2, 3, 4}},
