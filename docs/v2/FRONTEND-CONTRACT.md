@@ -123,6 +123,7 @@ Owner 批准的交互与视图合同。使用 [UI Design System](UI-DESIGN-SYSTE
 
 ## 工程补充条款
 
+- 旧 `/wireless` 与其深链接在 V2 返回 HTTP 410，提示新的 System Health 和有授权的无线诊断入口。Phase 0 保留 V1 路由。
 - 默认开关仅用于新 Workspace。导入已有 OB/SVI 配置时按 [迁移合同](MIGRATION-ROLLBACK.md) 推导开启；已有持久开关优先，无法判定则显式报告迁移冲突。
 - 双维网络状态允许 Unknown。可证明的故障和监控盲区可并存；完整覆盖才允许 ALL GOOD。
 - System Health 使用各组件可获取的指标。支持的统计缺失显示 Unknown 或 Stale，不适用显示 N/A。SQLite 显示写入和 checkpoint、SSE 显示连接及队列，不构造轮询字段。

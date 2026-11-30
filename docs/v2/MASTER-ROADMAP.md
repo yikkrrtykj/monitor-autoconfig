@@ -273,7 +273,7 @@ API 响应快不等于数据实时。系统必须在自监控面板（P0）中**
 * **核心交付范围**：
 * Go 模块化单体运行时、SQLite WAL 持久化层、Repository 抽象与 V1 数据无损迁移工具。
 * 对接现有 Prometheus / SNMP Exporter / Blackbox Exporter / Unpoller，剥离 LibreNMS 强依赖，上线轻量 Go 专项 SNMP 模块。
-* 内存快照缓存、Singleflight 合并、高可靠 SSE 通道（版本号、断线重连、心跳、慢客户端隔离）与System Health（P0，故障发现延迟归属 V2.1）。
+* 内存快照缓存、Singleflight 合并、高可靠 SSE 通道（版本号、断线重连、心跳、慢客户端隔离）与 System Health（P0，故障发现延迟归属 V2.1）。
 * React + TypeScript + Vite 高密度离线前端（`web/embed.go` 内嵌）、大列表虚拟化、**全局时间选择器与多图表联动**、大屏只读模式。正式铺开前必须通过 [六视图 Prototype Gate](FRONTEND-CONTRACT.md)。
 * Workspace 管理、三类归档机制（含 Prometheus TSDB Snapshot + `VACUUM INTO` + 完整性校验）与 **V2.0 历史记录底层落盘**（设备上下线、拓扑边变化、端口绑定变更、配置版本、原始告警）。
 * 完成 V1 兼容矩阵中全部“V2.0 原生迁移”及“保底”项（Owner 批准退役项除外），通过 72h Shadow Mode 与分级回滚演练。
@@ -333,7 +333,7 @@ API 响应快不等于数据实时。系统必须在自监控面板（P0）中**
 | 14 | 全局时间选择器与多图表光标/缩放联动 | P1 | V2.0 | 实时/历史显式区分，底层历史 V2.0 起落盘 |
 | 15 | 被动事件流（Syslog / SNMP Trap） | P1 | V2.1 | 含 NTP 偏差监控、限流与设备能力矩阵 |
 | 16 | 主动合成探测整合（Blackbox Exporter） | P1 | V2.1 | 复用 Blackbox，不混淆应用失败与 ICMP 丢包 |
-| 17 | 物理 / 逻辑 / 业务三层骨干拓扑增强 | P1 | V2.1 | 变更日志和检查点；无需保留已批准退役的 AP 定位证据模型 |
+| 17 | 物理 / 逻辑 / 业务三层骨干拓扑增强 | P1 | V2.1 | 变更日志和检查点；保护共享 FDB、设备下钻与骨干事件历史 |
 | 18 | 设备与链路深度下钻（CRC/错包/影响面） | P1 | V2.1 | 基于稳定 Device/Port 身份关联历史 |
 | 19 | 业务路径与故障影响分析 | P1 | V2.1 | 覆盖选手/制作/媒体/远端 OB/SRT/ISP |
 | 20 | 异常指标关联与故障时间线 | P1 | V2.1 | 区分已确认/疑似/未知根因，保留原始证据 |
