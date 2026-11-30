@@ -69,12 +69,28 @@ try {
     socket.send(JSON.stringify({id: key, method, params}));
   });
   let interceptionFailed = false;
+  let pageError = null;
+  const coreTypes = new Set(["Document", "Script", "Stylesheet"]);
+  const dataRoutes = new Set([
+    "/platform-api/network/traffic-bc", "/topology/isp_targets.json", "/topology/isp-discovery-state.json",
+    "/platform-api/auth/status", "/platform-api/ping/targets",
+    "/prometheus/api/v1/query", "/prometheus/api/v1/query_range"
+  ]);
   socket.addEventListener("message", event => {
     const msg = JSON.parse(event.data);
     if (pending.has(msg.id)) {
       const finished = pending.get(msg.id);
       pending.delete(msg.id);
       finished(msg);
+    } else if (msg.method === "Runtime.exceptionThrown") {
+      pageError ??= "uncaught exception";
+    } else if (msg.method === "Network.responseReceived") {
+      const {type, response} = msg.params;
+      if (response.status >= 400 && (coreTypes.has(type) || dataRoutes.has(new URL(response.url).pathname))) {
+        pageError ??= "HTTP " + response.status + " (" + type + ")";
+      }
+    } else if (msg.method === "Network.loadingFailed" && coreTypes.has(msg.params.type)) {
+      pageError ??= "failed to load " + msg.params.type;
     } else if (msg.method === "Fetch.requestPaused") {
       const {requestId, request} = msg.params;
       const allowed = new URL(request.url).origin === origin && request.method === "GET";
@@ -85,29 +101,45 @@ try {
     }
   });
   await command("Page.enable");
+  await command("Runtime.enable");
   await command("Network.enable");
   await command("Network.setCacheDisabled", {cacheDisabled:true});
   await command("Network.setBypassServiceWorker", {bypass:true});
   await command("Fetch.enable", {patterns:[{urlPattern:"*"}]});
   const pages = [];
-  for (const path of ["/", "/infra", "/ping"]) {
+  const expected = {
+    "/": "#homePanel:not([hidden]) #modeGrid a",
+    "/infra": "#infraOverview:not([hidden]) [data-overview='bc-ob'] .overview-bc-item",
+    "/ping": "#pingWorkspace:not([hidden]) #pingWall .ping-card"
+  };
+  for (const [path, selector] of Object.entries(expected)) {
+    pageError = null;
     const url = origin + path;
     const result = await command("Page.navigate", {url});
     if (result.errorText) throw Error("Navigation failed for " + path);
     const started = Date.now();
     let timing;
-    while (!timing && Date.now() - started < LIMIT) {
+    let readyMs = null;
+    while ((!timing || readyMs === null) && !pageError && Date.now() - started < LIMIT) {
       const expression = "(() => {const n=performance.getEntriesByType('navigation')[0];" +
-        "return location.href===" + JSON.stringify(url) + " && n?.loadEventEnd ? " +
-        "{status:n.responseStatus, dom_content_loaded_ms:n.domContentLoadedEventEnd, load_ms:n.loadEventEnd, ttfb_ms:n.responseStart, " +
-        "resource_count:performance.getEntriesByType('resource').length} : null})()";
-      const measured = await command("Runtime.evaluate", {expression, returnByValue:true});
-      timing = measured.result.value;
-      if (!timing) await delay(100);
+        "if (location.href!==" + JSON.stringify(url) + " || !n) return null;" +
+        "return {status:n.responseStatus, dom_content_loaded_ms:n.domContentLoadedEventEnd, " +
+        "load_ms:n.loadEventEnd, ttfb_ms:n.responseStart, " +
+        "ready:document.querySelector(" + JSON.stringify(selector) + ")?.getClientRects().length " +
+        "? performance.now() : null, resource_count:performance.getEntriesByType('resource').length}})()";
+      const {result: evaluated} = await command("Runtime.evaluate", {expression, returnByValue:true});
+      if (evaluated.value) {
+        const {ready, ...navigation} = evaluated.value;
+        if (readyMs === null && ready !== null) readyMs = ready;
+        if (navigation.load_ms) timing = navigation;
+      }
+      if (!timing || readyMs === null) await delay(50);
     }
-    if (!timing || interceptionFailed) throw Error("Browser measurement failed for " + path);
+    if (!timing || readyMs === null || pageError || interceptionFailed) {
+      throw Error("Browser measurement failed for " + path + ": " + (pageError ?? "key area unavailable"));
+    }
     if (timing.status !== 200) throw Error("Unexpected HTTP status for " + path + ": " + timing.status);
-    pages.push({path, ...timing});
+    pages.push({path, ...timing, key_area_ready_ms:readyMs});
   }
   console.log(JSON.stringify({schema:1, pages, intercepted_nonlocal_or_write:blocked.requests}, null, 2));
 } finally {

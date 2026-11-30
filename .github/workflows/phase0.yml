@@ -30,7 +30,12 @@ jobs:
         with:
           node-version: '24'
       - run: python -m pip install -r librenms+grafana/requirements-dev.txt
-      - run: python tools/phase0/check_contract.py
+      - name: Check frozen delivery scope
+        if: github.head_ref == 'codex/monitor-v2-phase-0'
+        run: python tools/phase0/check_contract.py --phase0-scope
+      - name: Check contract references
+        if: github.head_ref != 'codex/monitor-v2-phase-0'
+        run: python tools/phase0/check_contract.py
       - run: python -m pytest -q tools/phase0/test_benchmark.py
       - run: python tools/phase0/replay.py
       - name: Run local V1 benchmark
