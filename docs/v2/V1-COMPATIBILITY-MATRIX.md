@@ -1,0 +1,42 @@
+# V1 兼容矩阵
+
+证据基线为 [V1 提交](https://github.com/yikkrrtykj/monitor-autoconfig/commit/3ec8ff1d8a50851431ae84414bbbf87c247c13a7)，Tree `a80814c65f9e078888053400fd07ed1da8b7af0f`，[CI 9/9](https://github.com/yikkrrtykj/monitor-autoconfig/actions/runs/45975413107)。源码路径相对 [V1 部署目录](../../librenms+grafana/)。BS 为 `bigscreen/`，API 为 `platform_api/`，测试位于 `tests/`。专项现场范围见[遗留验收](V1-LEGACY-ACCEPTANCE.md)。表中 Issue／PR 编号均为本仓库。
+
+| 功能 | V1 实现、语义与追踪 | V1 测试证据 | V2 处置 |
+| --- | --- | --- | --- |
+| 01 网络总览 | BS `infra/`、`isp-carousel.js`、API `network_read.py`、`network_ha.py`、`traffic_bc.py` 与 `discover-isp-targets.py`。核心/VIP/物理成员独立，WAN 以 target+ifIndex 绑定，名称仅展示，缺网关保留 inventory；双向 Tunnel/SVI 来源、方向与出口分开，接口证据不证明 SA。#104/#110，PR #130/#155 | `test_isp_discovery.py`、`test_platform_network_ha.py`、`test_platform_traffic_bc.py`、`test_traffic_bc_browser.py`、`chromium_infra_overview.js` | 原生迁移 snapshot/web；WAN 定容、关联探测与 Inspector 增强；V1 已有映射导入保持开启；现场配置后出入方向及 HA 待专项 |
+| 02 Ping | BS `ping/`、`metrics/ping-transform.js`、API `custom_ping*.py`；固定点、历史、对比/CSV、探测未知、目标发布、有限并发；IPv4 和 DNS A 代次与历史。#101/#109/#113/#118/#121/#146 | `test_platform_custom_ping.py`、`test_custom_ping_dns.py`、`test_bigscreen_ping_history.js`、`test_bigscreen_ping_monitor.js` | 原生迁移 ingest/prom + web/ping；受控 A→B→A、现场负载和恢复证据待补 |
+| 03 延迟与选手 | `generate-player-targets.py`、`rescan-server.py`、BS `players.js`、`evidence/`；有线/无线目标、seat VLAN、ARP/FDB/别名/座位、历史断线与就绪统计。#101/#148/#152 | `test_player_targets.py`、`test_bigscreen_players.js`、`test_bigscreen_evidence_panel.js`、`test_platform_precheck.py` | 原生迁移 workspace/web/latency；选手机位与基础设施健康分开 |
+| 04 赛事大屏 | BS `pages.js`、`app.js`、`tournament/tournament-panel.js`；首页赛制，5v5、6 队、64 人二层/233/332，团队机位、趋势与 ISP 分页。#81/#107/#110 | `test_bigscreen_team_layout.js`、`test_bigscreen_tournament_panel.js`、`test_bigscreen_isp_carousel.js` | 原生迁移；保留舞台物理位置，显示模式单独设计，V2 大屏 LIVE、聚焦和不手动分页 |
+| 05 无线 | BS `wireless/`、`ap-*.js`，`ap_placement.py`、`ap_reachability.py`、`ap_topology.py`、Unpoller、Collector。#32/#93/#97/#103/#135–#141，PR #157 | `test_ap_ping.py`、`test_ap_reachability.py`、`test_ap_placement.py`、`test_bigscreen_wireless_panel.js` | 退役独立页面、AP 拓扑节点/FDB 定位/四级证据/定位影子；保留采集、Grafana、AP ICMP/告警/纳管、无线选手，见下文 |
+| 06 飞书 | `alertmanager-feishu-bridge.py`、`feishu_bridge/`、`feishu-ws-client.py`；App/Webhook、恢复、MAC 去重、退役、巡检、端口/光功率/风暴。#13/#20/#23/#24/#34/#38/#83/#95 | `test_bridge_delivery.py`、`test_bridge_online_identity.py`、`test_bridge_recovery.py`、`test_inspection_pagination.py`、`test_feishu_ws_client.py` | V2.0 notify/incident 对等；V2.1 聚合、静默、本地 Ack、飞书回调独立验收 |
+| 07 配置控制台 | BS `config/`、`control/`、`platform.js`；API `config_write.py`、`config_transaction.py`、`apply_runtime.py`、`precheck.py`；校验、导出、应用状态、只读复查、恢复配对文件及定向服务重建。#21/#78/#85/#149/#152，PR #156/#158 | `test_platform_transactions.py`、`test_scoped_apply_recovery.py`、`test_platform_apply_runtime.py`、`test_bigscreen_apply_recovery.js` | 原生迁移；atomic Revision、脱敏 Diff、Pending 和幂等；现网真实故障恢复以隔离证据为限 |
+| 08 部署 | `deploy.sh`、`deployment-tasks.sh`、`deploy-check.sh`、`apply-env.sh`、`docker-compose.yml`、`prometheus-gen-config.sh`；安装、配置任务、configured、离线与恢复。#39/#40/#41/#125/#149 | `test_deploy_check.py`、`test_deploy_failure_policy.py`、`test_batch3_deployment_truthfulness.py` | V2.0 deploy/health；保留真就绪与四开关、双架构及归档恢复；#39 非阻塞 |
+| 09 安全 | API `auth.py`、`storage.py`、`main.py`，Compose Nginx、BS auth；登录/过期、改密、读模式、静态 ACL、历史数据与保守删除。#13/#25/#26/#81/#85/#121/#138，PR #154 | `test_platform_auth.py`、`test_bigscreen_http_routes.py`、`test_bigscreen_prometheus_proxy.py`、`test_librenms_secret_logging.py`、`test_bridge_pending_delete_safety.py` | V2.0 Workspace RBAC、SSE、服务端只读、凭据和审计；保留 V1 安全红线 |
+| 10 骨干拓扑/Inspector | `generate-topology-edges.py`、`lag_ownership.py`、`librenms_client.py`、BS `topology.js`、`charts/{topology-panel,port-panel}.js`、API `network_{inspector,ports,port_history}.py`。LLDP/CDP、聚合、换线、缓存、RRD 回退及 FDB 服务器归属。#27–#33/#50/#75/#103/#131 | `test_fixture_behaviors.py`、`test_topology_{edges,librenms,server_librenms}.py`、`test_platform_network_port_history.py` | V2.0 骨干对等、版本化与稳定布局；V2.1 深度下钻和三层拓扑；AP 图节点和定位正式退役 |
+| 11 发现和生命周期 | `discover-switch-targets.py`、`discover-stackwise-targets.py`、Collector 和 Bridge；SNMP 身份、宽限、离线补偿、MAC 代次、retire／dry-run。#13/#83/#95/#131/#133/#150 | `test_switch_discovery.py`、`test_stackwise_discovery.py`、`test_bridge_device_identity.py`、`test_bridge_auto_delete.py` | V2.0 稳定 Device/Port 与自动纳管；V2.1 关联事件；实际 IP 复用和型号负载等待自然证据 |
+| 12 事故库 | API `incidents.py`、BS `control/incident-registry.js`；存量事故、限制与审计，旧页 410。#22/#85/#107 | `test_platform_incidents.py`、`test_platform_write_api.py` | V2.0 无损导入，保持超限/损坏失败原子性；V2.1 新事件系统 |
+| 13 DHCP | BS `dhcp/`、API `dhcp_{runtime,settings,telnet}.py`、`cisco_dhcp.py`；池/绑定、认证后刷新、有界连接。#85 | `test_platform_dhcp_runtime.py`、`test_platform_dhcp_telnet.py`、`test_bigscreen_dhcp_model.js` | 兼容薄层，保留工具、权限和失败语义 |
+| 14 iPerf3 | BS `iperf.js`、`control/iperf-controller.js`、API `iperf{,_runtime}.py`；出口任务、约束目标、时间预算、停止与历史。#85 | `test_platform_iperf.py`、`test_platform_iperf_runtime.py`、`test_bigscreen_iperf_controller.js` | 兼容薄层；保留授权与受控任务 |
+
+## HTTP 入口
+
+| 路由 | V1 行为与迁移 |
+| --- | --- |
+| 页面 | `/`、`/control`、`/infra`、`/ping`、`/dhcp`、`/latency`、`/topology`、`/wireless`、`/match-5v5`、`/tournament-6`、`/tournament-64-2layer`、`/tournament-64-233`、`/tournament-64-332`。V1 尾斜杠保留端口和查询。V2 `/wireless` 退役，替代入口 System Health 与无线诊断外链；保留 `/incident` 及子路径、`/incident.js` 既有 410。 |
+| 代理/静态 | `/config.js`、`/topology/{edges.json,ap-attachments.json,isp_targets.json}` 公共允许名单，私有状态拒绝；V2 退役 AP 位置静态项目。Prometheus 仅查询/query_range 读代理，V2 以核心有界查询替代；禁止暴露 admin。Player `/player-targets/status` 和 POST `/player-targets/rescan` 按既有投影/操作迁移。 |
+| Platform GET | `/platform-api` 前缀，健康、版本、auth/status；network/{devices,topology,ap-placement,isp,overview,traffic-bc}；network/nodes/{node}/{inspector,ports}、ports/{port}/history；config、config/apply-status、config/download；incidents；network/iperf3/{status,history}；network/dhcp/{settings,bindings}、network/dhcp；network/retire/pending。V2 退役 AP placement，其他按兼容角色迁移。 |
+| Platform 写入口 | POST auth/{login,change-password,logout}、config/{validate,save,apply,rollback}、incidents、test-alert、pre-check、network/iperf3[/stop]、network/retire/resolve、network/dhcp/{test,settings}；PATCH incidents/{id}；Custom Ping 的 GET/POST/PATCH/DELETE 位于 ping/targets，状态和历史子路径按目标协议验权、代次隔离。 |
+| Bridge/诊断 | Bridge 内部 health、LibreNMS webhook、飞书分发、retire 管理、巡检及卡片回调。Grafana、Loki/rsyslog/promtail、LibreNMS 为独立诊断链；V2.1 接管结构化被动事件前保留可用接收链。 |
+
+## 无线退役依赖审计
+
+| 依赖链与源码 | 处置与回归 |
+| --- | --- |
+| Controller → Unpoller `unifi` Compose profile → Prometheus `unifi` → `grafana-provisioning/dashboard-json/unifi-ap.json` | 完整保留，独立验证 dashboard 的数据源和指标；独立外链不改变页面离线性 |
+| Collector `generate-topology-edges.py` AP inventory → 同目录 `ap-ping-targets.json` → `prometheus-gen-config.sh` `infra-ap-ping` file_sd → Blackbox → Ping/AP 异常 | V2 移为独立轻量任务。MAC/IP 冲突拒绝借用、原子发布、过期标记；控制器在线与 ICMP 双态，未发布或查询失败有界降级。AP 与 player 都不在原基础设施统计分母，Bridge 独立处理 |
+| Controller/Unpoller → `alertmanager-feishu-bridge.py` + `feishu_bridge/online_identity.py` → AP 自动 SNMP 纳管、部署/离线/恢复与持久去重 | 保持原身份/告警生命周期、配置管理、四开关。任何离线回放使用模拟投递 |
+| Collector `collect_librenms_fdb_inventory`、`build_librenms_fdb_candidates` 与 ARP/FDB 服务器端口、`discover-switch-targets.py` 交换机准入、`generate-player-targets.py` BRIDGE/Q-BRIDGE 扫描 | 仅移除 AP 端口推断专用调用者，保留共享基础解析、服务器持久位置、交换机识别和无线 seat 发现。交换机准入依赖 SNMP 身份，骨干消费者还需邻居、端口和必要 FDB，不把这些链写成单一 AP 注册步骤 |
+| AP 公共 attachment、私有 placement/reachability shadow、BS Wireless、Topology AP 模型 | Owner 批准退役整套定位展示及影子。独立 AP ICMP 是保留链，旧深链接应具明确退役响应；保留历史时序/告警数据。现有定位走有界 GET，资源收益需实测 |
+
+六条强制业务规则由 [Roadmap](MASTER-ROADMAP.md) 统一定义。

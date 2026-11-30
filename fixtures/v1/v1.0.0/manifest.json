@@ -1,0 +1,134 @@
+{
+  "schema": 1,
+  "baseline": "3ec8ff1d8a50851431ae84414bbbf87c247c13a7",
+  "groups": [
+    {
+      "id": "snmp-lldp-cdp-fdb",
+      "kind": "sanitized-real",
+      "evidence": "V1 test_fixture_behaviors.py documents sanitized device/topology snapshots",
+      "files": [
+        "snmp/cisco-3850.json",
+        "snmp/cisco-2960x.json",
+        "snmp/cisco-c1000-small-business.json",
+        "topology/hybrid-edge.json"
+      ],
+      "pytest": [
+        "test_fixture_behaviors.py"
+      ]
+    },
+    {
+      "id": "shared-server-fdb",
+      "kind": "sanitized-real",
+      "evidence": "V1 server fixture replay; topology test data is retained by reference",
+      "files": [
+        "librenms/server-fdb-sw45.json",
+        "librenms/server-fdb-sw46.json",
+        "librenms/server-arp.json"
+      ],
+      "pytest": [
+        "test_topology_server_librenms.py::test_sw45_sw46_fixtures_cover_access_move_and_filtered_rows"
+      ]
+    },
+    {
+      "id": "identity-reuse-and-wiring",
+      "kind": "synthetic",
+      "pytest": [
+        "test_switch_discovery.py",
+        "test_topology_librenms.py::test_partial_remote_port_retires_previous_peer_on_same_port",
+        "test_topology_edges.py::test_missing_network_edge_is_marked_stale_then_expires",
+        "test_bridge_delivery.py::test_stackwise_audit_drops_old_count_when_ip_is_reused_by_new_device"
+      ]
+    },
+    {
+      "id": "wan-ha-and-counter-boundaries",
+      "kind": "synthetic",
+      "pytest": [
+        "test_platform_network_ha.py",
+        "test_platform_traffic_bc.py",
+        "test_isp_discovery.py::test_main_ha_hybrid_uses_only_logical_vip_direct_snmp",
+        "test_bridge_isp_watcher.py::test_counter_glitch_does_not_advance_alert_state",
+        "test_bridge_isp_watcher.py::test_missing_series_never_recovers_an_active_alert"
+      ],
+      "node": [
+        "test_bigscreen_infra_overview.js",
+        "test_bigscreen_traffic_bc.js"
+      ],
+      "local": [
+        "test_contract.py::test_frozen_traffic_history"
+      ]
+    },
+    {
+      "id": "wireless-target-mac-and-health",
+      "kind": "synthetic",
+      "pytest": [
+        "test_ap_ping.py",
+        "test_ap_reachability.py",
+        "test_bridge_delivery.py::test_ap_ip_change_keeps_mac_identity_and_migrates_librenms",
+        "test_bridge_delivery.py::test_ap_ip_change_does_not_send_a_second_deployment",
+        "test_bridge_delivery.py::test_unifi_alert_state_survives_bridge_restart",
+        "test_bridge_pending_delete_safety.py",
+        "test_player_targets.py"
+      ],
+      "node": [
+        "test_bigscreen_ping_monitor.js",
+        "test_bigscreen_players.js"
+      ]
+    },
+    {
+      "id": "unifi-dashboard",
+      "kind": "synthetic",
+      "local": [
+        "test_contract.py::test_frozen_dashboard_and_scrape_rendering"
+      ]
+    },
+    {
+      "id": "dns-generations",
+      "kind": "synthetic",
+      "pytest": [
+        "test_custom_ping_dns.py::test_late_dns_result_cannot_override_current_intent_or_resolution",
+        "test_custom_ping_dns.py::test_publication_failure_is_pending_and_restart_uses_same_projection",
+        "test_custom_ping_dns.py::test_dns_failure_withdraws_endpoint_and_preserves_diagnostic_ip",
+        "test_custom_ping_dns.py::test_disable_restore_and_a_b_a_have_new_activation_generations",
+        "test_custom_ping_dns.py::test_late_targets_and_metrics_cannot_confirm_superseded_generation"
+      ],
+      "node": [
+        "test_bigscreen_ping_domains.js",
+        "test_bigscreen_ping_history.js"
+      ]
+    },
+    {
+      "id": "physical-stage-layout",
+      "kind": "synthetic",
+      "node": [
+        "test_bigscreen_team_layout.js",
+        "test_bigscreen_tournament_panel.js"
+      ],
+      "local": [
+        "test_contract.py::test_physical_stage_fixture"
+      ]
+    },
+    {
+      "id": "apply-pending-and-recovery",
+      "kind": "synthetic",
+      "pytest": [
+        "test_platform_apply_runtime.py",
+        "test_platform_transactions.py"
+      ],
+      "node": [
+        "test_bigscreen_apply_recovery.js",
+        "test_bigscreen_config_editor.js"
+      ]
+    },
+    {
+      "id": "retired-incident-and-read-acl",
+      "kind": "synthetic",
+      "pytest": [
+        "test_platform_auth.py",
+        "test_platform_incidents.py"
+      ],
+      "node": [
+        "test_bigscreen_platform.js"
+      ]
+    }
+  ]
+}

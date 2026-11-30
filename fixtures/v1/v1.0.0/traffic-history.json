@@ -1,0 +1,65 @@
+{
+  "schema": 1,
+  "quality": "synthetic",
+  "now": 120,
+  "scenarios": [
+    {
+      "id": "continuous",
+      "sequence": [
+        100,
+        200,
+        300
+      ],
+      "expectedValidity": "VALID",
+      "expectedRx": 26.666666666666668
+    },
+    {
+      "id": "true-zero",
+      "sequence": [
+        400,
+        400,
+        400
+      ],
+      "expectedValidity": "VALID",
+      "expectedRx": 0
+    },
+    {
+      "id": "reset",
+      "sequence": [
+        400,
+        450,
+        2
+      ],
+      "expectedValidity": "UNKNOWN",
+      "expectedRx": null
+    },
+    {
+      "id": "gap",
+      "sequence": [
+        100,
+        300
+      ],
+      "timestamps": [
+        60,
+        120
+      ],
+      "expectedValidity": "UNKNOWN",
+      "expectedRx": null
+    },
+    {
+      "id": "stale",
+      "sequence": [
+        100,
+        200,
+        300
+      ],
+      "timestamps": [
+        0,
+        30,
+        60
+      ],
+      "expectedValidity": "UNKNOWN",
+      "expectedRx": null
+    }
+  ]
+}

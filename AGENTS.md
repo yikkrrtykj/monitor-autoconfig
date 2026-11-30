@@ -28,6 +28,11 @@
 - 不在生产执行真实设备 DELETE，不为测试主动发送飞书消息。不得删除、移动、提交服务器既有 `.env` 备份、日志、运行目录或未跟踪的 `VERSION`。
 - 不打印或提交真实凭据、完整生产配置、原始事故内容。测试使用脱敏样例和临时目录。
 
+## Monitor V2 合同
+
+- 实施入口为 [V2 Master Roadmap](docs/v2/MASTER-ROADMAP.md) 和 [Release Gates](docs/v2/RELEASE-GATES.md)。Owner 授权前不得合并、启动 V2.0 或部署。V1 运行时与 UI 继续使用现有合同。
+- [六视图 Prototype Gate](docs/v2/FRONTEND-CONTRACT.md) 经 Owner 确认后才可批量实施 UI；按 [V1 兼容矩阵](docs/v2/V1-COMPATIBILITY-MATRIX.md) 保护无线采集、独立 AP ICMP、告警、纳管和共享 FDB。仅在 V2 退役已经批准的定位和页面。
+
 ## Git 协议
 
 - 代码更新先有对应 GitHub Issue（可在本轮创建），再从已同步的 `main` 创建 `codex/` 分支并提交；普通 push 到同名远端分支后创建 PR，正文写 `Refs #编号`。代码里只有确需留在源码附近的待办才写 `TODO(#编号): ...`，不复制 Issue 清单。

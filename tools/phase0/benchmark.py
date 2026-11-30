@@ -1,0 +1,167 @@
+"""Bounded, read-only measurements of a local V1 or fixture endpoint."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import http.client
+import json
+import math
+from pathlib import Path
+import platform
+import re
+import statistics
+import time
+from urllib.parse import urlencode
+
+REQUESTS = {
+    "platform_health": ("/platform-api/health", None),
+    "traffic_snapshot": ("/platform-api/network/traffic-bc", None),
+    "prometheus_instant": ("/prometheus/api/v1/query", "up"),
+    "collection_seconds": ("/prometheus/api/v1/query", "scrape_duration_seconds"),
+    "freshness_seconds": ("/prometheus/api/v1/query", "time() - timestamp(up)"),
+}
+MAX_BODY = 2 * 1024 * 1024
+
+
+def quantiles(values):
+    ordered = sorted(values)
+    result = {"samples": len(ordered)}
+    for label, quantile in (("p50", .50), ("p95", .95), ("p99", .99)):
+        result[label] = round(ordered[math.ceil(len(ordered) * quantile) - 1], 4) if ordered else None
+    return result
+
+
+def request(port, path, query, deadline):
+    started = time.perf_counter()
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        conn.request("GET", path + ("?" + urlencode(query) if query else ""),
+                     headers={"Connection": "close"})
+        response = conn.getresponse()
+        if response.status != 200:
+            return response.status, None, None
+        chunks = []
+        remaining = MAX_BODY + 1
+        while remaining:
+            budget = deadline - time.perf_counter()
+            if budget <= 0:
+                return "budget", None, None
+            # read1 returns control after one socket read so a slow stream
+            # cannot restart the overall response budget.
+            chunk = response.read1(min(32768, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        if not remaining:
+            return "body-limit", None, None
+        payload = json.loads(b"".join(chunks))
+        if not isinstance(payload, dict) or payload.get("status") == "error" or payload.get("ok") is False:
+            return "api-error", None, None
+        if query and (payload.get("status") != "success" or not isinstance(payload.get("data"), dict)):
+            return "invalid-prometheus-response", None, None
+        return None, (time.perf_counter() - started) * 1000, payload
+    except (OSError, ValueError, http.client.HTTPException):
+        return "request-failed", None, None
+    finally:
+        conn.close()
+
+
+def vector(payload):
+    values = []
+    for row in payload["data"].get("result", []):
+        try:
+            value = float(row["value"][1])
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+        if math.isfinite(value) and value >= 0:
+            values.append(value)
+    return values
+
+
+def group(port, name, count, concurrency):
+    historical = name == "prometheus_history"
+    if historical:
+        end = int(time.time()) // 15 * 15
+        route = "/prometheus/api/v1/query_range"
+        query = {"query": "up", "start": end - 300, "end": end, "step": 15}
+    else:
+        route, expression = REQUESTS[name]
+        query = {"query": expression} if expression is not None else {}
+    latencies, sample_values, failures = [], [], {}
+    run_started = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        def run(_):
+            return request(port, route, query, time.perf_counter() + 3)
+        for error, duration, payload in pool.map(run, range(count)):
+            if error is not None:
+                key = str(error)
+                failures[key] = failures.get(key, 0) + 1
+            else:
+                latencies.append(duration)
+                if name in ("collection_seconds", "freshness_seconds"):
+                    sample_values.extend(vector(payload))
+    result = {"latency_ms": quantiles(latencies), "latency_samples_ms": [round(v, 4) for v in latencies],
+              "failures": failures, "wall_ms": round((time.perf_counter() - run_started) * 1000, 4)}
+    if sample_values or name in ("collection_seconds", "freshness_seconds"):
+        result["aggregated_vector_seconds"] = quantiles(sample_values)
+        result["vector_mean_seconds"] = statistics.mean(sample_values) if sample_values else None
+    return result
+
+
+def proc_snapshot(pid):
+    if not pid or platform.system() != "Linux":
+        return None
+    try:
+        info = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        status = Path(f"/proc/{pid}/status").read_text()
+        rss = re.search(r"^VmRSS:\s+(\d+)\s+kB$", status, re.M)
+        return {"cpu_ticks": int(info[11]) + int(info[12]), "start_ticks": int(info[19]),
+                "rss_kib": int(rss.group(1)) if rss else None}
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def run(args):
+    before = proc_snapshot(args.pid)
+    started = time.monotonic()
+    results = {
+        "platform_health": group(args.port, "platform_health", args.samples, 1),
+        "traffic_snapshot": group(args.port, "traffic_snapshot", args.samples, args.concurrency),
+        "prometheus_instant": group(args.port, "prometheus_instant", min(10, args.samples), 1),
+        "prometheus_history": group(args.port, "prometheus_history", min(10, args.samples), 1),
+        "collection_seconds": group(args.port, "collection_seconds", 1, 1),
+        "freshness_seconds": group(args.port, "freshness_seconds", 1, 1),
+    }
+    after = proc_snapshot(args.pid)
+    process = None
+    if before and after and before["start_ticks"] == after["start_ticks"]:
+        import os
+        delta = after["cpu_ticks"] - before["cpu_ticks"]
+        elapsed = time.monotonic() - started
+        process = {"cpu_seconds": delta / os.sysconf("SC_CLK_TCK"),
+                   "elapsed_seconds": elapsed,
+                   "rss_kib_before": before["rss_kib"], "rss_kib_after": after["rss_kib"]}
+    return {"schema": 1, "scope": args.scope, "concurrency": args.concurrency,
+            "platform": platform.system(), "process": process, "requests": results}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--port", type=int, required=True)
+    p.add_argument("--scope", choices=("isolated", "owner-site"), default="isolated")
+    p.add_argument("--samples", type=int, default=12)
+    p.add_argument("--concurrency", type=int, default=2)
+    p.add_argument("--pid", type=int, help="optional Linux process for CPU ticks and instantaneous RSS")
+    args = p.parse_args()
+    if not (1 <= args.port <= 65535 and 1 <= args.samples <= 40 and 1 <= args.concurrency <= 4):
+        p.error("expected valid port, samples 1..40 and concurrency 1..4")
+    if args.pid is not None and args.pid <= 0:
+        p.error("PID must be positive")
+    if args.scope == "owner-site" and (args.samples > 12 or args.concurrency != 1):
+        p.error("owner-site uses at most 12 samples and one concurrent request")
+    result = run(args)
+    print(json.dumps(result, indent=2, allow_nan=False))
+    return int(any(value["failures"] for value in result["requests"].values()))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
