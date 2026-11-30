@@ -10,6 +10,13 @@ if (!chrome || !/^\d{1,5}$/.test(port ?? "") || +port < 1 || +port > 65535) {
   throw Error("Usage: node benchmark_browser.mjs <Chromium binary> <local port>");
 }
 const origin = "http://127.0.0.1:" + port;
+const fixture = await fetch(origin + "/platform-api/health", {
+  signal: AbortSignal.timeout(2000), redirect: "error"
+});
+await fixture.body?.cancel();
+if (!fixture.ok || fixture.headers.get("X-Monitor-Phase0-Fixture") !== "v1") {
+  throw Error("Browser timing requires the Phase 0 fixture server");
+}
 const profile = await mkdtemp(join(tmpdir(), "monitor-phase0-"));
 const child = spawn(chrome, [
   "--headless", "--no-first-run", "--no-default-browser-check",
@@ -80,6 +87,7 @@ try {
   await command("Page.enable");
   await command("Network.enable");
   await command("Network.setCacheDisabled", {cacheDisabled:true});
+  await command("Network.setBypassServiceWorker", {bypass:true});
   await command("Fetch.enable", {patterns:[{urlPattern:"*"}]});
   const pages = [];
   for (const path of ["/", "/infra", "/ping"]) {
@@ -91,13 +99,14 @@ try {
     while (!timing && Date.now() - started < LIMIT) {
       const expression = "(() => {const n=performance.getEntriesByType('navigation')[0];" +
         "return location.href===" + JSON.stringify(url) + " && n?.loadEventEnd ? " +
-        "{dom_content_loaded_ms:n.domContentLoadedEventEnd, load_ms:n.loadEventEnd, ttfb_ms:n.responseStart, " +
+        "{status:n.responseStatus, dom_content_loaded_ms:n.domContentLoadedEventEnd, load_ms:n.loadEventEnd, ttfb_ms:n.responseStart, " +
         "resource_count:performance.getEntriesByType('resource').length} : null})()";
       const measured = await command("Runtime.evaluate", {expression, returnByValue:true});
       timing = measured.result.value;
       if (!timing) await delay(100);
     }
     if (!timing || interceptionFailed) throw Error("Browser measurement failed for " + path);
+    if (timing.status !== 200) throw Error("Unexpected HTTP status for " + path + ": " + timing.status);
     pages.push({path, ...timing});
   }
   console.log(JSON.stringify({schema:1, pages, intercepted_nonlocal_or_write:blocked.requests}, null, 2));

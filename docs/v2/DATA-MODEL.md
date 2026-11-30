@@ -19,7 +19,7 @@ V2.0 开始写上下线/身份、拓扑边、端口绑定、Workspace 配置与�
 
 设置 `journal_mode=WAL`，写连接池上限 1、可取消的写预算、每连接 `foreign_keys=ON`、有界 `busy_timeout`。重要配置、审计和事件默认以 `synchronous=FULL` 作为持久性验证档，`NORMAL` 对照用于评估吞吐与可接受的断电数据损失。开发入口使用本地文件系统，短读取事务，记录 WAL 体积、checkpoint 阻塞和剩余磁盘，磁盘满时明确失败并保留既有事务。迁移按 schema 版本和事务运行，未知新版本停写。备份用 `VACUUM INTO` 输出到新路径并校验恢复，校验结果持久化后才登记可用。稳定合同与最终基准阈值分开登记。 [SQLite PRAGMA](https://sqlite.org/pragma.html)
 
-Template 剥离历史及凭据；Backup 包含恢复所需状态并严格加密保护；Archive 同时保有 workspace.db、metrics/、topology/、reports/、config/、manifest.json 和 SHA256SUMS。详见[恢复与归档](MIGRATION-ROLLBACK.md)。
+Template 剥离历史及凭据；Backup 包含恢复所需状态并严格加密保护；Archive 的每个组件均须验证仅含授权 Workspace。单场归档保有 workspace.db、metrics/、topology/、reports/、config/、manifest.json 和 SHA256SUMS。详见[恢复与归档](MIGRATION-ROLLBACK.md)。
 
 ## Workspace、健康与配置事务补充
 

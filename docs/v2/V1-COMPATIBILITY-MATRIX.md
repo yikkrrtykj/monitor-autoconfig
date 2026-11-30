@@ -24,7 +24,7 @@
 | 路由 | V1 行为与迁移 |
 | --- | --- |
 | 页面 | `/`、`/control`、`/infra`、`/ping`、`/dhcp`、`/latency`、`/topology`、`/wireless`、`/match-5v5`、`/tournament-6`、`/tournament-64-2layer`、`/tournament-64-233`、`/tournament-64-332`。V1 尾斜杠保留端口和查询。V2 `/wireless` 退役，替代入口 System Health 与无线诊断外链；保留 `/incident` 及子路径、`/incident.js` 既有 410。 |
-| 代理/静态 | `/config.js`、`/topology/{edges.json,ap-attachments.json,isp_targets.json}` 公共允许名单，私有状态拒绝；V2 退役 AP 位置静态项目。Prometheus 仅查询/query_range 读代理，V2 以核心有界查询替代；禁止暴露 admin。Player `/player-targets/status` 和 POST `/player-targets/rescan` 按既有投影/操作迁移。 |
+| 代理/静态 | `/config.js`、`/topology/{edges.json,ap-attachments.json,isp_targets.json,isp-discovery-state.json}` 公共允许名单，私有状态拒绝；V2 退役 AP 位置静态项；ISP 发现状态保留现有消费语义，通过有界且按访问角色授权的投影交付。Prometheus 仅查询/query_range 读代理，V2 以核心有界查询替代；禁止暴露 admin。Player `/player-targets/status` 和 POST `/player-targets/rescan` 按既有投影/操作迁移。 |
 | Platform GET | `/platform-api` 前缀，健康、版本、auth/status；network/{devices,topology,ap-placement,isp,overview,traffic-bc}；network/nodes/{node}/{inspector,ports}、ports/{port}/history；config、config/apply-status、config/download；incidents；network/iperf3/{status,history}；network/dhcp/{settings,bindings}、network/dhcp；network/retire/pending。V2 退役 AP placement，其他按兼容角色迁移。 |
 | Platform 写入口 | POST auth/{login,change-password,logout}、config/{validate,save,apply,rollback}、incidents、test-alert、pre-check、network/iperf3[/stop]、network/retire/resolve、network/dhcp/{test,settings}；PATCH incidents/{id}；Custom Ping 的 GET/POST/PATCH/DELETE 位于 ping/targets，状态和历史子路径按目标协议验权、代次隔离。 |
 | Bridge/诊断 | Bridge 内部 health、LibreNMS webhook、飞书分发、retire 管理、巡检及卡片回调。Grafana、Loki/rsyslog/promtail、LibreNMS 为独立诊断链；V2.1 接管结构化被动事件前保留可用接收链。 |

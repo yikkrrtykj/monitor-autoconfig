@@ -23,18 +23,16 @@ python tools/phase0/benchmark.py --port 18088 --samples 24 --concurrency 4
 node tools/phase0/benchmark_browser.mjs /path/to/chromium 18088
 ```
 
-使用 V1 静态页面与 B/C 投影；健康路由、Prometheus 与采集时刻是合成服务。浏览器阻断所有页面发起的外部请求或写请求，报告阻断数；数值仅作工具校验。Node 22+，使用本地已安装的 Chromium，独立临时 profile。Linux 可加 `--pid` 记录独立进程 CPU 差值与瞬时 RSS，其他平台保留 null。另按相同 OS、网络、缓存状态重复采样，保留失败率，零样本结果保留 null。合并不同环境/模式的 P95 无效。
+使用 V1 静态页面与 B/C 投影；健康路由、Prometheus 与采集时刻是合成服务。浏览器工具仅运行在预检通过的离线夹具上，旁路 Service Worker，拒绝被拦截的跨源 HTTP 或写请求，HTTP 200 后才记录导航数值。数值仅作工具校验。Node 22+，使用本地已安装的 Chromium，独立临时 profile。Linux 可加 `--pid` 记录独立进程 CPU 差值与瞬时 RSS，其他平台保留 null。另按相同 OS、网络、缓存状态重复采样，保留失败率，零样本结果保留 null。合并不同环境/模式的 P95 无效。
 
 ## Owner 一次性现场只读量测（PENDING）
 
-仅在 Owner 决定并于对应站点执行。使用 V1 同 SHA、实际 8088 回环入口，只读请求不改变抓取、目标、配置或告警。现场只返回聚合 JSON、实际规模和测试窗口，过滤容器命名等标识。浏览器可在现场同版本设备执行无自动化并发的一次页面加载，远程访问时使用现有安全入口。当前阶段不提供故障注入命令。
+仅在 Owner 决定并于对应站点执行。使用 V1 同 SHA、实际 8088 回环入口，只读请求不改变抓取、目标、配置或告警。现场工具串行调用固定 HTTP GET 路由，单请求总时限 3 秒，本工具直达 Prometheus 的查询时限 2 秒；仅返回没有目标标识的延迟和聚合值、实际规模和测试窗口。现有 B/C API 的内部查询沿用 V1 自身预算。现场浏览器证据仅记录 Owner 在常规操作中手动观察到的首次加载。当前阶段不提供故障注入命令。
 
 ```sh
 # 在有 Phase 0 工具的单独目录执行，避免写入生产仓库。
 python tools/phase0/benchmark.py --port 8088 --scope owner-site --samples 12 --concurrency 1
 timeout 8s docker stats --no-stream --format '{{.CPUPerc}} {{.MemUsage}}' platform-api prometheus bigscreen
-# 有本地 Chromium 才执行，输出只包含固定页面、时间和计数。
-node tools/phase0/benchmark_browser.mjs /path/to/chromium 8088
 ```
 
 Prometheus `up` 只代表抓取存活与抓取新鲜度，不能代替设备源真实时间。不存在的 V1 指标标明 `PENDING/N/A`；接口样本/设备年龄、V1 生产并发、性能资源基线、专项真实 HA/故障发现证据各自记录缺口。禁止借生产测量改变频率。

@@ -160,12 +160,12 @@ archive-<workspace_id>-<timestamp>/
 * **三类归档产物明确区分**：
 * **Template（复盘/复用模板）**：用于下一场赛事快速初始化，剥离全部历史数据、监控指标与明文凭据。
 * **Backup（灾难恢复备份）**：用于升级前保护与异常回滚，包含完整运行时配置与状态。
-* **Archive（赛后长期归档）**：用于赛后复盘与 V2.2 历史回放，包含完整 `workspace.db` 与 `metrics/`。
+* **Archive（赛后长期归档）**：用于赛后复盘与 V2.2 历史回放，包含仅属于目标 Workspace 并验证完整的 `workspace.db` 与 `metrics/`。共享实例完整快照是受限灾备；未证明隔离范围时禁止单场导出、恢复或清理。
 
 
 * **Prometheus Admin API 安全与单场清理规程**：
 * 调用 Prometheus `/api/v1/admin/tsdb/snapshot` 需启用 `--web.enable-admin-api`。为防止暴露删库风险，Prometheus **必须严格绑定 `127.0.0.1` 或仅内部隔离网络可达**，严禁直接暴露给场馆局域网，统一由 Go Core 鉴权后内部触发。
-* 由于 TSDB Snapshot 打包当前在线实例全部 Block，单台便携服务器切换赛事时遵循强制闭环：**单场赛事结束 → 生成 Archive 归档包 → 执行 `SHA256SUMS` 校验与隔离恢复演练 → 验证通过后才允许清理在线 TSDB 与工作库 → 开启下一场赛事**。
+* 由于 TSDB Snapshot 打包当前在线实例全部 Block，已经证明确含单一 Workspace 的便携服务器切换赛事时遵循强制闭环：**单场赛事结束 → 生成 Archive 归档包 → 执行 `SHA256SUMS` 校验与隔离恢复演练 → 验证通过后才允许清理在线 TSDB 与工作库 → 开启下一场赛事**。
 
 
 * **保留周期区分**：在线监控数据的默认保留策略可基于 30 天评估，但该策略**不等于**离线 Archive 归档包的过期时间。
@@ -263,7 +263,7 @@ API 响应快不等于数据实时。系统必须在自监控面板（P0）中**
 2. **合同与矩阵冻结**：签字冻结 `V1-COMPATIBILITY-MATRIX.md` 与 `DATA-MODEL.md`（含稳定设备身份生命周期与 6 条业务铁律）。
 3. **SQLite 驱动验证**：完成 `modernc.org/sqlite` 在 WAL 模式 + 单写连接池 + `VACUUM INTO` 场景下的单机并发写入与崩溃恢复压测。
 4. **脱敏回放夹具录制**：基于真实赛场环境录制 `fixtures/`（SNMP Walk、Prometheus 历史切片、拓扑样本、典型故障剧本及黄金断言输出），完成 `FIXTURE-CONTRACT.md`。
-5. **性能基线采样**：记录 V1 生产环境的 API 延迟、数据新鲜度、首页耗时与资源占用，完成 `COLLECTION-CONTRACT.md` 与 `PERFORMANCE-CONTRACT.md`。
+5. **性能基线采样**：记录 V1 生产环境的 API 延迟、数据新鲜度、首页耗时与资源占用，完成 `COLLECTION-CONTRACT.md` 与 `PERFORMANCE-CONTRACT.md`。现场证据缺口按 [发布门禁](RELEASE-GATES.md) 单列，经 Owner 明确记录范围和补齐期限后方可临时放行隔离开发。
 
 
 

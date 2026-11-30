@@ -7,7 +7,9 @@ import math
 from pathlib import Path
 import platform
 import re
+import socket
 import statistics
+from threading import Timer
 import time
 from urllib.parse import urlencode
 
@@ -29,51 +31,90 @@ def quantiles(values):
     return result
 
 
+def interrupt_socket(connection):
+    try:
+        connection.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
 def request(port, path, query, deadline):
     started = time.perf_counter()
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    if deadline <= started:
+        return "budget", None, None
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=deadline - started)
+    timer = None
+    response = None
     try:
+        conn.connect()
+        remaining_seconds = deadline - time.perf_counter()
+        if remaining_seconds <= 0:
+            return "budget", None, None
+        # Keep the raw socket even when HTTPConnection detaches it for a
+        # close-delimited response. Interrupt headers and body at one deadline.
+        timer = Timer(remaining_seconds, interrupt_socket, args=(conn.sock,))
+        timer.daemon = True
+        timer.start()
         conn.request("GET", path + ("?" + urlencode(query) if query else ""),
                      headers={"Connection": "close"})
         response = conn.getresponse()
+        if time.perf_counter() >= deadline:
+            return "budget", None, None
         if response.status != 200:
             return response.status, None, None
-        chunks = []
         remaining = MAX_BODY + 1
-        while remaining:
-            budget = deadline - time.perf_counter()
-            if budget <= 0:
-                return "budget", None, None
-            # read1 returns control after one socket read so a slow stream
-            # cannot restart the overall response budget.
+        chunks = []
+        while remaining and time.perf_counter() < deadline:
             chunk = response.read1(min(32768, remaining))
             if not chunk:
                 break
             chunks.append(chunk)
             remaining -= len(chunk)
+        finished = time.perf_counter()
+        if finished >= deadline:
+            return "budget", None, None
         if not remaining:
             return "body-limit", None, None
+        if response.length not in (0, None):
+            return "incomplete-body", None, None
         payload = json.loads(b"".join(chunks))
         if not isinstance(payload, dict) or payload.get("status") == "error" or payload.get("ok") is False:
             return "api-error", None, None
-        if query and (payload.get("status") != "success" or not isinstance(payload.get("data"), dict)):
-            return "invalid-prometheus-response", None, None
-        return None, (time.perf_counter() - started) * 1000, payload
-    except (OSError, ValueError, http.client.HTTPException):
-        return "request-failed", None, None
+        if query:
+            expected_type = "matrix" if path.endswith("/query_range") else "vector"
+            data = payload.get("data")
+            if (payload.get("status") != "success" or not isinstance(data, dict)
+                    or data.get("resultType") != expected_type or not isinstance(data.get("result"), list)):
+                return "invalid-prometheus-response", None, None
+        elif payload.get("ok") is not True:
+            return "invalid-v1-response", None, None
+        return None, (finished - started) * 1000, payload
+    except TimeoutError:
+        return "budget", None, None
+    except (OSError, ValueError, RecursionError, http.client.HTTPException):
+        error = "budget" if time.perf_counter() >= deadline else "request-failed"
+        return error, None, None
     finally:
+        if timer is not None:
+            timer.cancel()
+        if response is not None:
+            response.close()
         conn.close()
 
 
 def vector(payload):
     values = []
-    for row in payload["data"].get("result", []):
+    for row in payload["data"]["result"]:
         try:
-            value = float(row["value"][1])
-        except (KeyError, IndexError, TypeError, ValueError):
-            continue
-        if math.isfinite(value) and value >= 0:
-            values.append(value)
+            point = row["value"]
+            if not isinstance(point, list) or len(point) != 2 or not isinstance(point[1], str):
+                return None
+            value = float(point[1])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(value) or value < 0:
+            return None
+        values.append(value)
     return values
 
 
@@ -82,26 +123,32 @@ def group(port, name, count, concurrency):
     if historical:
         end = int(time.time()) // 15 * 15
         route = "/prometheus/api/v1/query_range"
-        query = {"query": "up", "start": end - 300, "end": end, "step": 15}
+        query = {"query": "up", "start": end - 300, "end": end, "step": 15, "timeout": "2s"}
     else:
         route, expression = REQUESTS[name]
-        query = {"query": expression} if expression is not None else {}
+        query = {"query": expression, "timeout": "2s"} if expression is not None else {}
+    sample_group = name in ("collection_seconds", "freshness_seconds")
     latencies, sample_values, failures = [], [], {}
     run_started = time.perf_counter()
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
         def run(_):
             return request(port, route, query, time.perf_counter() + 3)
         for error, duration, payload in pool.map(run, range(count)):
+            if error is None and sample_group:
+                values = vector(payload)
+                if values is None:
+                    error = "invalid-prometheus-sample"
+                else:
+                    sample_values.extend(values)
             if error is not None:
                 key = str(error)
                 failures[key] = failures.get(key, 0) + 1
             else:
                 latencies.append(duration)
-                if name in ("collection_seconds", "freshness_seconds"):
-                    sample_values.extend(vector(payload))
     result = {"latency_ms": quantiles(latencies), "latency_samples_ms": [round(v, 4) for v in latencies],
               "failures": failures, "wall_ms": round((time.perf_counter() - run_started) * 1000, 4)}
-    if sample_values or name in ("collection_seconds", "freshness_seconds"):
+    if sample_group:
+        result["sample_status"] = "observed" if sample_values else "unknown" if failures else "empty"
         result["aggregated_vector_seconds"] = quantiles(sample_values)
         result["vector_mean_seconds"] = statistics.mean(sample_values) if sample_values else None
     return result

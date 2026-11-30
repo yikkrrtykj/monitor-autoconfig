@@ -176,9 +176,23 @@ func TestDatabaseQuotaFullKeepsCommittedRows(t *testing.T) {
 }
 
 func TestProcessCrashRecovery(t *testing.T) {
-	if path, mode := os.Getenv("MONITOR_PHASE0_CHILD_DB"), os.Getenv("MONITOR_PHASE0_CHILD_MODE"); path != "" {
+	const child = "phase0-crash-child"
+	args := os.Args
+	if len(args) >= 3 && args[len(args)-2] == child {
+		mode := args[len(args)-1]
 		if mode != "FULL" && mode != "NORMAL" {
 			t.Fatal("invalid child mode")
+		}
+		if _, err := os.Stat(".phase0-crash-test"); err != nil {
+			t.Fatal("child requires the test-owned directory", err)
+		}
+		const path = "crash.db"
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal("cannot allocate a fresh crash database", err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
 		}
 		db := initWAL(t, path, mode)
 		execSQL(t, db, "INSERT INTO sample VALUES (1, X'01')")
@@ -188,11 +202,15 @@ func TestProcessCrashRecovery(t *testing.T) {
 	}
 	for _, mode := range []string{"FULL", "NORMAL"} {
 		t.Run(mode, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "crash.db")
+			dir := t.TempDir()
+			path := filepath.Join(dir, "crash.db")
+			if err := os.WriteFile(filepath.Join(dir, ".phase0-crash-test"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestProcessCrashRecovery$")
-			cmd.Env = append(os.Environ(), "MONITOR_PHASE0_CHILD_DB="+path, "MONITOR_PHASE0_CHILD_MODE="+mode)
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestProcessCrashRecovery$", "--", child, mode)
+			cmd.Dir = dir
 			out, err := cmd.CombinedOutput()
 			var exit *exec.ExitError
 			if !errors.As(err, &exit) || exit.ExitCode() != 42 {

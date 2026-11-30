@@ -7,10 +7,10 @@
       "kind": "sanitized-real",
       "evidence": "V1 test_fixture_behaviors.py documents sanitized device/topology snapshots",
       "files": [
-        "snmp/cisco-3850.json",
-        "snmp/cisco-2960x.json",
-        "snmp/cisco-c1000-small-business.json",
-        "topology/hybrid-edge.json"
+        "librenms+grafana/tests/fixtures/snmp/cisco-3850.json",
+        "librenms+grafana/tests/fixtures/snmp/cisco-2960x.json",
+        "librenms+grafana/tests/fixtures/snmp/cisco-c1000-small-business.json",
+        "librenms+grafana/tests/fixtures/topology/hybrid-edge.json"
       ],
       "pytest": [
         "test_fixture_behaviors.py"
@@ -18,15 +18,16 @@
     },
     {
       "id": "shared-server-fdb",
-      "kind": "sanitized-real",
-      "evidence": "V1 server fixture replay; topology test data is retained by reference",
+      "kind": "legacy-test",
+      "evidence": "Frozen V1 server FDB and ARP regression data; site provenance unverified",
       "files": [
-        "librenms/server-fdb-sw45.json",
-        "librenms/server-fdb-sw46.json",
-        "librenms/server-arp.json"
+        "librenms+grafana/tests/fixtures/librenms/server-fdb-sw45.json",
+        "librenms+grafana/tests/fixtures/librenms/server-fdb-sw46.json",
+        "librenms+grafana/tests/fixtures/librenms/server-arp.json"
       ],
       "pytest": [
-        "test_topology_server_librenms.py::test_sw45_sw46_fixtures_cover_access_move_and_filtered_rows"
+        "test_topology_server_librenms.py::test_sw45_sw46_fixtures_cover_access_move_and_filtered_rows",
+        "test_topology_server_librenms.py::test_librenms_arp_normalizes_only_configured_servers_without_snmp"
       ]
     },
     {
@@ -55,6 +56,9 @@
       ],
       "local": [
         "test_contract.py::test_frozen_traffic_history"
+      ],
+      "files": [
+        "fixtures/v1/v1.0.0/traffic-history.json"
       ]
     },
     {
@@ -105,6 +109,9 @@
       ],
       "local": [
         "test_contract.py::test_physical_stage_fixture"
+      ],
+      "files": [
+        "fixtures/v1/v1.0.0/stage-layout.json"
       ]
     },
     {

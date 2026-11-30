@@ -22,11 +22,13 @@ class Server(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def reply(self, payload, content_type="application/json"):
+    def reply(self, payload, content_type="application/json", marker=False):
         if not isinstance(payload, bytes):
             payload = json.dumps(payload).encode()
         self.send_response(200)
         self.send_header("Content-Type", content_type)
+        if marker:
+            self.send_header("X-Monitor-Phase0-Fixture", "v1")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -35,7 +37,7 @@ class Server(BaseHTTPRequestHandler):
         request = urlsplit(self.path)
         path = request.path
         if path == "/platform-api/health":
-            return self.reply({"ok": True, "fixture": True})
+            return self.reply({"ok": True, "fixture": True}, marker=True)
         if path == "/platform-api/network/traffic-bc":
             return self.reply(traffic_bc.project(MAPPING, TRAFFIC, 120))
         if path.startswith("/prometheus/api/v1/query"):
