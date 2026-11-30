@@ -13,4 +13,4 @@
 
 当前测试含 SNMP 身份和接口、骨干 LLDP/CDP/FDB、服务器换线、选手、AP ICMP 和告警、Unpoller/Grafana 配置接线、WAN/Hillstone HA/Tunnel/SVI、DNS 和配置恢复。V2 实现后使用同样输入验证退休路由不到达旧展示、独立 AP 生成任务、真实指标连续性以及跨代置换。实际站点数据缺口见[遗留验收](V1-LEGACY-ACCEPTANCE.md)及[只读测量方案](PERFORMANCE-CONTRACT.md)。
 
-回放检查 manifest 所列夹具与 SHA-256 清单完全相符，拒绝空组与跳过的 Python 用例。SHA-256 只固定数据夹具；被回放的 V1 测试与源码取自当前工作树，因此 Phase 0 工作流也在 `librenms+grafana/**` 变更及 main 推送时运行，V1 行为或夹具漂移即失败。现场证据延期由 [发布门禁](RELEASE-GATES.md) 约束；兼容回放通过只证明已执行用例。
+回放检查 manifest 所列夹具与 SHA-256 清单完全相符，拒绝空组与跳过的 Python 用例。SHA-256 只固定数据夹具；被回放的 V1 测试与源码取自当前工作树，因此 Phase 0 工作流也在 `librenms+grafana/**` 变更及 main 推送时运行，V1 行为或夹具漂移即失败。v1.0.0 不原地改哈希：V1 合法修改所固定夹具或被回放用例时，在同一 PR 新建 `fixtures/v1/<新版本>/` 并更新回放入口，经审查后合并。现场证据延期由 [发布门禁](RELEASE-GATES.md) 约束；兼容回放通过只证明已执行用例。

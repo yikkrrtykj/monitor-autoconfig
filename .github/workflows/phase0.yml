@@ -8,7 +8,8 @@ on:
       - 'docs/v2/**'
       - 'fixtures/v1/**'
       - 'tools/phase0/**'
-      - 'librenms+grafana/**'
+      # `+` is a filter metacharacter; escape it to match the literal V1 directory.
+      - 'librenms\+grafana/**'
       - '.github/workflows/phase0.yml'
   push:
     branches: [main]
@@ -17,7 +18,8 @@ on:
       - 'docs/v2/**'
       - 'fixtures/v1/**'
       - 'tools/phase0/**'
-      - 'librenms+grafana/**'
+      # `+` is a filter metacharacter; escape it to match the literal V1 directory.
+      - 'librenms\+grafana/**'
       - '.github/workflows/phase0.yml'
 
 permissions:
