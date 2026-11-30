@@ -16,7 +16,7 @@
 
 | 类型 | 内容 | 授权 |
 | --- | --- | --- |
-| SQLite 实例备份 | 全部 Workspace 的 `VACUUM INTO` 一致性副本、`manifest.json`、`manifest.hmac`、`SHA256SUMS` | 仅 Admin 创建、校验、恢复 |
+| SQLite 实例备份 | 全部 Workspace 的 `VACUUM INTO` 一致性副本（AES-256-GCM 按 64 KiB 分块加密，密钥由 HKDF-SHA256 从实例密钥按备份 ID 派生；不保留明文）、`manifest.json`、`manifest.hmac`、`SHA256SUMS` | 仅 Admin 创建、校验、恢复 |
 | 单 Workspace Archive | 证明仅含该 Workspace 的 SQLite 与时序导出 | Admin；范围无法证明即阻断 |
 | 实例灾备 | 含全局 TSDB 的原生快照 | 仅 Admin；不得冒充单 Workspace 归档 |
 

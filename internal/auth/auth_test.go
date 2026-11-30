@@ -240,7 +240,10 @@ func TestKioskCredentialLifecycle(t *testing.T) {
 	if kioskSession.ExpiresAt.After(cred.ExpiresAt) {
 		t.Fatal("kiosk session outlives its credential")
 	}
-	if err := svc.RevokeKiosk(ctx, op, cred.ID); err != nil {
+	if err := svc.RevokeKiosk(ctx, op, "ws-b", cred.ID); err == nil {
+		t.Fatal("revoked through another workspace path")
+	}
+	if err := svc.RevokeKiosk(ctx, op, "ws-a", cred.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := svc.Authenticate(ctx, kioskSession.Token); err == nil {

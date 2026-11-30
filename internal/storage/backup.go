@@ -24,7 +24,8 @@ import (
 const BackupFormat = "monitor-v2-instance-sqlite-backup"
 
 const (
-	backupDBName       = "monitor.db"
+	backupDBName       = "monitor.db.enc"
+	encryptionScheme   = "AES-256-GCM/64KiB-chunks/HKDF-SHA256"
 	backupManifestName = "manifest.json"
 	backupMACName      = "manifest.hmac"
 	backupSumsName     = "SHA256SUMS"
@@ -36,6 +37,7 @@ type Signer interface {
 	ActiveID() string
 	Sign(data []byte) (keyID, mac string, err error)
 	Verify(keyID string, data []byte, mac string) error
+	DeriveKey(keyID string, salt []byte, purpose string) ([]byte, error)
 }
 
 // BackupManifest describes one backup.
@@ -47,8 +49,10 @@ type BackupManifest struct {
 	CreatedAt     string `json:"created_at"`
 	SchemaVersion int    `json:"schema_version"`
 	DBFile        string `json:"db_file"`
-	DBSHA256      string `json:"db_sha256"`
-	DBBytes       int64  `json:"db_bytes"`
+	DBSHA256      string `json:"db_sha256"` // ciphertext
+	DBBytes       int64  `json:"db_bytes"`  // ciphertext
+	PlainSHA256   string `json:"plain_sha256"`
+	Encryption    string `json:"encryption"`
 	KeyID         string `json:"key_id"`
 }
 
@@ -76,15 +80,32 @@ func (s *Store) Backup(ctx context.Context, root string, signer Signer, now time
 			_ = os.RemoveAll(dir)
 		}
 	}()
+	plainPath := filepath.Join(dir, ".plain.db")
 	dbPath := filepath.Join(dir, backupDBName)
+	defer os.Remove(plainPath)
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	if _, err := s.writer.ExecContext(ctx, "VACUUM INTO ?", dbPath); err != nil {
+	if _, err := s.writer.ExecContext(ctx, "VACUUM INTO ?", plainPath); err != nil {
 		return BackupManifest{}, "", classify("vacuum into", err)
 	}
-	schema, err := verifyDatabaseFile(ctx, dbPath)
+	schema, err := verifyDatabaseFile(ctx, plainPath)
 	if err != nil {
 		return BackupManifest{}, "", fmt.Errorf("verify fresh backup: %w", err)
+	}
+	plainDigest, _, err := fileSHA256(plainPath)
+	if err != nil {
+		return BackupManifest{}, "", err
+	}
+	// Backups carry credential hashes: only the encrypted copy is kept.
+	key, err := signer.DeriveKey(signer.ActiveID(), []byte(id), encPurpose)
+	if err != nil {
+		return BackupManifest{}, "", fmt.Errorf("derive backup key: %w", err)
+	}
+	if err := encryptFile(plainPath, dbPath, id, key); err != nil {
+		return BackupManifest{}, "", fmt.Errorf("encrypt backup: %w", err)
+	}
+	if err := os.Remove(plainPath); err != nil {
+		return BackupManifest{}, "", err
 	}
 	digest, size, err := fileSHA256(dbPath)
 	if err != nil {
@@ -92,7 +113,7 @@ func (s *Store) Backup(ctx context.Context, root string, signer Signer, now time
 	}
 	manifest := BackupManifest{Format: BackupFormat, FormatVersion: 1, Scope: "instance", ID: id,
 		CreatedAt: now.UTC().Format(time.RFC3339Nano), SchemaVersion: schema, DBFile: backupDBName,
-		DBSHA256: digest, DBBytes: size}
+		DBSHA256: digest, DBBytes: size, PlainSHA256: plainDigest, Encryption: encryptionScheme}
 	raw, keyID, mac, err := signManifest(&manifest, signer)
 	if err != nil {
 		return BackupManifest{}, "", err
@@ -169,7 +190,8 @@ func VerifyBackup(ctx context.Context, dir string, signer Signer) (BackupManifes
 	if err := decoder.Decode(&m); err != nil {
 		return BackupManifest{}, apperr.Wrap(apperr.CodeIntegrity, "backup manifest malformed", err)
 	}
-	if m.Format != BackupFormat || m.FormatVersion != 1 || m.Scope != "instance" || m.DBFile != backupDBName || m.KeyID != keyID {
+	if m.Format != BackupFormat || m.FormatVersion != 1 || m.Scope != "instance" || m.DBFile != backupDBName ||
+		m.KeyID != keyID || m.Encryption != encryptionScheme || len(m.PlainSHA256) != 64 {
 		return BackupManifest{}, apperr.New(apperr.CodeIntegrity, "unsupported backup manifest")
 	}
 	if m.SchemaVersion < 1 || m.SchemaVersion > LatestSchemaVersion() {
@@ -183,7 +205,18 @@ func VerifyBackup(ctx context.Context, dir string, signer Signer) (BackupManifes
 	if digest != m.DBSHA256 || size != m.DBBytes {
 		return BackupManifest{}, apperr.New(apperr.CodeIntegrity, "backup database does not match its manifest")
 	}
-	schema, err := verifyDatabaseFile(ctx, dbPath)
+	plain, err := os.CreateTemp(dir, ".verify-*.db")
+	if err != nil {
+		return BackupManifest{}, err
+	}
+	plainPath := plain.Name()
+	plain.Close()
+	os.Remove(plainPath)
+	defer os.Remove(plainPath)
+	if err := decryptBackup(dbPath, plainPath, m, signer); err != nil {
+		return BackupManifest{}, err
+	}
+	schema, err := verifyDatabaseFile(ctx, plainPath)
 	if err != nil {
 		return BackupManifest{}, apperr.Wrap(apperr.CodeIntegrity, "backup database failed verification", err)
 	}
@@ -213,12 +246,11 @@ func RestoreIsolated(ctx context.Context, dir, target string, signer Signer) (Ba
 		return BackupManifest{}, err
 	}
 	temp := target + ".restoring"
-	if err := copyFileSync(filepath.Join(dir, backupDBName), temp); err != nil {
-		_ = os.Remove(temp)
+	if err := decryptBackup(filepath.Join(dir, backupDBName), temp, m, signer); err != nil {
 		return BackupManifest{}, err
 	}
 	digest, _, err := fileSHA256(temp)
-	if err != nil || digest != m.DBSHA256 {
+	if err != nil || digest != m.PlainSHA256 {
 		_ = os.Remove(temp)
 		return BackupManifest{}, apperr.New(apperr.CodeIntegrity, "restored copy does not match backup")
 	}
@@ -230,6 +262,23 @@ func RestoreIsolated(ctx context.Context, dir, target string, signer Signer) (Ba
 		return BackupManifest{}, err
 	}
 	return m, nil
+}
+
+// decryptBackup decrypts with the manifest's key and checks the plaintext hash.
+func decryptBackup(src, dst string, m BackupManifest, signer Signer) error {
+	key, err := signer.DeriveKey(m.KeyID, []byte(m.ID), encPurpose)
+	if err != nil {
+		return apperr.Wrap(apperr.CodeIntegrity, "backup key unavailable or revoked", err)
+	}
+	if err := decryptFile(src, dst, m.ID, key); err != nil {
+		return apperr.Wrap(apperr.CodeIntegrity, "backup decryption failed", err)
+	}
+	digest, _, err := fileSHA256(dst)
+	if err != nil || digest != m.PlainSHA256 {
+		os.Remove(dst)
+		return apperr.New(apperr.CodeIntegrity, "decrypted backup does not match its manifest")
+	}
+	return nil
 }
 
 func verifyDatabaseFile(ctx context.Context, path string) (int, error) {
@@ -303,27 +352,6 @@ func writeFileSync(path string, data []byte) error {
 		return err
 	}
 	return file.Close()
-}
-
-func copyFileSync(from, to string) error {
-	src, err := os.Open(from)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
-	dst, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(dst, src); err != nil {
-		dst.Close()
-		return err
-	}
-	if err := dst.Sync(); err != nil {
-		dst.Close()
-		return err
-	}
-	return dst.Close()
 }
 
 func syncDir(path string) error {

@@ -607,6 +607,17 @@ func TestBackupRestoreAsPrimary(t *testing.T) {
 	// Writes after the backup must not appear in the restored copy.
 	addWorkspace(t, s, "after-backup")
 
+	// Only ciphertext is kept: no plaintext SQLite file or header remains.
+	entries, _ := os.ReadDir(backupDir)
+	for _, e := range entries {
+		raw, _ := os.ReadFile(filepath.Join(backupDir, e.Name()))
+		if strings.HasPrefix(string(raw), "SQLite format 3") || strings.HasSuffix(e.Name(), ".db") {
+			t.Fatalf("plaintext database left in backup: %s", e.Name())
+		}
+		if strings.Contains(string(raw), "FOC0001") {
+			t.Fatalf("business value readable in backup file %s", e.Name())
+		}
+	}
 	target := filepath.Join(dir, "restore", "monitor.db")
 	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys); err != nil {
 		t.Fatal(err)
@@ -640,7 +651,7 @@ func TestRestoreRejectsTamperingAndUntrustedKeys(t *testing.T) {
 	copyBackup := func(name string) string {
 		out := filepath.Join(dir, name)
 		os.Mkdir(out, 0o700)
-		for _, f := range []string{"monitor.db", "manifest.json", "manifest.hmac", "SHA256SUMS"} {
+		for _, f := range []string{"monitor.db.enc", "manifest.json", "manifest.hmac", "SHA256SUMS"} {
 			raw, err := os.ReadFile(filepath.Join(backupDir, f))
 			if err != nil {
 				t.Fatal(err)
@@ -659,7 +670,7 @@ func TestRestoreRejectsTamperingAndUntrustedKeys(t *testing.T) {
 	}
 	// Database bytes changed: hash mismatch.
 	corrupt := copyBackup("corrupt")
-	dbPath := filepath.Join(corrupt, "monitor.db")
+	dbPath := filepath.Join(corrupt, "monitor.db.enc")
 	data, _ := os.ReadFile(dbPath)
 	data[len(data)-10] ^= 0xff
 	os.WriteFile(dbPath, data, 0o600)
@@ -787,5 +798,58 @@ func TestNormalModeIsAppliedPerConnection(t *testing.T) {
 	}
 	if _, err := Open(context.Background(), filepath.Join(t.TempDir(), "o.db"), Options{Synchronous: "OFF"}); err == nil {
 		t.Fatal("synchronous=OFF must be rejected")
+	}
+}
+
+func TestEncryptionDetectsTamperTruncationAndSplicing(t *testing.T) {
+	dir := t.TempDir()
+	plain := filepath.Join(dir, "plain")
+	data := make([]byte, 3*encChunk+123)
+	for i := range data {
+		data[i] = byte(i * 7)
+	}
+	os.WriteFile(plain, data, 0o600)
+	key := make([]byte, 32)
+	enc := filepath.Join(dir, "enc")
+	if err := encryptFile(plain, enc, "backup-a", key); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "out")
+	if err := decryptFile(enc, out, "backup-a", key); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(out); string(got) != string(data) {
+		t.Fatal("round trip changed data")
+	}
+	sealed, _ := os.ReadFile(enc)
+	cases := map[string]func() ([]byte, string, []byte){
+		"bit flip": func() ([]byte, string, []byte) {
+			b := append([]byte{}, sealed...)
+			b[100] ^= 1
+			return b, "backup-a", key
+		},
+		"truncated": func() ([]byte, string, []byte) { return sealed[:len(sealed)-200], "backup-a", key },
+		"drop last chunk": func() ([]byte, string, []byte) {
+			last := len(encMagic)
+			for i := 0; i < 3; i++ {
+				last += 4 + int(uint32(sealed[last])<<24|uint32(sealed[last+1])<<16|uint32(sealed[last+2])<<8|uint32(sealed[last+3]))
+			}
+			return sealed[:last], "backup-a", key
+		},
+		"other backup id": func() ([]byte, string, []byte) { return sealed, "backup-b", key },
+		"wrong key":       func() ([]byte, string, []byte) { k := make([]byte, 32); k[0] = 1; return sealed, "backup-a", k },
+	}
+	for name, mk := range cases {
+		raw, id, k := mk()
+		path := filepath.Join(dir, "case")
+		os.WriteFile(path, raw, 0o600)
+		dst := filepath.Join(dir, "case-out")
+		if err := decryptFile(path, dst, id, k); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+		if _, err := os.Stat(dst); err == nil {
+			t.Errorf("%s: partial plaintext left behind", name)
+		}
+		os.Remove(path)
 	}
 }

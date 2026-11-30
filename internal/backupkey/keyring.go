@@ -8,6 +8,7 @@
 package backupkey
 
 import (
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -133,4 +134,17 @@ func (k *Keyring) Verify(kid string, data []byte, macHex string) error {
 		return ErrUntrusted
 	}
 	return nil
+}
+
+// DeriveKey returns a 32-byte key for purpose, derived with HKDF-SHA256 from
+// key kid and salt. Revoked or missing keys derive nothing.
+func (k *Keyring) DeriveKey(kid string, salt []byte, purpose string) ([]byte, error) {
+	if kid == "" || strings.ContainsAny(kid, `/\.`) || k.revoked[kid] {
+		return nil, ErrUntrusted
+	}
+	secret, err := k.load(kid)
+	if err != nil {
+		return nil, ErrUntrusted
+	}
+	return hkdf.Key(sha256.New, secret, salt, purpose, 32)
 }

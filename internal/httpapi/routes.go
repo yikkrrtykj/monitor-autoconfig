@@ -310,7 +310,7 @@ func (s *Server) issueKiosk(w http.ResponseWriter, r *http.Request, rc *requestC
 }
 
 func (s *Server) revokeKiosk(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
-	if err := s.deps.Auth.RevokeKiosk(r.Context(), rc.principal, r.PathValue("id")); err != nil {
+	if err := s.deps.Auth.RevokeKiosk(r.Context(), rc.principal, rc.ws, r.PathValue("id")); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)

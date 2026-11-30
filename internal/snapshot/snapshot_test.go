@@ -122,6 +122,11 @@ func TestStaleAndFailedSourcesDegradeToUnknown(t *testing.T) {
 	if b.NetworkHealth != "unknown" || b.Infra.Up != 0 {
 		t.Fatalf("stale up must not count as up: %+v", b)
 	}
+	for _, src := range b.Coverage.Sources {
+		if src.Source == "icmp" && (src.Freshness != "stale" || src.MissingReason != "older than max age" || src.CollectedAt == nil) {
+			t.Fatalf("an old successful run must mark the source stale: %+v", src)
+		}
+	}
 	f.run(t, "icmp", f.now.Add(-10*time.Second), "", f.infra("core", "up"), f.infra("stage-a", "up"), f.infra("stage-b", "up"))
 	if b := compute(t, f); b.NetworkHealth != "normal" {
 		t.Fatalf("fresh run: %s", b.NetworkHealth)

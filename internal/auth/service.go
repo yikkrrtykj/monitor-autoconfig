@@ -362,11 +362,12 @@ func (s *Service) IssueKiosk(ctx context.Context, actor Principal, ws string, tt
 }
 
 // RevokeKiosk revokes a kiosk credential and every session made from it.
-func (s *Service) RevokeKiosk(ctx context.Context, actor Principal, id string) error {
+func (s *Service) RevokeKiosk(ctx context.Context, actor Principal, workspaceID, id string) error {
 	return s.store.Write(ctx, func(tx *sql.Tx) error {
 		var ws, principal string
 		err := tx.QueryRowContext(ctx, `SELECT workspace_id, principal_id FROM kiosk_tokens WHERE id=?`, id).Scan(&ws, &principal)
-		if errors.Is(err, sql.ErrNoRows) || err == nil && !actor.Can(ActionKioskManage, ws) {
+		// The credential must belong to the Workspace named in the request.
+		if errors.Is(err, sql.ErrNoRows) || err == nil && (ws != workspaceID || !actor.Can(ActionKioskManage, ws)) {
 			return apperr.New(apperr.CodeNotFound, "kiosk credential not found")
 		}
 		if err != nil {
