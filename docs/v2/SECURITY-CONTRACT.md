@@ -28,8 +28,7 @@
   2. 核对哈希与大小。
   3. 打开副本，执行 `integrity_check` 与 `foreign_key_check`，校验 schema 不高于当前二进制。
   4. 写入不存在的新路径。
-  
-  不覆盖活动库；提升为主库属单独授权步骤。导入一律视为不可信输入：大小、数量和 schema 有界，并逐组件核对 `workspace_id`。
+- 恢复不覆盖活动库；提升为主库属单独授权步骤。导入一律视为不可信输入：大小、数量和 schema 有界，并逐组件核对 `workspace_id`。
 - 恢复、导入、导出和下载均在服务端授权，并写审计。普通用户不得触发全局恢复，跨 Workspace 注入一律拒绝。
 
 ### Prometheus Workspace 隔离
