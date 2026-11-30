@@ -21,4 +21,8 @@ Phase 0 现场证据缺失时默认保持 PENDING。真实赛事期间可提议�
 2. V2.0 上线前通过 V1 对等（仅批准退役项除外）、72h 影子比对、性能、旧数据导入与分级回滚、双架构和独立竞态任务、离线零外部请求、台前电视墙可读性及大屏服务端权限。生产切换须获单独授权。
 3. V2.1 完成现场排障闭环与发现延迟实测；V2.2 启动前 V2.1 至少稳定运行两场真实赛事；V2.3+ 以实际容量证据启动。
 
-**MERGE HOLD / V2.0 IMPLEMENTATION HOLD / PRODUCTION HOLD** 在 Owner 独立审阅和正式授权之前有效。
+## 当前状态
+
+Phase 0：Owner 已批准 **PHASE 0 EXIT APPROVED WITH DEFERRALS**，PR #161 已合并（`5a809c2`）。历史验收结果保留 PARTIAL_PASS，批准延期 D1–D5 见 [#160 决定记录](https://github.com/yikkrrtykj/monitor-autoconfig/issues/160#issuecomment-7290640663)。这些延期只解除隔离开发的阻塞，V2.0 性能对照、相关现场对等验收和生产切换门禁维持原状。人工安全签署须在生产发布前完成。
+
+V2.0-A 已授权隔离实施（[#162](https://github.com/yikkrrtykj/monitor-autoconfig/issues/162)）。**V2.0-A MERGE HOLD / V2.0-B HOLD / PRODUCTION HOLD** 在 Owner 独立审查和正式授权之前有效。开发代理的自审不算独立审查。

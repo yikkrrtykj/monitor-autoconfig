@@ -2,7 +2,7 @@
 
 * **文档路径**：`docs/v2/MASTER-ROADMAP.md`
 * **目标项目**：`monitor-autoconfig`
-* **文档状态**：`OWNER-CONFIRMED ARCHITECTURE / PHASE 0 QUALIFICATION PENDING`
+* **文档状态**：`OWNER-CONFIRMED ARCHITECTURE / PHASE 0 EXIT APPROVED WITH DEFERRALS`（历史结果 PARTIAL_PASS，见 [#160 Owner 决定](https://github.com/yikkrrtykj/monitor-autoconfig/issues/160#issuecomment-7290640663)；V2.0 跟踪 [#162](https://github.com/yikkrrtykj/monitor-autoconfig/issues/162)）
 * **架构基线**：Go 模块化单体 + React + TypeScript + SQLite（WAL）+ 现有 Prometheus 采集生态
 * **范围锁定**：固定 30 项总体需求，不再新增产品功能；本文件作为后续 AI 分阶段开发、独立审查与生产验收的总合同
 
