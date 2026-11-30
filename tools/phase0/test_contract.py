@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 V1 = ROOT / "librenms+grafana"
@@ -56,6 +57,8 @@ def test_frozen_dashboard_and_scrape_rendering(tmp_path):
 
 
 def test_frozen_traffic_history():
+    if str(V1) not in sys.path:
+        sys.path.insert(0, str(V1))
     from tests.test_platform_traffic_bc import fake, mapping
     from platform_api import traffic_bc
 

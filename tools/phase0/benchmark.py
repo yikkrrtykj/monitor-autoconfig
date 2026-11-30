@@ -21,14 +21,31 @@ REQUESTS = {
     "freshness_seconds": ("/prometheus/api/v1/query", "time() - timestamp(up)"),
 }
 MAX_BODY = 2 * 1024 * 1024
+# Nearest-rank tail quantiles below these sizes only restate the maximum.
+MIN_SAMPLES = {"p50": 1, "p95": 20, "p99": 100}
 
 
 def quantiles(values):
     ordered = sorted(values)
     result = {"samples": len(ordered)}
     for label, quantile in (("p50", .50), ("p95", .95), ("p99", .99)):
-        result[label] = round(ordered[math.ceil(len(ordered) * quantile) - 1], 4) if ordered else None
+        enough = len(ordered) >= MIN_SAMPLES[label]
+        result[label] = round(ordered[math.ceil(len(ordered) * quantile) - 1], 4) if enough else None
     return result
+
+
+def is_phase0_fixture(port):
+    """Return True only when the loopback port answers as the Phase 0 fixture."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        conn.request("GET", "/platform-api/health", headers={"Connection": "close"})
+        response = conn.getresponse()
+        response.read(4096)
+        return response.status == 200 and response.getheader("X-Monitor-Phase0-Fixture") == "v1"
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
 
 
 def interrupt_socket(connection):
@@ -205,6 +222,8 @@ def main():
         p.error("PID must be positive")
     if args.scope == "owner-site" and (args.samples > 12 or args.concurrency != 1):
         p.error("owner-site uses at most 12 samples and one concurrent request")
+    if args.scope == "isolated" and not is_phase0_fixture(args.port):
+        p.error("isolated scope requires the Phase 0 fixture server; use --scope owner-site only when approved")
     result = run(args)
     print(json.dumps(result, indent=2, allow_nan=False))
     return int(any(value["failures"] for value in result["requests"].values()))

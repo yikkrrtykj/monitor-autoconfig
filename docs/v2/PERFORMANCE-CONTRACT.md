@@ -23,7 +23,7 @@ python tools/phase0/benchmark.py --port 18088 --samples 24 --concurrency 4
 node tools/phase0/benchmark_browser.mjs /path/to/chromium 18088
 ```
 
-使用 V1 静态页面与 B/C 投影；健康路由、Prometheus 与采集时刻是合成服务。浏览器工具仅运行在预检通过的离线夹具上，旁路 Service Worker，拒绝被拦截的跨源 HTTP 或写请求，HTTP 200、必要资源与 API 成功、无未捕获运行异常且关键区域可见后才记录导航数值。导航 load 与按轮询观测的关键区域就绪时间分列。数值仅作工具校验。Node 22+，使用本地已安装的 Chromium，独立临时 profile。Linux 可加 `--pid` 记录独立进程 CPU 差值与瞬时 RSS，其他平台保留 null。另按相同 OS、网络、缓存状态重复采样，保留失败率，零样本结果保留 null。合并不同环境/模式的 P95 无效。
+使用 V1 静态页面与 B/C 投影；健康路由、Prometheus 与采集时刻是合成服务。浏览器工具仅运行在预检通过的离线夹具上，旁路 Service Worker，拒绝被拦截的跨源 HTTP 或写请求，HTTP 200、必要资源与 API 成功、无未捕获运行异常且关键区域可见后才记录导航数值。导航 load 与按轮询观测的关键区域就绪时间分列。数值仅作工具校验。Node 22+，使用本地已安装的 Chromium，独立临时 profile。Linux 可加 `--pid` 记录独立进程 CPU 差值与瞬时 RSS，其他平台保留 null。另按相同 OS、网络、缓存状态重复采样，保留失败率，零样本结果保留 null。最近秩 P95 少于 20、P99 少于 100 个成功样本时输出 null，原始样本照常保留。`--scope isolated` 先确认端口返回夹具标记，否则拒绝运行。合并不同环境/模式的 P95 无效。
 
 ## Owner 一次性现场只读量测（PENDING）
 

@@ -269,4 +269,15 @@ func TestIsolatedFilesystemFull(t *testing.T) {
 	if got := number(t, db, "SELECT count(*) FROM sample WHERE id=2"); got != 0 {
 		t.Fatalf("failed write persisted: %d", got)
 	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := open(t, filepath.Join(dir, "space.db"))
+	var integrity string
+	if err := reopened.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
+		t.Fatalf("integrity after ENOSPC=%q: %v", integrity, err)
+	}
+	if got := number(t, reopened, "SELECT count(*) FROM sample WHERE id=1 AND payload=X'01'"); got != 1 {
+		t.Fatalf("committed row lost after reopen: %d", got)
+	}
 }

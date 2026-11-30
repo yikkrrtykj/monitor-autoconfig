@@ -117,6 +117,10 @@
     {
       "id": "apply-pending-and-recovery",
       "kind": "synthetic",
+      "files": [
+        "librenms+grafana/tests/fixtures/config/event-config-v0.yml",
+        "librenms+grafana/tests/fixtures/config/event-config-v1.yml"
+      ],
       "pytest": [
         "test_platform_apply_runtime.py",
         "test_platform_transactions.py"
@@ -129,6 +133,9 @@
     {
       "id": "retired-incident-and-read-acl",
       "kind": "synthetic",
+      "files": [
+        "librenms+grafana/tests/fixtures/config/event-config-future-v2.yml"
+      ],
       "pytest": [
         "test_platform_auth.py",
         "test_platform_incidents.py"

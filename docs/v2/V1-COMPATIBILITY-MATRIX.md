@@ -36,7 +36,7 @@
 | Controller → Unpoller `unifi` Compose profile → Prometheus `unifi` → `grafana-provisioning/dashboard-json/unifi-ap.json` | 完整保留，独立验证 dashboard 的数据源和指标；独立外链不改变页面离线性 |
 | Collector `generate-topology-edges.py` AP inventory → 同目录 `ap-ping-targets.json` → `prometheus-gen-config.sh` `infra-ap-ping` file_sd → Blackbox → Ping/AP 异常 | V2 移为独立轻量任务。MAC/IP 冲突拒绝借用、原子发布、过期标记；控制器在线与 ICMP 双态，未发布或查询失败有界降级。AP 与 player 都不在原基础设施统计分母，Bridge 独立处理 |
 | Controller/Unpoller → `alertmanager-feishu-bridge.py` + `feishu_bridge/online_identity.py` → AP 自动 SNMP 纳管、部署/离线/恢复与持久去重 | 保持原身份/告警生命周期、配置管理、四开关。任何离线回放使用模拟投递 |
-| Collector `collect_librenms_fdb_inventory`、`build_librenms_fdb_candidates` 与 ARP/FDB 服务器端口、`discover-switch-targets.py` 交换机准入、`generate-player-targets.py` BRIDGE/Q-BRIDGE 扫描 | 仅移除 AP 端口推断专用调用者，保留共享基础解析、服务器持久位置、交换机识别和无线 seat 发现。交换机准入依赖 SNMP 身份，骨干消费者还需邻居、端口和必要 FDB，不把这些链写成单一 AP 注册步骤 |
+| Collector `collect_librenms_fdb_inventory`、`build_librenms_fdb_candidates`、共享 SNMP `lookup_fdb_ifindex`/`lookup_fdb_ifindex_result`（AP 与服务器路径共用）及 `aps or servers` 共享清单门控，ARP/FDB 服务器端口与 BS `topology.js`/`app.js` 的 `source === "fdb"` 服务器挂接边，`generate-player-targets.py` BRIDGE/Q-BRIDGE 扫描；`discover-switch-targets.py` 仅为交换机准入依赖、不读 FDB。保留 `TOPOLOGY_LIBRENMS_FDB_MAX_AGE_SECONDS`、`PLAYER_REFRESH_FDB*`，仅随 AP 定位退役 `TOPOLOGY_AP_FDB_*`、`TOPOLOGY_AP_SHADOW_*` 与 AP 可达影子开关 | 仅移除 AP 端口推断专用调用者，保留共享基础解析、服务器持久位置、交换机识别和无线 seat 发现。交换机准入依赖 SNMP 身份，骨干消费者还需邻居、端口和必要 FDB，不把这些链写成单一 AP 注册步骤 |
 | AP 公共 attachment、私有 placement/reachability shadow、BS Wireless、Topology AP 模型 | Owner 批准退役整套定位展示及影子。独立 AP ICMP 是保留链，旧深链接应具明确退役响应；保留历史时序/告警数据。现有定位走有界 GET，资源收益需实测 |
 
 六条强制业务规则由 [Roadmap](MASTER-ROADMAP.md) 统一定义。

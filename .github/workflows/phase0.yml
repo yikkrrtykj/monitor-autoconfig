@@ -8,6 +8,16 @@ on:
       - 'docs/v2/**'
       - 'fixtures/v1/**'
       - 'tools/phase0/**'
+      - 'librenms+grafana/**'
+      - '.github/workflows/phase0.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'AGENTS.md'
+      - 'docs/v2/**'
+      - 'fixtures/v1/**'
+      - 'tools/phase0/**'
+      - 'librenms+grafana/**'
       - '.github/workflows/phase0.yml'
 
 permissions:
@@ -36,7 +46,7 @@ jobs:
       - name: Check contract references
         if: github.head_ref != 'codex/monitor-v2-phase-0'
         run: python tools/phase0/check_contract.py
-      - run: python -m pytest -q tools/phase0/test_benchmark.py
+      - run: python -m pytest -q tools/phase0
       - run: python tools/phase0/replay.py
       - name: Run local V1 benchmark
         shell: bash
@@ -129,7 +139,10 @@ jobs:
           volume=$(mktemp -d)
           trap 'umount "$volume" 2>/dev/null || true; rmdir "$volume"' EXIT
           mount -t tmpfs -o size=4m,mode=700,uid="$SUDO_UID",gid="$SUDO_GID",nosuid,nodev,noexec tmpfs "$volume"
-          runuser -u "$SUDO_USER" -- env MONITOR_PHASE0_ENOSPC_DIR="$volume" "$1" -test.v -test.run '^TestIsolatedFilesystemFull$' -test.timeout=30s
+          runuser -u "$SUDO_USER" -- env MONITOR_PHASE0_ENOSPC_DIR="$volume" "$1" -test.v -test.run '^TestIsolatedFilesystemFull$' -test.timeout=30s \
+            | tee "$volume.log"
+          grep -qx -- '--- PASS: TestIsolatedFilesystemFull ([0-9.]*s)' "$volume.log"
+          rm -f "$volume.log"
           SH
 
   dependency-audit:

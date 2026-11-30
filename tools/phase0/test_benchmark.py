@@ -6,7 +6,7 @@ from threading import Event, Thread
 import time
 from urllib.parse import parse_qs, urlsplit
 
-from benchmark import group, request
+from benchmark import group, is_phase0_fixture, quantiles, request
 
 
 @contextmanager
@@ -69,7 +69,38 @@ def test_prometheus_result_type_and_sample_coverage():
     assert results[0]["failures"] == results[1]["failures"] == {"invalid-prometheus-response": 1}
     assert results[2]["failures"] == {"invalid-prometheus-sample": 1}
     assert [r["sample_status"] for r in results] == ["unknown", "unknown", "unknown", "empty", "observed"]
-    assert results[-1]["aggregated_vector_seconds"]["p95"] == 0
+    assert results[-1]["aggregated_vector_seconds"]["p50"] == 0
+    assert results[-1]["aggregated_vector_seconds"]["p95"] is None
+
+
+def test_tail_quantiles_require_minimum_samples():
+    assert quantiles([]) == {"samples": 0, "p50": None, "p95": None, "p99": None}
+    small = quantiles([float(v) for v in range(1, 20)])
+    assert (small["p50"], small["p95"], small["p99"]) == (10.0, None, None)
+    tail = quantiles([float(v) for v in range(1, 101)])
+    assert (tail["p50"], tail["p95"], tail["p99"]) == (50.0, 95.0, 99.0)
+
+
+def test_isolated_scope_refuses_non_fixture_port():
+    def plain(handler):
+        body = b'{"ok":true}'
+        handler.send_response(200)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    def marked(handler):
+        body = b'{"ok":true}'
+        handler.send_response(200)
+        handler.send_header("X-Monitor-Phase0-Fixture", "v1")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    with serve(plain) as port:
+        assert is_phase0_fixture(port) is False
+    with serve(marked) as port:
+        assert is_phase0_fixture(port) is True
 
 
 def test_v1_requires_explicit_success():

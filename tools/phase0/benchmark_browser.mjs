@@ -141,6 +141,7 @@ try {
     if (timing.status !== 200) throw Error("Unexpected HTTP status for " + path + ": " + timing.status);
     pages.push({path, ...timing, key_area_ready_ms:readyMs});
   }
+  if (blocked.requests) throw Error("Blocked " + blocked.requests + " non-local or write requests");
   console.log(JSON.stringify({schema:1, pages, intercepted_nonlocal_or_write:blocked.requests}, null, 2));
 } finally {
   socket?.close();
