@@ -2,10 +2,9 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
-
-import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 V1 = ROOT / "librenms+grafana"
@@ -42,9 +41,13 @@ def test_frozen_dashboard_and_scrape_rendering(tmp_path):
     env["UNIFI_CONTROLLER_URL"] = "https://controller.invalid"
     env["PROMETHEUS_CONFIG_FILE"] = cfg.as_posix()
     subprocess.run([bash, str(harness)], cwd=tmp_path, env=env, check=True, timeout=20, capture_output=True)
-    jobs = {job["job_name"]: job for job in yaml.safe_load(cfg.read_bytes())["scrape_configs"]}
-    assert jobs["unifi"]["static_configs"][0]["targets"] == ["unpoller:9130"]
-    assert jobs["infra-ap-ping"]["file_sd_configs"][0]["files"][0].endswith("/ap-ping-targets.json")
+    rendered = cfg.read_text(encoding="utf-8")
+    sections = re.split(r'^  - job_name: "([^"]+)"\s*\n', rendered, flags=re.M)
+    jobs = dict(zip(sections[1::2], sections[2::2], strict=True))
+    assert 'static_configs:' in jobs["unifi"]
+    assert '- targets: ["unpoller:9130"]' in jobs["unifi"]
+    assert 'file_sd_configs:' in jobs["infra-ap-ping"]
+    assert '"/etc/prometheus/targets/topology/ap-ping-targets.json"' in jobs["infra-ap-ping"]
     dashboard = json.loads((V1 / "grafana-provisioning/dashboard-json/unifi-ap.json").read_bytes())
     targets = [item for panel in dashboard["panels"] for item in panel.get("targets", [])]
     assert targets and all(row["datasource"]["uid"] == "prometheus" for row in targets)
