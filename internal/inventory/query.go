@@ -75,16 +75,16 @@ type PortView struct {
 
 // LinkView is a link between two stable ports.
 type LinkView struct {
-	ID         string   `json:"id"`
-	ADeviceID  string   `json:"a_device_id"`
-	APortID    string   `json:"a_port_id"`
-	BDeviceID  string   `json:"b_device_id"`
-	BPortID    string   `json:"b_port_id"`
-	State      string   `json:"state"`
-	FirstSeen  string   `json:"first_seen"`
-	LastSeen   string   `json:"last_seen"`
-	ExpiresAt  string   `json:"expires_at"`
-	Sources    []string `json:"sources"`
+	ID        string   `json:"id"`
+	ADeviceID string   `json:"a_device_id"`
+	APortID   string   `json:"a_port_id"`
+	BDeviceID string   `json:"b_device_id"`
+	BPortID   string   `json:"b_port_id"`
+	State     string   `json:"state"`
+	FirstSeen string   `json:"first_seen"`
+	LastSeen  string   `json:"last_seen"`
+	ExpiresAt string   `json:"expires_at"`
+	Sources   []string `json:"sources"`
 }
 
 // ReviewView is a pending identity decision.

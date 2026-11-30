@@ -85,33 +85,42 @@ func ts(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
 
 // Create makes a Workspace with an initial configuration revision.
 func (s *Service) Create(ctx context.Context, id, name string, settings Settings, source, actor string, now time.Time) (Workspace, error) {
-	if !idPattern.MatchString(id) {
-		return Workspace{}, apperr.New(apperr.CodeBadRequest, "workspace id must match [a-z0-9][a-z0-9-]{0,63}")
-	}
-	name = strings.TrimSpace(name)
-	if name == "" || len(name) > 128 {
-		return Workspace{}, apperr.New(apperr.CodeBadRequest, "workspace name must be 1-128 characters")
-	}
-	body, err := json.Marshal(settings)
-	if err != nil {
-		return Workspace{}, err
-	}
-	err = s.store.Write(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO workspaces (id, name, mode, status, config_revision, created_at) VALUES (?, ?, 'live', 'active', 1, ?)`,
-			id, name, ts(now)); err != nil {
-			if strings.Contains(err.Error(), "UNIQUE") {
-				return apperr.New(apperr.CodeConflict, "workspace already exists")
-			}
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO workspace_config (workspace_id, revision, schema_version, body, source, actor, created_at) VALUES (?, 1, ?, ?, ?, ?, ?)`,
-			id, ConfigSchemaVersion, string(body), source, actor, ts(now))
-		return err
+	err := s.store.Write(ctx, func(tx *sql.Tx) error {
+		return CreateTx(ctx, tx, id, name, settings, source, actor, now)
 	})
 	if err != nil {
 		return Workspace{}, err
 	}
 	return s.Get(ctx, id)
+}
+
+// CreateTx creates a Workspace and revision 1 inside an existing write
+// transaction (used by imports that must be atomic with other rows).
+func CreateTx(ctx context.Context, tx *sql.Tx, id, name string, settings Settings, source, actor string, now time.Time) error {
+	if !idPattern.MatchString(id) {
+		return apperr.New(apperr.CodeBadRequest, "workspace id must match [a-z0-9][a-z0-9-]{0,63}")
+	}
+	name = strings.TrimSpace(name)
+	if name == "" || len(name) > 128 {
+		return apperr.New(apperr.CodeBadRequest, "workspace name must be 1-128 characters")
+	}
+	if settings.StageGroups == nil {
+		settings.StageGroups = [][]int{}
+	}
+	body, err := json.Marshal(settings)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO workspaces (id, name, mode, status, config_revision, created_at) VALUES (?, ?, 'live', 'active', 1, ?)`,
+		id, name, ts(now)); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") || strings.Contains(err.Error(), "PRIMARY KEY") {
+			return apperr.New(apperr.CodeConflict, "workspace already exists")
+		}
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO workspace_config (workspace_id, revision, schema_version, body, source, actor, created_at) VALUES (?, 1, ?, ?, ?, ?, ?)`,
+		id, ConfigSchemaVersion, string(body), source, actor, ts(now))
+	return err
 }
 
 // Get returns one Workspace.

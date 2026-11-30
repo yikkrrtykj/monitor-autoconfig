@@ -1,0 +1,48 @@
+# Synthetic V1 config with B/C mappings configured (documentation addresses).
+schema_version: 1
+
+event:
+  name: "Synthetic B/C Event"
+  default_layout: tournament-64-233
+
+networks:
+  player_vlan: 40
+  wireless_vlan: 41
+
+snmp:
+  community: fixture-community
+
+devices:
+  core:
+    name: fixture-core
+    ip: 192.0.2.1
+  firewall:
+    ip: 192.0.2.2
+    name: fixture-fw
+  stage_switches:
+    - name: stage-a
+      ip: 192.0.2.45
+  access_switches: []
+  servers: []
+
+unifi:
+  enabled: true
+  sites: all
+  password: fixture-password
+
+alerts:
+  feishu_app_secret: fixture-secret
+
+traffic:
+  tunnels:
+    - name: Shanghai OB
+      instance: 192.0.2.10
+      if_name: tunnel1
+      egress_isp: Configured ISP (not observed)
+  business_vlans:
+    - name: Production
+      target_ip: 192.0.2.20
+      vlan: 20
+    - name: Broken
+      target_ip: not-an-ip
+      vlan: 21
