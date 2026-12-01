@@ -120,14 +120,15 @@ func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observa
 		result.Decision = decision
 		now := ts(obs.ObservedAt)
 		deviceID := decision.DeviceID
-		// R-09: watermark of the observed address. If another device holds
-		// the address and was seen there after this observation, the
-		// observation is too old to move the address.
-		holder, holderSeen, err := addressHolder(ctx, tx, ws, obs.ManagementAddress)
+		// R-09: watermark of the observed address from its history. If any
+		// other device was seen holding it, or released it, at or after
+		// this observation, the observation is too old to move the address
+		// (equal times: the state already recorded wins).
+		holder, watermark, err := addressWatermark(ctx, tx, ws, obs.ManagementAddress, deviceID)
 		if err != nil {
 			return err
 		}
-		staleAddress := holder != "" && holder != deviceID && obs.ObservedAt.Before(holderSeen)
+		staleAddress := !watermark.IsZero() && !obs.ObservedAt.After(watermark)
 		skipAddress := false
 		switch decision.Action {
 		case identity.ActionReview:
@@ -340,23 +341,29 @@ func updateLiveView(ctx context.Context, tx *sql.Tx, ws, deviceID string, obs id
 	return err
 }
 
-// addressHolder returns the device actively holding address and the time it
-// was last seen ("" if nobody holds it).
-func addressHolder(ctx context.Context, tx *sql.Tx, ws, address string) (string, time.Time, error) {
+// addressWatermark returns the latest time another device (not except) was
+// seen holding address or released it: the last_seen_at of a current
+// holder and the end of every closed window. It also returns the current
+// holder, if any. History, not only current state, is used, so a released
+// address cannot be taken back by an observation older than the release.
+func addressWatermark(ctx context.Context, tx *sql.Tx, ws, address, except string) (string, time.Time, error) {
 	var holder string
-	var seen sql.NullString
-	err := tx.QueryRowContext(ctx, `SELECT a.device_id, d.last_seen_at FROM management_addresses a JOIN devices d
-		ON d.workspace_id=a.workspace_id AND d.id=a.device_id WHERE a.workspace_id=? AND a.address=? AND a.valid_to IS NULL`, ws, address).Scan(&holder, &seen)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", time.Time{}, nil
-	}
-	if err != nil {
+	err := tx.QueryRowContext(ctx, `SELECT device_id FROM management_addresses WHERE workspace_id=? AND address=? AND valid_to IS NULL`,
+		ws, address).Scan(&holder)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", time.Time{}, err
 	}
-	if !seen.Valid {
-		return holder, time.Time{}, nil
+	var latest sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT max(t) FROM (
+		SELECT valid_to AS t FROM management_addresses WHERE workspace_id=? AND address=? AND device_id<>? AND valid_to IS NOT NULL
+		UNION ALL
+		SELECT d.last_seen_at FROM management_addresses a JOIN devices d ON d.workspace_id=a.workspace_id AND d.id=a.device_id
+		WHERE a.workspace_id=? AND a.address=? AND a.device_id<>? AND a.valid_to IS NULL)`,
+		ws, address, except, ws, address, except).Scan(&latest)
+	if err != nil || !latest.Valid {
+		return holder, time.Time{}, err
 	}
-	return holder, parseTS(seen.String), nil
+	return holder, parseTS(latest.String), nil
 }
 
 // deviceLastSeen returns a device's latest accepted observation time.
@@ -958,19 +965,30 @@ func (r *Repository) IngestLink(ctx context.Context, ws string, obs LinkObservat
 		if err != nil {
 			return err
 		}
-		// R-09: a neighbour observation older than the newest state of a
-		// link it would replace is late: newer cabling is never undone.
-		if len(stale) > 0 {
-			var newest sql.NullString
-			if err := tx.QueryRowContext(ctx, `SELECT max(last_seen) FROM links WHERE workspace_id=? AND id IN (`+placeholders(len(stale))+`)`,
-				idArgs(ws, stale)...).Scan(&newest); err != nil {
-				return err
-			}
-			if newest.Valid && newest.String > now {
-				result.Reason = "late observation: a newer link state on these ports is kept"
-				return appendEvent(ctx, tx, ws, now, "link_observation_late", obs.LocalDeviceID, map[string]any{
-					"ports": []string{a, b}, "source": obs.Source, "newer_links": stale})
-			}
+		// R-09: link history watermark. A neighbour observation is late if
+		// any other link on either port (active, expired or replaced) was
+		// seen at or after it, or if this very pair exists only as an
+		// expired link seen at or after it: newer cabling is never undone
+		// and an expired link is not revived by older evidence.
+		var otherNewest, pairNewest sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT max(last_seen) FROM (
+			SELECT last_seen FROM links WHERE workspace_id=? AND a_port_id IN (?, ?) AND NOT (a_port_id=? AND b_port_id=?)
+			UNION ALL
+			SELECT last_seen FROM links WHERE workspace_id=? AND b_port_id IN (?, ?) AND NOT (a_port_id=? AND b_port_id=?))`,
+			ws, a, b, a, b, ws, a, b, a, b).Scan(&otherNewest); err != nil {
+			return err
+		}
+		var activePair int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*), (SELECT max(last_seen) FROM links WHERE workspace_id=? AND a_port_id=? AND b_port_id=? AND state<>'active')
+			FROM links WHERE workspace_id=? AND a_port_id=? AND b_port_id=? AND state='active'`, ws, a, b, ws, a, b).Scan(&activePair, &pairNewest); err != nil {
+			return err
+		}
+		lateOther := otherNewest.Valid && otherNewest.String >= now
+		latePair := activePair == 0 && pairNewest.Valid && pairNewest.String >= now
+		if lateOther || latePair {
+			result.Reason = "late observation: newer link state on these ports is kept"
+			return appendEvent(ctx, tx, ws, now, "link_observation_late", obs.LocalDeviceID, map[string]any{
+				"ports": []string{a, b}, "source": obs.Source})
 		}
 		for _, id := range stale {
 			if _, err := tx.ExecContext(ctx, `UPDATE links SET state='expired', expires_at=? WHERE workspace_id=? AND id=?`, now, ws, id); err != nil {

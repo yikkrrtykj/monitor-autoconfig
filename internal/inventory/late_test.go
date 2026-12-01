@@ -6,6 +6,8 @@ import (
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/identity"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/testutil"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
 )
 
@@ -137,5 +139,100 @@ func TestLateLinkObservationNeverUndoesARewire(t *testing.T) {
 	// A newer observation of the old cabling still rewires.
 	if again := link(20, "02:00:00:00:00:0b", "Gi1/0/24"); len(again.Replaced) != 1 {
 		t.Fatalf("a newer rewire must apply: %+v", again)
+	}
+}
+
+// R-09 history: the watermark survives the release of the address. A
+// holds X, moves to Y; B holds X, moves to Z (X now free); a late A/X
+// observation from before B's release must not take X. A newer one may,
+// and an observation at exactly the release time keeps the recorded state.
+func TestReleasedAddressHistoryIsAWatermark(t *testing.T) {
+	repo, _ := setup(t)
+	a := ingest(t, repo, "ws-a", strongAt(0, "192.0.2.10", "FOCAAAA0001")).Decision.DeviceID
+	ingest(t, repo, "ws-a", strongAt(5, "192.0.2.20", "FOCAAAA0001"))
+	b := ingest(t, repo, "ws-a", strongAt(10, "192.0.2.10", "FOCBBBB0002")).Decision.DeviceID
+	ingest(t, repo, "ws-a", strongAt(20, "192.0.2.30", "FOCBBBB0002"))
+	if late := ingest(t, repo, "ws-a", strongAt(15, "192.0.2.10", "FOCAAAA0001")); late.Disposition != inventory.DispositionLate {
+		t.Fatalf("late observation older than the release must not apply: %+v", late)
+	}
+	if tie := ingest(t, repo, "ws-a", strongAt(20, "192.0.2.10", "FOCAAAA0001")); tie.Disposition != inventory.DispositionLate {
+		t.Fatalf("an observation at exactly the release time keeps the recorded state: %+v", tie)
+	}
+	if activeAddr(t, repo, a) != "192.0.2.20" || activeAddr(t, repo, b) != "192.0.2.30" {
+		t.Fatalf("history rolled back: A=%q B=%q", activeAddr(t, repo, a), activeAddr(t, repo, b))
+	}
+	// A late new identity is created without the released address.
+	c := ingest(t, repo, "ws-a", strongAt(18, "192.0.2.10", "FOCCCCC0003")).Decision.DeviceID
+	if activeAddr(t, repo, c) != "" {
+		t.Fatal("late new identity took a released address")
+	}
+	// A newer observation re-enables the released address.
+	if res := ingest(t, repo, "ws-a", strongAt(25, "192.0.2.10", "FOCAAAA0001")); res.Disposition != inventory.DispositionAttached || activeAddr(t, repo, a) != "192.0.2.10" {
+		t.Fatalf("a newer observation must re-enable the address: %+v A=%q", res.Decision, activeAddr(t, repo, a))
+	}
+}
+
+// R-09 history for links: A-B replaced by A-C, then A-C expires; a late
+// A-B observation from before the rewire must not revive A-B. A newer one
+// re-enables it.
+func TestExpiredLinkHistoryIsAWatermark(t *testing.T) {
+	repo, _ := setup(t)
+	a := ingest(t, repo, "ws-a", chassisObs(0, "192.0.2.1", "02:00:00:00:00:0a", "Gi1/0/1"))
+	ingest(t, repo, "ws-a", chassisObs(0, "192.0.2.2", "02:00:00:00:00:0b", "Gi1/0/24"))
+	ingest(t, repo, "ws-a", chassisObs(0, "192.0.2.3", "02:00:00:00:00:0c", "Gi1/0/48"))
+	link := func(m int, mac, remote string) inventory.LinkResult {
+		res, err := repo.IngestLink(ctx, "ws-a", inventory.LinkObservation{ObservedAt: minute(m), Source: "lldp", LocalDeviceID: a.Decision.DeviceID,
+			LocalPort: "Gi1/0/1", RemoteChassisID: mac, RemotePort: remote, HoldTime: 2 * time.Minute})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	ab := link(0, "02:00:00:00:00:0b", "Gi1/0/24")
+	link(10, "02:00:00:00:00:0c", "Gi1/0/48")
+	if n, _ := repo.ExpireLinks(ctx, "ws-a", minute(30)); n != 1 {
+		t.Fatal("A-C should have expired")
+	}
+	for _, m := range []int{5, 10} { // older, and equal to A-C's last confirmation
+		if late := link(m, "02:00:00:00:00:0b", "Gi1/0/24"); late.LinkID != "" {
+			t.Fatalf("late A-B at +%d min revived a link: %+v", m, late)
+		}
+	}
+	if active, _ := allLinks(t, repo, "ws-a", false); len(active) != 0 {
+		t.Fatalf("no link may be active: %+v", active)
+	}
+	// An expired pair is not revived by older evidence of itself either.
+	if again := link(0, "02:00:00:00:00:0b", "Gi1/0/24"); again.LinkID != "" {
+		t.Fatalf("expired pair revived by its own older evidence: %+v", again)
+	}
+	// A newer observation re-enables the cabling.
+	fresh := link(40, "02:00:00:00:00:0b", "Gi1/0/24")
+	if fresh.LinkID == "" || fresh.LinkID == ab.LinkID {
+		t.Fatalf("a newer observation must re-enable A-B as a new link window: %+v", fresh)
+	}
+}
+
+// The watermarks live in stored history, so they hold across a restart.
+func TestHistoryWatermarksSurviveRestart(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/monitor.db"
+	s, err := storage.Open(ctx, path, storage.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	testutil.Workspace(t, s, "ws-a")
+	repo := inventory.New(s)
+	ingest(t, repo, "ws-a", strongAt(0, "192.0.2.10", "FOCAAAA0001"))
+	ingest(t, repo, "ws-a", strongAt(5, "192.0.2.20", "FOCAAAA0001"))
+	ingest(t, repo, "ws-a", strongAt(10, "192.0.2.10", "FOCBBBB0002"))
+	ingest(t, repo, "ws-a", strongAt(20, "192.0.2.30", "FOCBBBB0002"))
+	s.Close()
+	s2, err := storage.Open(ctx, path, storage.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	if late := ingest(t, inventory.New(s2), "ws-a", strongAt(15, "192.0.2.10", "FOCAAAA0001")); late.Disposition != inventory.DispositionLate {
+		t.Fatalf("watermark lost across restart: %+v", late)
 	}
 }
