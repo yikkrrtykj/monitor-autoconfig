@@ -1170,9 +1170,9 @@ func TestBackupFilesystemFull(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "no space left") {
 		t.Fatalf("expected ENOSPC from the full filesystem, got %v", err)
 	}
-	entries, _ := os.ReadDir(root)
-	if len(entries) != 0 {
-		t.Fatalf("failed backup left %d entries", len(entries))
+	// Only the backup directory lock file may remain (it is the lock).
+	if got := backupEntries(t, root); len(got) != 0 {
+		t.Fatalf("failed backup left %v", got)
 	}
 	if found := scanPlaintext(t, mount); len(found) != 0 {
 		t.Fatalf("plaintext on the full filesystem: %v", found)
