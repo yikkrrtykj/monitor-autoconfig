@@ -358,3 +358,34 @@ func TestEdgeCasesFollowV1Semantics(t *testing.T) {
 		t.Fatalf("single quote: %v %v", parsed, err)
 	}
 }
+
+// Reviewer mutants M31 and M33: an invalid VLAN entry is reported (Issue and
+// INVALID mapping entry), never silently dropped; a DNS state with a
+// duplicated generation is rejected with an issue, never imported.
+func TestInvalidEntriesAndDuplicateDNSGenerationsAreReported(t *testing.T) {
+	config := []byte("schema_version: 1\nevent:\n  name: E\ntraffic:\n  business_vlans:\n    - name: Good\n      target_ip: 192.0.2.20\n      vlan: 20\n    - name: Bad\n      target_ip: 192.0.2.21\n      vlan: 5000\n")
+	dup := []byte(`{"generation":3,"rows":{},"schema":1,"segments":[` +
+		`{"address":"p.example.test","end":1700000600.0,"generation":2,"id":"dns-a","ip":"198.51.100.5","start":1700000000.0},` +
+		`{"address":"p.example.test","end":null,"generation":2,"id":"dns-a","ip":"198.51.100.7","start":1700000600.0}]}`)
+	plan, err := v1import.BuildPlan(v1import.Inputs{EventConfig: config, DNSState: dup})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := plan.Settings.BusinessVLAN.Mappings; len(got) != 1 || got[0].Name != "Good" {
+		t.Fatalf("valid mapping must be kept, invalid one excluded: %+v", got)
+	}
+	var vlanIssue, dnsIssue, invalidEntry bool
+	for _, issue := range plan.Issues {
+		vlanIssue = vlanIssue || (issue.Field == "traffic.business_vlans[1]" && issue.Problem == "invalid VLAN" && issue.Action == "needs_decision")
+		dnsIssue = dnsIssue || (issue.Field == "custom-ping-dns.json" && strings.Contains(issue.Problem, "duplicated"))
+	}
+	for _, e := range plan.Mapping {
+		invalidEntry = invalidEntry || (e.Path == "traffic.business_vlans[1]" && e.Status == v1import.StatusInvalid)
+	}
+	if !vlanIssue || !invalidEntry {
+		t.Fatalf("invalid VLAN must be reported as issue and INVALID entry: %+v", plan.Issues)
+	}
+	if !dnsIssue || len(plan.DNSTargets) != 0 {
+		t.Fatalf("duplicate DNS generation must be rejected with an issue: %+v %+v", plan.Issues, plan.DNSTargets)
+	}
+}

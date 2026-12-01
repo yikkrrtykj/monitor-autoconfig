@@ -398,3 +398,31 @@ func TestPartialInterfaceWalkNeverMarksPortsAbsent(t *testing.T) {
 		t.Fatalf("complete walk must mark exactly the missing port absent, got %d", absent)
 	}
 }
+
+// Reviewer mutant M14: an ifIndex taken over by another port is released
+// from its previous holder first, whatever order the walk reports ports in.
+func TestReusedIfIndexIsReleasedFromItsHolder(t *testing.T) {
+	repo, _ := setup(t)
+	obs := vendorObs(0, "192.0.2.40", "cisco", "", "FOC4040D4DD")
+	obs.CompleteInterfaces = true
+	obs.Interfaces = []identity.Interface{itf(5, "Gi1/0/1", 6), itf(6, "Gi1/0/2", 6)}
+	first := ingest(t, repo, "ws-a", obs)
+	// Gi1/0/2 is listed first and takes ifIndex 5 while Gi1/0/1 still holds it.
+	obs.ObservedAt = testutil.Clock(1)
+	obs.Interfaces = []identity.Interface{itf(5, "Gi1/0/2", 6), itf(7, "Gi1/0/1", 6)}
+	if _, err := repo.Ingest(ctx, "ws-a", obs); err != nil {
+		t.Fatalf("index takeover must succeed: %v", err)
+	}
+	ports, _ := allPorts(t, repo, "ws-a", first.Decision.DeviceID)
+	active := map[string]int{}
+	for _, p := range ports {
+		for _, ix := range p.Indexes {
+			if ix.To == nil {
+				active[p.DisplayName] = ix.IfIndex
+			}
+		}
+	}
+	if active["Gi1/0/2"] != 5 || active["Gi1/0/1"] != 7 {
+		t.Fatalf("active ifIndex mapping after takeover: %v", active)
+	}
+}

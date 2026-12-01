@@ -163,3 +163,20 @@ func TestFreshDownFromAnySourceWinsOverUp(t *testing.T) {
 		}
 	}
 }
+
+// Reviewer mutant M25: a failed collection run records its error but never
+// overwrites the last known target states.
+func TestFailedRunNeverOverwritesLastKnownStates(t *testing.T) {
+	f := setup(t)
+	at := f.now.Add(-30 * time.Second)
+	f.run(t, "icmp", at, "", f.infra("core", "up"))
+	f.run(t, "icmp", at.Add(time.Second), "probe timeout", f.infra("core", "down"))
+	var state, sampled string
+	if err := f.store.Reader().QueryRow(`SELECT state, sampled_at FROM target_status WHERE workspace_id='ws-a' AND target_id=? AND source='icmp'`,
+		f.devices["core"]).Scan(&state, &sampled); err != nil {
+		t.Fatal(err)
+	}
+	if state != "up" || sampled != at.UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("failed run overwrote the last known state: %s at %s", state, sampled)
+	}
+}

@@ -214,3 +214,30 @@ func TestConcurrentCommandsNeverDeleteABackupInProgress(t *testing.T) {
 		t.Fatalf("plaintext on disk: %v", found)
 	}
 }
+
+// The pinned snapshot is checked before any page is written: a database
+// with a foreign key violation (written by a connection without foreign
+// key enforcement) is refused, and nothing is committed.
+func TestBackupRefusesASnapshotThatFailsVerification(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "live.db")
+	keys := keyring(t, filepath.Join(dir, "keys"))
+	s := openStore(t, path, Options{})
+	seedMarker(t, s, 10)
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO devices (workspace_id, id, kind, role, identity_state, lifecycle, display_name, created_at, updated_at)
+		VALUES ('no-such-workspace', 'd1', 'switch', 'access', 'verified', 'active', 'x', 'now', 'now')`); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+	_, _, err = s.Backup(context.Background(), filepath.Join(dir, "backups"), keys, time.Now())
+	if !apperr.Is(err, apperr.CodeIntegrity) || !strings.Contains(err.Error(), "failed verification before backup") {
+		t.Fatalf("a snapshot failing foreign_key_check must be refused: %v", err)
+	}
+	if got := backupEntries(t, filepath.Join(dir, "backups")); len(got) != 0 {
+		t.Fatalf("refused backup left %v", got)
+	}
+}
