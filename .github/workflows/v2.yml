@@ -121,7 +121,7 @@ jobs:
           curl -sf http://127.0.0.1:18391/readyz | grep -F '"status":"ready"'
           # A second server on the same data directory is refused.
           if "$bin" serve -config "$work/config.json" 2> "$work/second.log"; then exit 1; fi
-          grep -F 'another monitor process is serving this data directory' "$work/second.log"
+          grep -F 'another monitor server is serving this data directory' "$work/second.log"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18391/api/v2/workspaces/demo/snapshot)" = 401
           password=$(tr -d '\n' < "$work/pw")
           curl -sf -c "$work/jar" -H 'Content-Type: application/json' \

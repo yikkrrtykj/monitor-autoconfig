@@ -35,31 +35,54 @@ type App struct {
 	Snapshots  *snapshot.Hub
 	API        *httpapi.Server
 	draining   atomic.Bool
+	mode       Mode
+	owner      *ownership
 }
 
-// Open builds every service. A schema newer than the binary is refused here:
-// the runtime does not serve a database it cannot write.
-func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, error) {
-	// Residue of an interrupted backup (in-memory design leaves at most
-	// encrypted, unauthenticated parts) is removed before anything else.
-	if removed, err := storage.CleanupIncompleteBackups(cfg.BackupDir()); err != nil {
-		return nil, fmt.Errorf("clean incomplete backups: %w", err)
-	} else if len(removed) > 0 {
-		logger.Warn("removed incomplete backups", "count", len(removed))
+// Open takes ownership of the data directory for mode (before any side
+// effect), then builds every service. A schema newer than the binary is
+// refused: the runtime does not serve a database it cannot write. Only the
+// server and migrate may create or migrate the database.
+func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode) (*App, error) {
+	owner, err := acquire(ctx, cfg.DataDir, mode)
+	if err != nil {
+		return nil, err
+	}
+	if mode == ModeServe {
+		// Residue of a crashed backup is removed only by the owner and only
+		// when no backup holds the backup directory lock (R-02).
+		if removed, err := storage.CleanupIncompleteBackups(ctx, cfg.BackupDir()); err != nil {
+			logger.Warn("incomplete backup cleanup skipped", "error", err.Error())
+		} else if len(removed) > 0 {
+			logger.Warn("removed incomplete backups", "count", len(removed))
+		}
 	}
 	store, err := storage.Open(ctx, cfg.DatabasePath(), storage.Options{
 		BusyTimeout: cfg.BusyTimeout.D(), WriteTimeout: cfg.WriteTimeout.D(), ReadConnections: cfg.ReadConnections,
-		MaxBackupBytes: cfg.BackupMaxBytes,
+		MaxBackupBytes: cfg.BackupMaxBytes, RequireCurrentSchema: mode == ModeOnline,
 	})
 	if err != nil {
 		if store != nil {
 			store.Close()
 		}
+		owner.release()
 		return nil, fmt.Errorf("open storage: %w", err)
+	}
+	if mode == ModeServe {
+		if err := owner.settle(); err != nil {
+			store.Close()
+			owner.release()
+			return nil, err
+		}
+	}
+	closeAll := func() {
+		store.Close()
+		owner.release()
 	}
 	keys, err := backupkey.Open(cfg.KeyDir(), cfg.BackupKeyID, cfg.RevokedBackupKeys)
 	if err != nil {
 		store.Close()
+		owner.release()
 		return nil, fmt.Errorf("open backup keys: %w", err)
 	}
 	authService, err := auth.NewService(store, auth.Options{
@@ -69,11 +92,11 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 		Guard: auth.GuardOptions{ClientBurst: cfg.LoginClientBurst, ClientRefill: cfg.LoginClientRefill.D()},
 	})
 	if err != nil {
-		store.Close()
+		closeAll()
 		return nil, err
 	}
 	a := &App{Config: cfg, Logger: logger, Store: store, Keys: keys, Auth: authService,
-		Workspaces: workspace.New(store), Inventory: inventory.New(store)}
+		Workspaces: workspace.New(store), Inventory: inventory.New(store), mode: mode, owner: owner}
 	a.Snapshots = snapshot.NewHub(snapshot.NewBuilder(store, cfg.SourceMaxAge.D(), nil), store, cfg.SnapshotTTL.D(), nil)
 	a.API = httpapi.New(httpapi.Deps{
 		Store: store, Auth: authService, Workspaces: a.Workspaces, Inventory: a.Inventory, Snapshots: a.Snapshots,
@@ -105,17 +128,20 @@ func (a *App) ready(ctx context.Context) map[string]string {
 	return checks
 }
 
-// Close releases resources.
-func (a *App) Close() error { return a.Store.Close() }
+// Close releases the database, then the data directory ownership.
+func (a *App) Close() error {
+	err := a.Store.Close()
+	a.owner.release()
+	a.owner = nil
+	return err
+}
 
 // Serve listens on cfg.Listen until ctx ends, then drains within the shutdown
 // timeout. ready is called with the bound address once listening.
 func (a *App) Serve(ctx context.Context, ready func(addr string)) error {
-	unlock, err := lockDataDir(a.Config.DataDir)
-	if err != nil {
-		return err
+	if a.mode != ModeServe {
+		return errors.New("serve requires an app opened in ModeServe")
 	}
-	defer unlock()
 	// Publish snapshots before accepting requests: the last durable version
 	// first (restart), then a fresh computation.
 	if err := a.Snapshots.Restore(ctx); err != nil {

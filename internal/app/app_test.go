@@ -36,7 +36,7 @@ func TestServeLifecycleAndRestartPersistence(t *testing.T) {
 	dir := t.TempDir()
 	var logs bytes.Buffer
 	logger := logging.New(&logs, slog.LevelInfo)
-	a, err := app.Open(context.Background(), testConfig(t, dir), logger)
+	a, err := app.Open(context.Background(), testConfig(t, dir), logger, app.ModeServe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestServeLifecycleAndRestartPersistence(t *testing.T) {
 	}
 	a.Close()
 
-	reopened, err := app.Open(context.Background(), testConfig(t, dir), logger)
+	reopened, err := app.Open(context.Background(), testConfig(t, dir), logger, app.ModeServe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,7 @@ func TestServeLifecycleAndRestartPersistence(t *testing.T) {
 
 func TestBackupKeysLiveOutsideTheDatabaseWithPrivatePermissions(t *testing.T) {
 	dir := t.TempDir()
-	a, err := app.Open(context.Background(), testConfig(t, dir), logging.New(io.Discard, slog.LevelInfo))
+	a, err := app.Open(context.Background(), testConfig(t, dir), logging.New(io.Discard, slog.LevelInfo), app.ModeServe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestBackupKeysLiveOutsideTheDatabaseWithPrivatePermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.Close()
-	if _, err := app.Open(context.Background(), testConfig(t, dir), logging.New(io.Discard, slog.LevelInfo)); err == nil {
+	if _, err := app.Open(context.Background(), testConfig(t, dir), logging.New(io.Discard, slog.LevelInfo), app.ModeServe); err == nil {
 		t.Fatal("a world-readable backup key must be refused")
 	}
 }

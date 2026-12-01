@@ -84,9 +84,14 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 	level, _ := logging.ParseLevel(cfg.LogLevel)
 	logger := logging.New(stderr, level)
 
+	mode, known := commandModes[command]
+	if !known {
+		fmt.Fprintln(stderr, usage)
+		return fmt.Errorf("unknown command %q", command)
+	}
 	switch command {
 	case "backup-verify", "backup-restore":
-		a, err := app.Open(ctx, cfg, logger)
+		a, err := app.Open(ctx, cfg, logger, mode)
 		if err != nil {
 			return err
 		}
@@ -96,12 +101,12 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 		}
 		var manifest storage.BackupManifest
 		if command == "backup-verify" {
-			manifest, err = storage.VerifyBackup(ctx, *dir, a.Keys, a.Store.MaxBackupBytes())
+			manifest, err = storage.VerifyBackup(ctx, *dir, a.Keys, a.Store.MaxBackupBytes(), cfg.BackupDir())
 		} else {
 			if *target == "" {
 				return errors.New("-target is required")
 			}
-			manifest, err = storage.RestoreIsolated(ctx, *dir, *target, a.Keys, a.Store.MaxBackupBytes())
+			manifest, err = storage.RestoreIsolated(ctx, *dir, *target, a.Keys, a.Store.MaxBackupBytes(), cfg.BackupDir())
 		}
 		outcome := "success"
 		if err != nil {
@@ -114,7 +119,7 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 		return json.NewEncoder(stdout).Encode(manifest)
 	}
 
-	a, err := app.Open(ctx, cfg, logger)
+	a, err := app.Open(ctx, cfg, logger, mode)
 	if err != nil {
 		return err
 	}
@@ -196,6 +201,23 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 	}
 	fmt.Fprintln(stderr, usage)
 	return fmt.Errorf("unknown command %q", command)
+}
+
+// commandModes decides data directory ownership per command (R-01). Only
+// serve and migrate may create or migrate the database; every other command
+// runs alongside a server on the current schema. Ownership is taken before
+// any side effect.
+var commandModes = map[string]app.Mode{
+	"serve":            app.ModeServe,
+	"migrate":          app.ModeMigrate,
+	"user-create":      app.ModeOnline,
+	"user-grant":       app.ModeOnline,
+	"workspace-create": app.ModeOnline,
+	"import-v1":        app.ModeOnline,
+	"load-fixture":     app.ModeOnline,
+	"backup-create":    app.ModeOnline,
+	"backup-verify":    app.ModeOnline,
+	"backup-restore":   app.ModeOnline,
 }
 
 func readBounded(path string) ([]byte, error) {

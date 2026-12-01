@@ -6,8 +6,10 @@ import (
 	"database/sql"
 	"embed"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -148,4 +150,30 @@ func applyOne(ctx context.Context, db *sql.DB, m Migration, now func() time.Time
 		return err
 	}
 	return tx.Commit()
+}
+
+// CreateAtVersion creates a new database at path with migrations applied up
+// to version only (an older binary's schema). It exists for upgrade tests
+// and tooling; the runtime never calls it.
+func CreateAtVersion(ctx context.Context, path string, version int) error {
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("CreateAtVersion: path already exists")
+	}
+	all, err := Migrations()
+	if err != nil {
+		return err
+	}
+	var upTo []Migration
+	for _, m := range all {
+		if m.Version <= version {
+			upTo = append(upTo, m)
+		}
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	return applyMigrations(ctx, db, upTo, time.Now)
 }

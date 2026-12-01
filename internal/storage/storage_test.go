@@ -620,7 +620,7 @@ func TestBackupRestoreAsPrimary(t *testing.T) {
 		}
 	}
 	target := filepath.Join(dir, "restore", "monitor.db")
-	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0); err != nil {
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, ""); err != nil {
 		t.Fatal(err)
 	}
 	restored := openStore(t, target, Options{})
@@ -635,7 +635,7 @@ func TestBackupRestoreAsPrimary(t *testing.T) {
 		t.Fatal("restored copy is not point-in-time")
 	}
 	addWorkspace(t, restored, "promoted-write") // usable as a primary store
-	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0); !apperr.Is(err, apperr.CodeConflict) {
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, ""); !apperr.Is(err, apperr.CodeConflict) {
 		t.Fatalf("restore must refuse an existing target, got %v", err)
 	}
 }
@@ -666,7 +666,7 @@ func TestRestoreRejectsTamperingAndUntrustedKeys(t *testing.T) {
 	manifestPath := filepath.Join(edited, "manifest.json")
 	raw, _ := os.ReadFile(manifestPath)
 	os.WriteFile(manifestPath, []byte(strings.Replace(string(raw), `"scope": "instance"`, `"scope": "instance" `, 1)), 0o600)
-	if _, err := VerifyBackup(context.Background(), edited, keys, 0); !apperr.Is(err, apperr.CodeIntegrity) {
+	if _, err := VerifyBackup(context.Background(), edited, keys, 0, ""); !apperr.Is(err, apperr.CodeIntegrity) {
 		t.Fatalf("edited manifest accepted: %v", err)
 	}
 	// Database bytes changed: hash mismatch.
@@ -675,12 +675,12 @@ func TestRestoreRejectsTamperingAndUntrustedKeys(t *testing.T) {
 	data, _ := os.ReadFile(dbPath)
 	data[len(data)-10] ^= 0xff
 	os.WriteFile(dbPath, data, 0o600)
-	if _, err := RestoreIsolated(context.Background(), corrupt, filepath.Join(dir, "x.db"), keys, 0); !apperr.Is(err, apperr.CodeIntegrity) {
+	if _, err := RestoreIsolated(context.Background(), corrupt, filepath.Join(dir, "x.db"), keys, 0, ""); !apperr.Is(err, apperr.CodeIntegrity) {
 		t.Fatalf("corrupt database accepted: %v", err)
 	}
 	// Another instance's key cannot authenticate this backup.
 	other := keyring(t, filepath.Join(dir, "other-keys"))
-	if _, err := VerifyBackup(context.Background(), backupDir, other, 0); !apperr.Is(err, apperr.CodeIntegrity) {
+	if _, err := VerifyBackup(context.Background(), backupDir, other, 0, ""); !apperr.Is(err, apperr.CodeIntegrity) {
 		t.Fatalf("foreign key accepted: %v", err)
 	}
 	// After rotating to k2 and revoking k1, k1 backups are refused.
@@ -688,12 +688,12 @@ func TestRestoreRejectsTamperingAndUntrustedKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := VerifyBackup(context.Background(), backupDir, rotated, 0); !apperr.Is(err, apperr.CodeIntegrity) {
+	if _, err := VerifyBackup(context.Background(), backupDir, rotated, 0, ""); !apperr.Is(err, apperr.CodeIntegrity) {
 		t.Fatalf("revoked key accepted: %v", err)
 	}
 	// Rotation without revocation keeps old backups verifiable.
 	kept, _ := backupkey.Open(filepath.Join(dir, "keys"), "k2", nil)
-	if _, err := VerifyBackup(context.Background(), backupDir, kept, 0); err != nil {
+	if _, err := VerifyBackup(context.Background(), backupDir, kept, 0, ""); err != nil {
 		t.Fatalf("rotated but unrevoked key must still verify: %v", err)
 	}
 }
@@ -947,7 +947,7 @@ func TestBackupWritesNoPlaintextAndSurvivesConcurrentWrites(t *testing.T) {
 		t.Fatalf("unexpected backup files: %v", names)
 	}
 	target := filepath.Join(dir, "restored", "monitor.db")
-	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0); err != nil {
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, ""); err != nil {
 		t.Fatal(err)
 	}
 	restored := openStore(t, target, Options{})
@@ -977,8 +977,8 @@ func TestBackupRefusesDatabasesLargerThanTheMemoryBound(t *testing.T) {
 	if !apperr.Is(err, apperr.CodeUnavailable) || !strings.Contains(err.Error(), "exceeds backup_max_bytes") {
 		t.Fatalf("expected refusal before copying, got %v", err)
 	}
-	if entries, _ := os.ReadDir(filepath.Join(dir, "backups")); len(entries) != 0 {
-		t.Fatalf("refused backup left %d entries", len(entries))
+	if got := backupEntries(t, filepath.Join(dir, "backups")); len(got) != 0 {
+		t.Fatalf("refused backup left %v", got)
 	}
 }
 
@@ -1062,17 +1062,20 @@ func TestSigkillDuringBackupLeavesNoPlaintext(t *testing.T) {
 		}
 	}
 	// Restart: incomplete backups are removed, every remaining one verifies.
-	removed, err := CleanupIncompleteBackups(root)
+	removed, err := CleanupIncompleteBackups(context.Background(), root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	entries, _ := os.ReadDir(root)
+	entries := backupEntries(t, root)
 	if len(entries) == 0 {
 		t.Fatal("no backup ever completed; the kill points were too early to test anything")
 	}
-	for _, e := range entries {
-		if _, err := VerifyBackup(context.Background(), filepath.Join(root, e.Name()), keys, 0); err != nil {
-			t.Fatalf("remaining backup %s does not verify: %v", e.Name(), err)
+	for _, name := range entries {
+		if strings.HasPrefix(name, stagingPrefix) {
+			t.Fatalf("staging directory %s survived cleanup", name)
+		}
+		if _, err := VerifyBackup(context.Background(), filepath.Join(root, name), keys, 0, ""); err != nil {
+			t.Fatalf("remaining backup %s does not verify: %v", name, err)
 		}
 	}
 	t.Logf("12 kills: %d complete backups verified, %d incomplete removed", len(entries), len(removed))
@@ -1091,16 +1094,29 @@ func TestRestoreAndCleanupRefuseUnsafePaths(t *testing.T) {
 	os.WriteFile(victim, []byte("keep"), 0o600)
 	target := filepath.Join(dir, "restore", "monitor.db")
 	os.MkdirAll(filepath.Dir(target), 0o700)
+	// A planted symlink at the target is refused; a planted link at the old
+	// fixed temporary name is irrelevant (temporary names are random and
+	// created with O_EXCL, which never follows a link).
+	if err := os.Symlink(victim, target); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, ""); !apperr.Is(err, apperr.CodeConflict) {
+		t.Fatalf("symlink at the restore target must be refused, got %v", err)
+	}
+	os.Remove(target)
 	if err := os.Symlink(victim, target+".restoring"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0); !apperr.Is(err, apperr.CodeConflict) {
-		t.Fatalf("leftover .restoring symlink must be refused, got %v", err)
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, ""); err != nil {
+		t.Fatalf("restore with an unrelated planted link: %v", err)
 	}
 	if raw, _ := os.ReadFile(victim); string(raw) != "keep" {
 		t.Fatal("symlink target was modified")
 	}
-	if _, err := RestoreIsolated(context.Background(), backupDir, s.Path(), keys, 0); !apperr.Is(err, apperr.CodeConflict) {
+	if info, err := os.Lstat(target); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("restore target must be a regular file: %v %v", info, err)
+	}
+	if _, err := RestoreIsolated(context.Background(), backupDir, s.Path(), keys, 0, ""); !apperr.Is(err, apperr.CodeConflict) {
 		t.Fatalf("restore onto the live database must be refused, got %v", err)
 	}
 	// Residue of the pre-remediation design and an interrupted backup are removed.
@@ -1109,7 +1125,7 @@ func TestRestoreAndCleanupRefuseUnsafePaths(t *testing.T) {
 	os.WriteFile(filepath.Join(legacy, ".plain.db"), []byte("SQLite format 3\x00"), 0o644)
 	os.WriteFile(filepath.Join(legacy, ".verify-1.db"), []byte("SQLite format 3\x00"), 0o600)
 	os.WriteFile(filepath.Join(legacy, "monitor.db.enc"), []byte("partial"), 0o600)
-	removed, err := CleanupIncompleteBackups(filepath.Join(dir, "backups"))
+	removed, err := CleanupIncompleteBackups(context.Background(), filepath.Join(dir, "backups"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1152,4 +1168,20 @@ func TestBackupFilesystemFull(t *testing.T) {
 		t.Fatal(err)
 	}
 	addWorkspace(t, s, "after-enospc")
+}
+
+// backupEntries lists backup and staging directories (not the lock file).
+func backupEntries(t *testing.T, root string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(root)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range entries {
+		if e.Name() != backupLockName {
+			out = append(out, e.Name())
+		}
+	}
+	return out
 }

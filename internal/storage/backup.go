@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/flock"
 	sqlite "modernc.org/sqlite"
 )
 
@@ -65,43 +66,113 @@ type BackupManifest struct {
 	KeyID         string `json:"key_id"`
 }
 
+// BackupLockWait bounds how long a backup, verification or restore waits for
+// another one on the same backup directory to finish.
+var BackupLockWait = 30 * time.Second
+
+const (
+	backupLockName = ".backup.lock"
+	stagingPrefix  = ".staging-"
+)
+
+// lockBackupRoot serialises every operation that creates, verifies, restores
+// or cleans backups under root, across processes (R-02, and the resource
+// bound of F-04: at most one plaintext copy per backup directory at a time).
+func lockBackupRoot(ctx context.Context, root string, wait time.Duration) (*flock.Lock, error) {
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return nil, err
+	}
+	l, err := flock.Acquire(ctx, filepath.Join(root, backupLockName), true, wait)
+	if errors.Is(err, flock.ErrBusy) {
+		return nil, apperr.Wrap(apperr.CodeUnavailable, "another backup operation is running on this backup directory", err)
+	}
+	return l, err
+}
+
 // Backup takes a consistent online copy of the database into memory with
-// the SQLite backup API (one read transaction, committed WAL content
+// the SQLite backup API (one pinned read snapshot, committed WAL content
 // included, the writer is not held), checks it in memory, and writes only the
-// encrypted form. No plaintext database file is ever created. The copy is
-// bounded by MaxBackupBytes; a larger database is refused instead of falling
-// back to disk staging. The backup is registered only after it re-verifies.
+// encrypted form. No plaintext database file is ever created.
+//
+// Commit protocol (R-02): the whole operation holds the backup directory
+// lock; files are written into a staging directory (.staging-<id>) that is
+// verified and then atomically renamed to <id>. A directory named <id> is
+// therefore always complete; staging directories are only ever removed by a
+// holder of the lock, so no concurrent command can delete a backup in
+// progress. A crash leaves only a staging directory (ciphertext, never
+// valid), removed by the next lock holder.
 func (s *Store) Backup(ctx context.Context, root string, signer Signer, now time.Time) (BackupManifest, string, error) {
 	if s.readOnly {
 		return BackupManifest{}, "", apperr.New(apperr.CodeSchemaTooNew, "backup disabled while schema is newer than binary")
 	}
-	if _, err := CleanupIncompleteBackups(root); err != nil {
-		return BackupManifest{}, "", fmt.Errorf("clean incomplete backups: %w", err)
-	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
+	lock, err := lockBackupRoot(ctx, root, BackupLockWait)
+	if err != nil {
+		return BackupManifest{}, "", err
+	}
+	defer lock.Release()
+	if _, err := cleanupLocked(root); err != nil {
+		return BackupManifest{}, "", fmt.Errorf("clean incomplete backups: %w", err)
+	}
 	plain, schema, err := s.copyToMemory(ctx)
 	if err != nil {
 		return BackupManifest{}, "", err
 	}
-	defer clear(plain)
 	id, err := newBackupID(now)
+	if err != nil {
+		clear(plain)
+		return BackupManifest{}, "", err
+	}
+	staging := filepath.Join(root, stagingPrefix+id)
+	if err := os.Mkdir(staging, 0o700); err != nil {
+		clear(plain)
+		return BackupManifest{}, "", fmt.Errorf("create backup staging directory: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(staging)
+		}
+	}()
+	manifest, keyID, err := writeBackupFiles(staging, id, plain, schema, signer, now)
+	// The plaintext is released before verification decrypts its own copy,
+	// so two full plaintext copies never coexist across the two phases.
+	clear(plain)
+	plain = nil
 	if err != nil {
 		return BackupManifest{}, "", err
 	}
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		return BackupManifest{}, "", err
+	if backupTestHook != nil {
+		backupTestHook("staged")
+	}
+	if _, err := verifyLocked(ctx, staging, signer, s.opts.MaxBackupBytes); err != nil {
+		return BackupManifest{}, "", fmt.Errorf("post-write verification: %w", err)
 	}
 	dir := filepath.Join(root, id)
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		return BackupManifest{}, "", fmt.Errorf("create backup directory: %w", err)
+	if err := os.Rename(staging, dir); err != nil {
+		return BackupManifest{}, "", fmt.Errorf("commit backup: %w", err)
 	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.RemoveAll(dir)
-		}
-	}()
+	committed = true
+	if err := syncDir(root); err != nil {
+		return BackupManifest{}, "", err
+	}
+	err = s.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO backups (id, path, created_at, schema_version, db_sha256, key_id, verified_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`, id, dir, manifest.CreatedAt, schema, manifest.DBSHA256, keyID,
+			time.Now().UTC().Format(time.RFC3339Nano))
+		return err
+	})
+	if err != nil {
+		// The committed backup stays valid on disk; only registration failed.
+		return manifest, dir, err
+	}
+	return manifest, dir, nil
+}
+
+// writeBackupFiles encrypts plain into dir and writes the manifest, checksum
+// and (last) the authentication file.
+func writeBackupFiles(dir, id string, plain []byte, schema int, signer Signer, now time.Time) (BackupManifest, string, error) {
 	plainSum := sha256.Sum256(plain)
 	key, err := signer.DeriveKey(signer.ActiveID(), []byte(id), encPurpose)
 	if err != nil {
@@ -123,8 +194,6 @@ func (s *Store) Backup(ctx context.Context, root string, signer Signer, now time
 	if err != nil {
 		return BackupManifest{}, "", err
 	}
-	// The authentication file is written last: a directory without it is an
-	// incomplete backup that VerifyBackup rejects and cleanup removes.
 	if err := writeFileSync(filepath.Join(dir, backupManifestName), raw); err != nil {
 		return BackupManifest{}, "", err
 	}
@@ -135,23 +204,7 @@ func (s *Store) Backup(ctx context.Context, root string, signer Signer, now time
 	if err := writeFileSync(filepath.Join(dir, backupMACName), []byte(keyID+" "+mac+"\n")); err != nil {
 		return BackupManifest{}, "", err
 	}
-	if err := syncDir(dir); err != nil {
-		return BackupManifest{}, "", err
-	}
-	if _, err := VerifyBackup(ctx, dir, signer, s.opts.MaxBackupBytes); err != nil {
-		return BackupManifest{}, "", fmt.Errorf("post-write verification: %w", err)
-	}
-	err = s.Write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO backups (id, path, created_at, schema_version, db_sha256, key_id, verified_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`, id, dir, manifest.CreatedAt, schema, digest, keyID,
-			time.Now().UTC().Format(time.RFC3339Nano))
-		return err
-	})
-	if err != nil {
-		return BackupManifest{}, "", err
-	}
-	cleanup = false
-	return manifest, dir, nil
+	return manifest, keyID, syncDir(dir)
 }
 
 type backupConn interface {
@@ -166,22 +219,24 @@ type deserializer interface {
 	Deserialize(buf []byte) error
 }
 
+// backupTestHook, when set by tests, is called at named points: "pinned"
+// inside the pinned read snapshot after the size check and before the copy;
+// "staged" after the staging directory is fully written, before it is
+// verified and committed.
+var backupTestHook func(stage string)
+
 // copyToMemory copies the live database into an in-memory database through
-// the online backup API in a single step (one consistent read snapshot),
-// verifies it and serialises it.
+// the online backup API. One explicit read transaction on the source
+// connection pins the snapshot: the page count is read and checked against
+// MaxBackupBytes inside it, and the copy runs inside the same snapshot, so
+// the copied size can never exceed what was checked even while other
+// connections keep writing (F-04). Allocation therefore stays bounded by the
+// checked size; nothing is copied when the database is over the bound.
+//
+// Peak memory: the in-memory database and its serialised form coexist
+// briefly (about 2x the database size); the in-memory database is closed
+// before the caller encrypts.
 func (s *Store) copyToMemory(ctx context.Context) ([]byte, int, error) {
-	var pages, pageSize int64
-	if err := s.reader.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pages); err != nil {
-		return nil, 0, err
-	}
-	if err := s.reader.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
-		return nil, 0, err
-	}
-	if pages*pageSize > s.opts.MaxBackupBytes {
-		return nil, 0, apperr.New(apperr.CodeUnavailable, fmt.Sprintf(
-			"database (%d bytes) exceeds backup_max_bytes (%d); refusing rather than staging plaintext on disk",
-			pages*pageSize, s.opts.MaxBackupBytes))
-	}
 	conn, err := s.reader.Conn(ctx)
 	if err != nil {
 		return nil, 0, classify("backup source", err)
@@ -193,6 +248,26 @@ func (s *Store) copyToMemory(ctx context.Context) ([]byte, int, error) {
 		src, ok := dc.(backupConn)
 		if !ok {
 			return errors.New("sqlite driver does not support online backup")
+		}
+		exec, ok := dc.(driver.ExecerContext)
+		if !ok {
+			return errors.New("sqlite driver cannot execute statements")
+		}
+		if _, err := exec.ExecContext(ctx, "BEGIN", nil); err != nil {
+			return err
+		}
+		defer exec.ExecContext(context.WithoutCancel(ctx), "ROLLBACK", nil)
+		size, err := pinnedSize(ctx, dc)
+		if err != nil {
+			return err
+		}
+		if size > s.opts.MaxBackupBytes {
+			return apperr.New(apperr.CodeUnavailable, fmt.Sprintf(
+				"database (%d bytes) exceeds backup_max_bytes (%d); refusing rather than staging plaintext on disk",
+				size, s.opts.MaxBackupBytes))
+		}
+		if backupTestHook != nil {
+			backupTestHook("pinned")
 		}
 		bk, err := src.NewBackup(":memory:")
 		if err != nil {
@@ -215,23 +290,61 @@ func (s *Store) copyToMemory(ctx context.Context) ([]byte, int, error) {
 			return errors.New("sqlite driver does not support serialisation")
 		}
 		plain, err = ser.Serialize()
-		if err == nil && len(plain) >= 100 {
+		if err != nil {
+			return err
+		}
+		if got := int64(len(plain)); got != size {
+			// Cannot happen inside one snapshot; refuse rather than trust it.
+			clear(plain)
+			plain = nil
+			return apperr.New(apperr.CodeIntegrity, fmt.Sprintf("backup copy size %d differs from pinned snapshot size %d", got, size))
+		}
+		if len(plain) >= 100 {
 			// The page header still carries the source's WAL file format
 			// (bytes 18-19 = 2). Mark the copy as a rollback-journal database
 			// so it can be deserialised in memory and opened anywhere; the
 			// store switches a restored file back to WAL when it opens it.
 			plain[18], plain[19] = 1, 1
 		}
-		return err
+		return nil
 	})
 	if err != nil {
 		return nil, 0, classify("online backup", err)
 	}
-	if int64(len(plain)) > s.opts.MaxBackupBytes {
-		clear(plain)
-		return nil, 0, apperr.New(apperr.CodeUnavailable, "database grew beyond backup_max_bytes during backup")
-	}
 	return plain, schema, nil
+}
+
+// pinnedSize reads page_count * page_size inside the open read transaction.
+func pinnedSize(ctx context.Context, dc any) (int64, error) {
+	q, ok := dc.(driver.QueryerContext)
+	if !ok {
+		return 0, errors.New("sqlite driver cannot query")
+	}
+	read := func(stmt string) (int64, error) {
+		rows, err := q.QueryContext(ctx, stmt, nil)
+		if err != nil {
+			return 0, err
+		}
+		defer rows.Close()
+		values := make([]driver.Value, 1)
+		if err := rows.Next(values); err != nil {
+			return 0, err
+		}
+		n, ok := values[0].(int64)
+		if !ok {
+			return 0, fmt.Errorf("%s: unexpected %T", stmt, values[0])
+		}
+		return n, nil
+	}
+	pages, err := read("PRAGMA page_count")
+	if err != nil {
+		return 0, err
+	}
+	pageSize, err := read("PRAGMA page_size")
+	if err != nil {
+		return 0, err
+	}
+	return pages * pageSize, nil
 }
 
 func signManifest(m *BackupManifest, signer Signer) ([]byte, string, string, error) {
@@ -255,7 +368,21 @@ func signManifest(m *BackupManifest, signer Signer) ([]byte, string, string, err
 // VerifyBackup authenticates the manifest, checks the ciphertext hash and
 // size, decrypts into memory (bounded by maxBytes) and checks integrity,
 // foreign keys and schema version on an in-memory database.
-func VerifyBackup(ctx context.Context, dir string, signer Signer, maxBytes int64) (BackupManifest, error) {
+//
+// lockRoot is the backup directory whose lock serialises plaintext-holding
+// operations (normally the configured backup directory); "" skips locking.
+func VerifyBackup(ctx context.Context, dir string, signer Signer, maxBytes int64, lockRoot string) (BackupManifest, error) {
+	if lockRoot != "" {
+		lock, err := lockBackupRoot(ctx, lockRoot, BackupLockWait)
+		if err != nil {
+			return BackupManifest{}, err
+		}
+		defer lock.Release()
+	}
+	return verifyLocked(ctx, dir, signer, maxBytes)
+}
+
+func verifyLocked(ctx context.Context, dir string, signer Signer, maxBytes int64) (BackupManifest, error) {
 	m, plain, err := openBackup(ctx, dir, signer, maxBytes)
 	clear(plain)
 	return m, err
@@ -338,15 +465,21 @@ func openBackup(ctx context.Context, dir string, signer Signer, maxBytes int64) 
 // exist. It never touches the active database; promoting the restored copy is
 // an explicit, separately authorised step. The plaintext is written only to
 // the restore target (which is a database file by definition).
-func RestoreIsolated(ctx context.Context, dir, target string, signer Signer, maxBytes int64) (BackupManifest, error) {
+func RestoreIsolated(ctx context.Context, dir, target string, signer Signer, maxBytes int64, lockRoot string) (BackupManifest, error) {
 	if !filepath.IsAbs(target) {
 		return BackupManifest{}, apperr.New(apperr.CodeBadRequest, "restore target must be absolute")
 	}
-	temp := target + ".restoring"
-	for _, path := range []string{target, target + "-wal", target + "-shm", temp} {
+	for _, path := range []string{target, target + "-wal", target + "-shm"} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			return BackupManifest{}, apperr.New(apperr.CodeConflict, "restore target (or a leftover "+filepath.Base(path)+") already exists")
 		}
+	}
+	if lockRoot != "" {
+		lock, err := lockBackupRoot(ctx, lockRoot, BackupLockWait)
+		if err != nil {
+			return BackupManifest{}, err
+		}
+		defer lock.Release()
 	}
 	m, plain, err := openBackup(ctx, dir, signer, maxBytes)
 	defer clear(plain)
@@ -356,12 +489,26 @@ func RestoreIsolated(ctx context.Context, dir, target string, signer Signer, max
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return BackupManifest{}, err
 	}
+	// Unique temporary name (O_EXCL), then a hard link to the target: the
+	// link fails if the target appeared meanwhile, so a concurrent restore
+	// can never overwrite another one.
+	suffix := make([]byte, 8)
+	if _, err := rand.Read(suffix); err != nil {
+		return BackupManifest{}, err
+	}
+	temp := target + ".restoring-" + hex.EncodeToString(suffix)
 	if err := writeFileSync(temp, plain); err != nil {
 		_ = os.Remove(temp)
 		return BackupManifest{}, err
 	}
-	if err := os.Rename(temp, target); err != nil {
-		_ = os.Remove(temp)
+	defer os.Remove(temp)
+	if err := os.Link(temp, target); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return BackupManifest{}, apperr.New(apperr.CodeConflict, "restore target appeared during restore")
+		}
+		return BackupManifest{}, err
+	}
+	if err := os.Remove(temp); err != nil {
 		return BackupManifest{}, err
 	}
 	if err := syncDir(filepath.Dir(target)); err != nil {
@@ -370,12 +517,25 @@ func RestoreIsolated(ctx context.Context, dir, target string, signer Signer, max
 	return m, nil
 }
 
-// CleanupIncompleteBackups removes backup directories under root that have
-// no authentication file (an interrupted backup holds only ciphertext and is
-// never valid) and plaintext residue left by releases before the in-memory
-// backup path (.plain.db*, .verify-*.db). It returns the removed paths. This
-// is ordinary deletion, not secure erasure of the storage medium.
-func CleanupIncompleteBackups(root string) ([]string, error) {
+// CleanupIncompleteBackups removes, under the backup directory lock,
+// staging directories left by crashed backups, legacy backup directories
+// without an authentication file, and plaintext residue of releases before
+// the in-memory backup path. If a backup operation currently holds the lock,
+// nothing is touched and flock.ErrBusy is returned (R-02). This is ordinary
+// deletion, not secure erasure of the storage medium.
+func CleanupIncompleteBackups(ctx context.Context, root string) ([]string, error) {
+	if _, err := os.Lstat(root); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	lock, err := lockBackupRoot(ctx, root, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Release()
+	return cleanupLocked(root)
+}
+
+func cleanupLocked(root string) ([]string, error) {
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -385,28 +545,46 @@ func CleanupIncompleteBackups(root string) ([]string, error) {
 	}
 	var removed []string
 	for _, entry := range entries {
-		if !entry.IsDir() || !backupIDPattern.MatchString(entry.Name()) {
+		path := filepath.Join(root, entry.Name())
+		staging := strings.HasPrefix(entry.Name(), stagingPrefix)
+		if !staging && !backupIDPattern.MatchString(entry.Name()) {
 			continue
 		}
-		dir := filepath.Join(root, entry.Name())
-		files, err := os.ReadDir(dir)
+		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+			// Never follow: an unexpected link or file with a backup name is
+			// removed itself, not its target.
+			if err := os.Remove(path); err != nil {
+				return removed, err
+			}
+			removed = append(removed, path)
+			continue
+		}
+		if staging {
+			if err := os.RemoveAll(path); err != nil {
+				return removed, err
+			}
+			removed = append(removed, path)
+			continue
+		}
+		files, err := os.ReadDir(path)
 		if err != nil {
 			return removed, err
 		}
 		for _, f := range files {
 			if strings.HasPrefix(f.Name(), ".plain.db") || strings.HasPrefix(f.Name(), ".verify-") {
-				path := filepath.Join(dir, f.Name())
-				if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				p := filepath.Join(path, f.Name())
+				if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 					return removed, err
 				}
-				removed = append(removed, path)
+				removed = append(removed, p)
 			}
 		}
-		if _, err := os.Lstat(filepath.Join(dir, backupMACName)); errors.Is(err, os.ErrNotExist) {
-			if err := os.RemoveAll(dir); err != nil {
+		if _, err := os.Lstat(filepath.Join(path, backupMACName)); errors.Is(err, os.ErrNotExist) {
+			// Legacy layout (backups were written in place before R-02).
+			if err := os.RemoveAll(path); err != nil {
 				return removed, err
 			}
-			removed = append(removed, dir)
+			removed = append(removed, path)
 		}
 	}
 	return removed, nil

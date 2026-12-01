@@ -32,15 +32,19 @@ type Keyring struct {
 	revoked map[string]bool
 }
 
-// Open prepares dir (mode 0700) and creates the active key on first use.
+// Open checks dir and creates the active key on first use. A missing
+// directory is created with mode 0700; an existing one must be a real
+// directory (not a symlink) owned by this user with no group or other
+// permissions, or Open refuses: permissions are never silently changed
+// (SECURITY-CONTRACT, C-02).
 func Open(dir, active string, revoked []string) (*Keyring, error) {
 	if !filepath.IsAbs(dir) {
 		return nil, errors.New("key directory must be absolute")
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, fmt.Errorf("create key directory: %w", err)
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := checkPrivateDir(dir); err != nil {
 		return nil, err
 	}
 	k := &Keyring{dir: dir, active: active, revoked: map[string]bool{}}
@@ -86,12 +90,18 @@ func (k *Keyring) generate(kid string) error {
 }
 
 func (k *Keyring) load(kid string) ([]byte, error) {
-	info, err := os.Stat(k.path(kid))
+	info, err := os.Lstat(k.path(kid))
 	if err != nil {
 		return nil, err
 	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("backup key %s must be a regular file (not a symlink)", kid)
+	}
 	if info.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("backup key %s must not be readable by group or others", kid)
+	}
+	if err := checkOwner(info); err != nil {
+		return nil, fmt.Errorf("backup key %s: %w", kid, err)
 	}
 	raw, err := os.ReadFile(k.path(kid))
 	if err != nil {
@@ -147,4 +157,24 @@ func (k *Keyring) DeriveKey(kid string, salt []byte, purpose string) ([]byte, er
 		return nil, ErrUntrusted
 	}
 	return hkdf.Key(sha256.New, secret, salt, purpose, 32)
+}
+
+// checkPrivateDir refuses anything but a directory owned by this user with
+// mode 0700 or stricter.
+func checkPrivateDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("key directory %s must be a directory, not a symlink or file", dir)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("key directory %s has mode %04o; it must not be accessible by group or others (fix with chmod 0700; it is not changed automatically)",
+			dir, info.Mode().Perm())
+	}
+	if err := checkOwner(info); err != nil {
+		return fmt.Errorf("key directory %s: %w", dir, err)
+	}
+	return nil
 }

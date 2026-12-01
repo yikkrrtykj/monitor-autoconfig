@@ -50,6 +50,11 @@ type Options struct {
 	// MaxBackupBytes bounds the in-memory backup copy (default 256 MiB).
 	MaxBackupBytes int64
 
+	// RequireCurrentSchema refuses to create or migrate the database: the
+	// file must exist with exactly this binary's schema. Commands that run
+	// alongside a server use it so they never change the schema.
+	RequireCurrentSchema bool
+
 	// readOnlyDB is set internally when the schema is newer than this binary:
 	// the file is opened with mode=ro and never modified.
 	readOnlyDB bool
@@ -232,8 +237,14 @@ func Open(ctx context.Context, path string, opts Options) (*Store, error) {
 		if version > LatestSchemaVersion() {
 			return openReadOnly(ctx, path, opts)
 		}
+		if opts.RequireCurrentSchema && version != LatestSchemaVersion() {
+			return nil, apperr.New(apperr.CodeUnavailable, fmt.Sprintf(
+				"database schema %d is older than this binary (%d); run `monitor migrate` with the server stopped", version, LatestSchemaVersion()))
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
+	} else if opts.RequireCurrentSchema {
+		return nil, apperr.New(apperr.CodeUnavailable, "database does not exist; run `monitor migrate` first")
 	}
 	s := &Store{path: path, opts: opts}
 	s.writer = sql.OpenDB(&connector{dsn: buildDSN(path, roleWriter, opts), role: roleWriter, opts: opts,
