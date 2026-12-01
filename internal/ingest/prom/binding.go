@@ -19,19 +19,20 @@ import (
 // Segment is one time window in which a Workspace's device (or port) is
 // bound to a Prometheus target (and ifIndex). Raw metrics carry no
 // Workspace label; these windows are the only isolation.
+//
+// From and To are clipped to the query range; BindingFrom is the true
+// start of the binding (address and ifIndex windows both holding), which
+// decides data attribution whatever the query range (B0-R01).
 type Segment struct {
-	From    time.Time `json:"from"`
-	To      time.Time `json:"to"`
-	Target  string    `json:"target"`
-	IfIndex int       `json:"if_index,omitempty"`
+	From        time.Time `json:"from"`
+	To          time.Time `json:"to"`
+	BindingFrom time.Time `json:"binding_from"`
+	Target      string    `json:"target"`
+	IfIndex     int       `json:"if_index,omitempty"`
 	// Closed is set when the window ended inside the queried range: the
 	// window is then half-open [From, To) and a sample at To belongs to the
 	// next holder, never to this one.
 	Closed bool `json:"-"`
-	// Opened is set when the window began inside the queried range: a rate
-	// whose window reaches back before From would mix in the previous
-	// holder's samples, so such points are dropped.
-	Opened bool `json:"-"`
 }
 
 // Binding is the resolved, exclusive history of a query subject.
@@ -90,29 +91,47 @@ func resolveBinding(ctx context.Context, tx *sql.Tx, ws, deviceID, portID string
 		return Binding{}, err
 	}
 	lo, hi := timefmt.Format(start), timefmt.Format(end)
+	// B0-R05: every history read is bounded before anything is combined:
+	// one row more than the segment limit is enough to refuse.
+	limit := maxSegments + 1
 	addresses, err := windows(ctx, tx, `SELECT address, valid_from, valid_to, 0 FROM management_addresses
-		WHERE workspace_id=? AND device_id=? AND valid_from <= ? AND (valid_to IS NULL OR valid_to >= ?) ORDER BY valid_from`, end, ws, deviceID, hi, lo)
+		WHERE workspace_id=? AND device_id=? AND valid_from <= ? AND (valid_to IS NULL OR valid_to >= ?) ORDER BY valid_from LIMIT ?`, end, ws, deviceID, hi, lo, limit)
 	if err != nil {
 		return Binding{}, err
+	}
+	if len(addresses) > maxSegments {
+		return Binding{}, tooFragmented(maxSegments)
 	}
 	var segments []Segment
 	if portID == "" {
 		for _, a := range addresses {
-			segments = append(segments, Segment{From: a.from, To: a.to, Target: a.value, Closed: a.closed})
+			segments = append(segments, Segment{From: a.from, To: a.to, BindingFrom: a.from, Target: a.value, Closed: a.closed})
 		}
 	} else {
 		indexes, err := windows(ctx, tx, `SELECT '', valid_from, valid_to, if_index FROM port_index_map
-			WHERE workspace_id=? AND port_id=? AND valid_from <= ? AND (valid_to IS NULL OR valid_to >= ?) ORDER BY valid_from`, end, ws, portID, hi, lo)
+			WHERE workspace_id=? AND port_id=? AND valid_from <= ? AND (valid_to IS NULL OR valid_to >= ?) ORDER BY valid_from LIMIT ?`, end, ws, portID, hi, lo, limit)
 		if err != nil {
 			return Binding{}, err
 		}
-		for _, a := range addresses {
-			for _, ix := range indexes {
-				from, to := later(a.from, ix.from), earlier(a.to, ix.to)
+		if len(indexes) > maxSegments {
+			return Binding{}, tooFragmented(maxSegments)
+		}
+		// Both lists are sorted and non-overlapping: a linear merge yields
+		// at most len(a)+len(i) intersections.
+		for i, j := 0, 0; i < len(addresses) && j < len(indexes); {
+			a, ix := addresses[i], indexes[j]
+			from, to := later(a.from, ix.from), earlier(a.to, ix.to)
+			if from.Before(to) {
 				closed := (a.closed && !a.to.After(to)) || (ix.closed && !ix.to.After(to))
-				if from.Before(to) {
-					segments = append(segments, Segment{From: from, To: to, Target: a.value, IfIndex: ix.ifIndex, Closed: closed})
+				segments = append(segments, Segment{From: from, To: to, BindingFrom: from, Target: a.value, IfIndex: ix.ifIndex, Closed: closed})
+				if len(segments) > maxSegments {
+					return Binding{}, tooFragmented(maxSegments)
 				}
+			}
+			if a.to.Before(ix.to) {
+				i++
+			} else {
+				j++
 			}
 		}
 	}
@@ -121,7 +140,6 @@ func resolveBinding(ctx context.Context, tx *sql.Tx, ws, deviceID, portID string
 		if seg.To.After(end) {
 			seg.To, seg.Closed = end, false
 		}
-		seg.Opened = !seg.From.Before(start)
 		seg.From = later(seg.From, start)
 		if seg.From.Before(seg.To) {
 			if _, err := netip.ParseAddr(seg.Target); err != nil {
@@ -130,9 +148,7 @@ func resolveBinding(ctx context.Context, tx *sql.Tx, ws, deviceID, portID string
 			clipped = append(clipped, seg)
 		}
 	}
-	if len(clipped) > maxSegments {
-		return Binding{}, apperr.New(apperr.CodeBadRequest, fmt.Sprintf("binding history has %d windows in this range (limit %d); narrow the range", len(clipped), maxSegments))
-	}
+
 	// Exclusivity: nobody else may have held the same target address in an
 	// overlapping window, in any Workspace.
 	for _, seg := range clipped {
@@ -150,10 +166,13 @@ func resolveBinding(ctx context.Context, tx *sql.Tx, ws, deviceID, portID string
 	sort.Slice(clipped, func(i, j int) bool { return clipped[i].From.Before(clipped[j].From) })
 	h := sha256.New()
 	for _, seg := range clipped {
-		fmt.Fprintf(h, "%d|%d|%t|%s|%d\n", seg.From.UnixNano(), seg.To.UnixNano(), seg.Closed, seg.Target, seg.IfIndex)
+		fmt.Fprintf(h, "%d|%d|%d|%t|%s|%d\n", seg.BindingFrom.UnixNano(), seg.From.UnixNano(), seg.To.UnixNano(), seg.Closed, seg.Target, seg.IfIndex)
 	}
 	return Binding{Segments: clipped, Fingerprint: hex.EncodeToString(h.Sum(nil))}, nil
 }
+
+// windowRowsRead counts history rows read (tests: the read is bounded).
+var windowRowsRead countingInt
 
 func windows(ctx context.Context, tx *sql.Tx, query string, end time.Time, args ...any) ([]window, error) {
 	rows, err := tx.QueryContext(ctx, query, args...)
@@ -163,6 +182,7 @@ func windows(ctx context.Context, tx *sql.Tx, query string, end time.Time, args 
 	defer rows.Close()
 	var out []window
 	for rows.Next() {
+		windowRowsRead.add()
 		var value, from string
 		var to sql.NullString
 		var ifIndex int
@@ -190,4 +210,8 @@ func earlier(a, b time.Time) time.Time {
 		return a
 	}
 	return b
+}
+
+func tooFragmented(limit int) error {
+	return apperr.New(apperr.CodeBadRequest, fmt.Sprintf("binding history has more than %d windows in this range; narrow the range", limit))
 }

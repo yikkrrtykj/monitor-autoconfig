@@ -237,7 +237,7 @@ func run(t *testing.T, n int) report {
 		}
 		started := time.Now()
 		_, err = repo.ResolveReview(ctx, "ws-a", id, inventory.ResolveRequest{Decision: inventory.DecisionRejected, ExpectedRevision: detail.Revision,
-			RequestKey: fmt.Sprintf("perf-%06d", i)}, authSvc.Guard(operator, auth.ActionReviewResolve))
+			RequestKey: fmt.Sprintf("perf-%06d", i)}, authSvc.TrustedGuard(operator, auth.ActionReviewResolve))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -281,16 +281,26 @@ func run(t *testing.T, n int) report {
 	return r
 }
 
-// queryRun measures merged template queries across Workspaces against a
-// fake Prometheus with 20 ms latency, then a slow (timeout) Prometheus.
+// queryRun measures the query base under the B0-R05 budgets against a
+// loopback fake Prometheus (20 ms per request): one key, many distinct
+// keys, four Workspaces, a slow Prometheus, and a refused large history.
 func queryRun(t *testing.T, s *storage.Store, a *auth.Service, n int) map[string]any {
 	var delay atomic.Int64
 	delay.Store(int64(20 * time.Millisecond))
-	var requests atomic.Int64
+	var requests, inflight, peak atomic.Int64
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
+		cur := inflight.Add(1)
+		defer inflight.Add(-1)
+		for p := peak.Load(); cur > p && !peak.CompareAndSwap(p, cur); p = peak.Load() {
+		}
 		time.Sleep(time.Duration(delay.Load()))
-		fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[%d,"1"]]}]}}`, testutil.Clock(30).Unix())
+		r.ParseForm()
+		if r.URL.Path == "/api/v1/query" {
+			fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[%s,"%d"]}]}}`, r.PostForm.Get("time"), testutil.Clock(59).Unix())
+			return
+		}
+		fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[%d,"1"]]}]}}`, testutil.Clock(59).Unix())
 	}))
 	defer fake.Close()
 	limits := prom.DefaultLimits()
@@ -301,50 +311,90 @@ func queryRun(t *testing.T, s *storage.Store, a *auth.Service, n int) map[string
 	if err != nil {
 		t.Fatal(err)
 	}
-	// One device per Workspace b..d mirrors ws-a's first devices.
+	principal := func(ws, name string) auth.Principal {
+		id, _ := a.CreateUser(ctx, "perf", name, "correct horse battery staple")
+		a.Grant(ctx, "perf", id, auth.RoleViewer, ws)
+		sess, _ := a.Login(ctx, name, "correct horse battery staple", "127.0.0.1")
+		p, _ := a.Authenticate(ctx, sess.Token)
+		return p
+	}
 	viewers := map[string]auth.Principal{}
 	for _, ws := range []string{"ws-a", "ws-b", "ws-c", "ws-d"} {
-		id, _ := a.CreateUser(ctx, "perf", "view-"+ws, "correct horse battery staple")
-		a.Grant(ctx, "perf", id, auth.RoleViewer, ws)
-		var v int64
-		s.Reader().QueryRow(`SELECT authz_version FROM principals WHERE id=?`, id).Scan(&v)
-		viewers[ws] = auth.Principal{ID: id, Kind: "user", Bindings: []auth.Binding{{Role: auth.RoleViewer, Workspace: ws}}, AuthzVersion: v}
+		viewers[ws] = principal(ws, "query-"+ws)
 	}
-	var devices []string
+	devices := map[string][]string{}
+	for i, ws := range []string{"ws-b", "ws-c", "ws-d"} {
+		for d := 0; d < 5; d++ {
+			o := identity.Observation{ObservedAt: testutil.Clock(0), Source: "snmp", ManagementAddress: fmt.Sprintf("10.250.%d.%d", i, d), Hostname: fmt.Sprintf("q-%d-%d", i, d),
+				Vendor: "cisco", Serial: fmt.Sprintf("QSER%02d%02dXX", i, d), BootEpoch: "b1", Kind: "switch", Role: "access"}
+			res, err := inventory.New(s).WithClock(func() time.Time { return testutil.Clock(1) }).Ingest(ctx, ws, o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			devices[ws] = append(devices[ws], res.Decision.DeviceID)
+		}
+	}
 	rows, _ := s.Reader().Query(`SELECT id FROM devices WHERE workspace_id='ws-a' ORDER BY id LIMIT 10`)
 	for rows.Next() {
 		var id string
 		rows.Scan(&id)
-		devices = append(devices, id)
+		devices["ws-a"] = append(devices["ws-a"], id)
 	}
 	rows.Close()
-	measure := func(callers int) (dist, int64, int) {
+	var rss0 = vmHWM()
+	type call struct {
+		ws  string
+		req prom.Request
+	}
+	measure := func(calls []call) map[string]any {
 		requests.Store(0)
+		peak.Store(0)
 		var mu sync.Mutex
 		var lat []time.Duration
-		failures := 0
+		errs := map[string]int{}
 		var wg sync.WaitGroup
-		for i := 0; i < callers; i++ {
+		before := svc.Counters()
+		for _, c := range calls {
 			wg.Add(1)
-			go func(i int) {
+			go func(c call) {
 				defer wg.Done()
-				req := prom.Request{Template: "device_scrape_up", DeviceID: devices[i%len(devices)], Start: testutil.Clock(0), End: testutil.Clock(30), Step: time.Minute}
 				st := time.Now()
-				res, err := svc.Query(ctx, viewers["ws-a"], "ws-a", req)
+				res, err := svc.Query(ctx, viewers[c.ws], c.ws, c.req)
 				mu.Lock()
+				defer mu.Unlock()
 				lat = append(lat, time.Since(st))
-				if err != nil || res.Status == "error" {
-					failures++
+				switch {
+				case err != nil:
+					errs[strings.SplitN(err.Error(), ":", 2)[0]]++
+				case res.Status == "error":
+					errs["result_error"]++
 				}
-				mu.Unlock()
-			}(i)
+			}(c)
 		}
 		wg.Wait()
-		return summarise(lat), requests.Load(), failures
+		after := svc.Counters()
+		return map[string]any{"callers": len(calls), "latency_ms": summarise(lat), "prometheus_requests": requests.Load(), "peak_prometheus_inflight": peak.Load(),
+			"peak_flights": after["peak_flights"], "peak_waiters": after["peak_waiters"], "capacity_rejected": after["capacity_rejected"] - before["capacity_rejected"],
+			"merged": after["merged"] - before["merged"], "errors": errs}
 	}
-	merged, mergedReq, mergedFail := measure(300)
+	req := func(device string, endMinute int) prom.Request {
+		return prom.Request{Template: "device_scrape_up", DeviceID: device, Start: testutil.Clock(0), End: testutil.Clock(endMinute), Step: time.Minute}
+	}
+	var same, distinct, cross, slow []call
+	for i := 0; i < 300; i++ {
+		same = append(same, call{"ws-a", req(devices["ws-a"][0], 50)})
+		distinct = append(distinct, call{"ws-a", req(devices["ws-a"][i%len(devices["ws-a"])], 20+i/len(devices["ws-a"]))})
+		ws := []string{"ws-a", "ws-b", "ws-c", "ws-d"}[i%4]
+		cross = append(cross, call{ws, req(devices[ws][i%len(devices[ws])], 40)})
+	}
+	out := map[string]any{"same_key": measure(same), "distinct_keys": measure(distinct), "four_workspaces": measure(cross)}
 	delay.Store(int64(2 * time.Second))
-	slow, slowReq, slowFail := measure(40)
-	return map[string]any{"callers": 300, "distinct_queries": len(devices), "latency_ms": merged, "prometheus_requests": mergedReq, "failures": mergedFail,
-		"slow_prometheus": map[string]any{"callers": 40, "latency_ms": slow, "prometheus_requests": slowReq, "error_results": slowFail, "timeout": limits.Timeout.String()}}
+	for i := 0; i < 40; i++ {
+		slow = append(slow, call{"ws-a", req(devices["ws-a"][i%len(devices["ws-a"])], 20+i)})
+	}
+	out["slow_prometheus"] = measure(slow)
+	out["timeout"] = limits.Timeout.String()
+	out["budgets"] = map[string]int{"max_flights": limits.MaxFlights, "max_waiters": limits.MaxWaiters, "max_concurrency": limits.MaxConcurrency}
+	out["rss_growth_bytes"] = vmHWM() - rss0
+	return out
 }

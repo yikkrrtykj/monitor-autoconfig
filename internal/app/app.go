@@ -103,13 +103,15 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 	if cfg.PrometheusURL != "" {
 		limits := prom.DefaultLimits()
 		limits.Timeout, limits.MaxConcurrency, limits.MaxResponseBytes = cfg.PrometheusTimeout.D(), cfg.PrometheusMaxConcurrency, cfg.PrometheusMaxResponseBytes
+		limits.MaxFlights, limits.MaxWaiters = cfg.MetricsMaxFlights, cfg.MetricsMaxWaiters
 		client, err := prom.NewClient(cfg.PrometheusURL, limits)
 		if err != nil {
 			closeAll()
 			return nil, err
 		}
 		if a.Metrics, err = prom.New(client, store, authService, prom.Options{Limits: limits, CacheTTL: cfg.MetricsCacheTTL.D(), CacheBytes: cfg.MetricsCacheMaxBytes,
-			Labels: prom.LabelContract{Target: cfg.PrometheusTargetLabel, IfIndex: cfg.PrometheusInterfaceIdxLabel}}); err != nil {
+			Labels:        prom.LabelContract{Target: cfg.PrometheusTargetLabel, IfIndex: cfg.PrometheusInterfaceIdxLabel},
+			LookbackDelta: cfg.PrometheusLookbackDelta.D(), SourceMaxAge: cfg.MetricsSourceMaxAge.D()}); err != nil {
 			closeAll()
 			return nil, err
 		}

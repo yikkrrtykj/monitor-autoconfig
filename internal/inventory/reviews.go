@@ -172,7 +172,7 @@ func (r *Repository) ResolveReview(ctx context.Context, ws, reviewID string, req
 		case rv.subject == "device" && req.Decision == DecisionReplacement:
 			err = r.confirmReplacement(ctx, tx, ws, reviewID, rv, req.TargetDeviceID, received, &result)
 		case rv.subject == "port":
-			err = resolvePortReview(ctx, tx, ws, rv, req, now)
+			err = resolvePortReview(ctx, tx, ws, reviewID, rv, req, now)
 		}
 		if err != nil {
 			return err
@@ -494,7 +494,7 @@ func (r *Repository) confirmReplacement(ctx context.Context, tx *sql.Tx, ws, rev
 	return appendEvent(ctx, tx, ws, now, "device_replaced", replaced, map[string]any{"replaced_by": device, "review": reviewID})
 }
 
-func resolvePortReview(ctx context.Context, tx *sql.Tx, ws string, rv reviewRow, req ResolveRequest, now string) error {
+func resolvePortReview(ctx context.Context, tx *sql.Tx, ws, reviewID string, rv reviewRow, req ResolveRequest, now string) error {
 	if rv.conflictType != identity.ConflictPortKind {
 		return nil // acknowledgement only
 	}
@@ -509,17 +509,28 @@ func resolvePortReview(ctx context.Context, tx *sql.Tx, ws string, rv reviewRow,
 		Kind string `json:"kind"`
 	}
 	_ = json.Unmarshal(rv.observation, &observed)
+	// B0-R08: the port stays frozen while another pending review names it.
+	var others int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM identity_reviews r, json_each(r.candidates) c
+		WHERE r.workspace_id=? AND r.state='pending' AND r.id<>? AND r.subject='port' AND c.value=?`, ws, reviewID, port).Scan(&others); err != nil {
+		return err
+	}
+	state := "present"
+	if others > 0 {
+		state = "conflict"
+	}
 	if req.Decision == DecisionSame {
 		switch observed.Kind {
 		case identity.PortPhysical, identity.PortLAG, identity.PortLogical:
 		default:
 			return conflict("the review holds no usable port kind")
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE ports SET kind=?, state='present', updated_at=? WHERE workspace_id=? AND id=? AND state='conflict'`, observed.Kind, now, ws, port)
+		_, err := tx.ExecContext(ctx, `UPDATE ports SET kind=?, state=?, updated_at=? WHERE workspace_id=? AND id=? AND state='conflict'`, observed.Kind, state, now, ws, port)
 		return err
 	}
-	// Rejected or kept: the recorded kind stays, the port is unfrozen.
-	_, err := tx.ExecContext(ctx, `UPDATE ports SET state='present', updated_at=? WHERE workspace_id=? AND id=? AND state='conflict'`, now, ws, port)
+	// Rejected or kept: the recorded kind stays, the port is unfrozen
+	// unless another pending review still names it.
+	_, err := tx.ExecContext(ctx, `UPDATE ports SET state=?, updated_at=? WHERE workspace_id=? AND id=? AND state='conflict'`, state, now, ws, port)
 	return err
 }
 

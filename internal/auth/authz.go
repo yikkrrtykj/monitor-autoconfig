@@ -63,10 +63,43 @@ func (s *Service) PrincipalVersion(ctx context.Context, principalID string) (int
 	return version, err == nil && disabled == 0, err
 }
 
-// StillAuthorized reports whether p's rights are unchanged since p was
-// loaded (same version, still enabled). Callers use it after waiting on
-// shared work started under p's authorisation.
+// queryer is a *sql.DB or *sql.Tx.
+type queryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// sessionValid reports whether the session p was authenticated with is
+// still usable: not logged out, revoked or expired (absolute or idle), the
+// principal enabled and its authorisation version unchanged. Every right
+// change revokes the sessions and moves the version, so a session revoked
+// earlier is never accepted again, even after a later re-grant.
+func (s *Service) sessionValid(ctx context.Context, q queryer, p Principal) (bool, error) {
+	var revoked sql.NullString
+	var expires, idle string
+	var disabled int
+	var version int64
+	err := q.QueryRowContext(ctx, `SELECT s.revoked_at, s.expires_at, s.idle_expires_at, p.disabled, p.authz_version
+		FROM sessions s JOIN principals p ON p.id=s.principal_id WHERE s.id_hash=? AND s.principal_id=?`, p.SessionID, p.ID).
+		Scan(&revoked, &expires, &idle, &disabled, &version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	now := s.now()
+	return !revoked.Valid && disabled == 0 && version == p.AuthzVersion && now.Before(parse(expires)) && now.Before(parse(idle)), nil
+}
+
+// StillAuthorized reports whether p may still receive what it asked for
+// after waiting (B0-R03). For a session principal (HTTP) the original
+// session must still be valid (logout, expiry, revocation, disable and any
+// right change end it); for a principal without a session (trusted local
+// CLI) the version must be unchanged and the principal enabled.
 func (s *Service) StillAuthorized(ctx context.Context, p Principal) (bool, error) {
+	if p.SessionID != "" {
+		return s.sessionValid(ctx, s.store.Reader(), p)
+	}
 	version, enabled, err := s.PrincipalVersion(ctx, p.ID)
 	if err != nil {
 		return false, err
@@ -88,14 +121,25 @@ func (s *Service) UserByName(ctx context.Context, username string) (string, erro
 // TxGuard authorises and audits work done inside another package's write
 // transaction: the check reads the principal's current rights in that same
 // transaction, so a revocation committed before it is always seen.
+//
+// Two kinds exist (B0-R03): a session guard (HTTP) also requires the
+// request's session to be valid in that transaction; a trusted guard is
+// the local administrator console (CLI), which acts as a named user whose
+// current rights are checked but which has no session.
 type TxGuard struct {
 	s           *Service
 	principalID string
 	action      Action
+	session     *Principal
 }
 
-// Guard returns a TxGuard for principalID performing action.
-func (s *Service) Guard(principalID string, action Action) TxGuard {
+// Guard returns a session-bound guard for an authenticated request.
+func (s *Service) Guard(p Principal, action Action) TxGuard {
+	return TxGuard{s: s, principalID: p.ID, action: action, session: &p}
+}
+
+// TrustedGuard returns a guard for the local CLI acting as principalID.
+func (s *Service) TrustedGuard(principalID string, action Action) TxGuard {
 	return TxGuard{s: s, principalID: principalID, action: action}
 }
 
@@ -104,6 +148,18 @@ func (g TxGuard) Actor() string { return g.principalID }
 
 // Authorize checks the action on ws against the rights in tx.
 func (g TxGuard) Authorize(ctx context.Context, tx *sql.Tx, ws string) error {
+	if g.session != nil {
+		if g.session.SessionID == "" {
+			return apperr.New(apperr.CodeUnauthenticated, "session required")
+		}
+		ok, err := g.s.sessionValid(ctx, tx, *g.session)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return apperr.New(apperr.CodeUnauthenticated, "session expired or revoked")
+		}
+	}
 	p := Principal{ID: g.principalID, Bindings: []Binding{}}
 	var disabled int
 	err := tx.QueryRowContext(ctx, `SELECT kind, disabled, authz_version FROM principals WHERE id=?`, g.principalID).Scan(&p.Kind, &disabled, &p.AuthzVersion)

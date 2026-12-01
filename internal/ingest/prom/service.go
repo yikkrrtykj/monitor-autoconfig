@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -19,9 +20,9 @@ import (
 
 // ContractVersion is part of every cache key: changing templates, labels
 // or result semantics invalidates earlier entries.
-const ContractVersion = "b0.1"
+const ContractVersion = "b0.2"
 
-// Authorizer is what the service needs from auth (B0-5).
+// Authorizer is what the service needs from auth (B0-5, B0-R03).
 type Authorizer interface {
 	StillAuthorized(ctx context.Context, p auth.Principal) (bool, error)
 }
@@ -33,9 +34,13 @@ type Service struct {
 	authz   Authorizer
 	labels  LabelContract
 	limits  Limits
+	opts    Options
 	cache   *cache
-	flights flights
+	flights *flights
 	now     func() time.Time
+	// afterExecute is a test hook between the Prometheus requests and the
+	// final binding and authorisation checks.
+	afterExecute func()
 }
 
 // Options configure a Service.
@@ -44,7 +49,13 @@ type Options struct {
 	Labels     LabelContract
 	CacheTTL   time.Duration
 	CacheBytes int64
-	Now        func() time.Time
+	// LookbackDelta must equal Prometheus' --query.lookback-delta (default
+	// 5m): an instant selector may return a sample that old.
+	LookbackDelta time.Duration
+	// SourceMaxAge bounds the age of the newest raw sample (or recorded
+	// evaluation) for the series to count as fresh.
+	SourceMaxAge time.Duration
+	Now          func() time.Time
 }
 
 // New returns a Service, or an error if the static template table is
@@ -56,11 +67,18 @@ func New(client *Client, store *storage.Store, authz Authorizer, opts Options) (
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
+	if opts.LookbackDelta <= 0 {
+		opts.LookbackDelta = 5 * time.Minute
+	}
+	if opts.SourceMaxAge <= 0 {
+		opts.SourceMaxAge = 2 * time.Minute
+	}
 	if opts.Labels.Target == "" || opts.Labels.IfIndex == "" {
 		return nil, errors.New("label contract is required")
 	}
-	return &Service{client: client, store: store, authz: authz, labels: opts.Labels, limits: opts.Limits,
-		cache: newCache(opts.CacheTTL, opts.CacheBytes, opts.Now), now: opts.Now}, nil
+	return &Service{client: client, store: store, authz: authz, labels: opts.Labels, limits: opts.Limits, opts: opts,
+		cache:   newCache(opts.CacheTTL, opts.CacheBytes, opts.Now),
+		flights: &flights{maxFlights: opts.Limits.MaxFlights, maxWaiters: opts.Limits.MaxWaiters}, now: opts.Now}, nil
 }
 
 // Request is one template query.
@@ -73,8 +91,8 @@ type Request struct {
 	Step     time.Duration
 }
 
-// Point is one value at a time; values are never invented: missing data is
-// absent, not zero.
+// Point is one value at an evaluation instant; values are never invented:
+// missing data is absent, not zero.
 type Point struct {
 	T string  `json:"t"`
 	V float64 `json:"v"`
@@ -84,50 +102,80 @@ type Point struct {
 type SeriesResult struct {
 	Name string `json:"name"`
 	Unit string `json:"unit"`
-	// Quality: ok (data present and fresh), stale (the newest sample is
-	// older than the staleness bound), no_data (the query succeeded and
-	// returned nothing: Unknown, never zero), error (a segment failed).
+	// Quality: ok (data and a fresh source sample), stale (the newest
+	// source sample of this holder is older than the bound, or none is
+	// within the lookback although points exist: Prometheus repeats old
+	// values for up to the lookback), unknown (the newest sample belongs to
+	// a previous holder, so this holder's freshness cannot be shown),
+	// no_data (the query succeeded and returned nothing: Unknown, never
+	// zero), error (a segment failed).
 	Quality        string  `json:"quality"`
 	Points         []Point `json:"points"`
 	InvalidSamples int     `json:"invalid_samples,omitempty"`
-	// BoundaryDropped counts points whose rate window crossed the start of
-	// a binding window (they would mix two holders' data).
-	BoundaryDropped int    `json:"boundary_dropped,omitempty"`
-	LatestAt        string `json:"latest_at,omitempty"`
+	// LatestPointAt is the evaluation instant of the last point (not a
+	// collection time).
+	LatestPointAt string `json:"latest_point_at,omitempty"`
+	// SourceSampleAt is the timestamp of the newest raw sample of this
+	// holder at FreshnessAt (B0-R06); empty when it cannot be established.
+	SourceSampleAt   string  `json:"source_sample_at,omitempty"`
+	SourceAgeSeconds float64 `json:"source_age_seconds,omitempty"`
+	// RuleEvaluatedAt is the newest recording rule evaluation (recorded
+	// templates only).
+	RuleEvaluatedAt string `json:"rule_evaluated_at,omitempty"`
+	Freshness       string `json:"freshness"` // fresh, stale, unknown
 }
 
 // SegmentView shows which binding window produced data.
 type SegmentView struct {
-	From    string `json:"from"`
-	To      string `json:"to"`
-	Target  string `json:"target"`
-	IfIndex int    `json:"if_index,omitempty"`
-	Error   string `json:"error,omitempty"`
+	BindingFrom string `json:"binding_from"`
+	From        string `json:"from"`
+	To          string `json:"to"`
+	// FirstPoint is the first evaluation instant attributable to this
+	// binding (B0-R01); empty when no instant of the range qualifies.
+	FirstPoint string `json:"first_point,omitempty"`
+	Target     string `json:"target"`
+	IfIndex    int    `json:"if_index,omitempty"`
+	Error      string `json:"error,omitempty"`
 }
 
 // Result is a query result.
 type Result struct {
-	Template string         `json:"template"`
-	Status   string         `json:"status"` // ok, partial, no_data, error
-	Start    string         `json:"start"`
-	End      string         `json:"end"`
-	StepSec  int64          `json:"step_seconds"`
-	Series   []SeriesResult `json:"series"`
-	Segments []SegmentView  `json:"segments"`
-	Errors   []string       `json:"errors,omitempty"`
-	Cached   bool           `json:"cached"`
-	Shared   bool           `json:"shared"`
+	Template string `json:"template"`
+	Status   string `json:"status"` // ok, partial, no_data, error
+	// Start and End are the served evaluation range: inside the requested
+	// range, aligned inwards to the step (never widened).
+	Start   string `json:"start"`
+	End     string `json:"end"`
+	StepSec int64  `json:"step_seconds"`
+	// HorizonSeconds is how far before a point its source samples may lie.
+	HorizonSeconds int64          `json:"horizon_seconds"`
+	FreshnessAt    string         `json:"freshness_at,omitempty"`
+	Series         []SeriesResult `json:"series"`
+	Segments       []SegmentView  `json:"segments"`
+	Errors         []string       `json:"errors,omitempty"`
+	Cached         bool           `json:"cached"`
+	Shared         bool           `json:"shared"`
 }
 
-// Counters reports Prometheus requests, merged and cached queries.
+// Counters reports Prometheus requests, merged, cached and refused queries.
 func (s *Service) Counters() map[string]int64 {
 	entries, bytes := s.cache.stats()
 	return map[string]int64{"prometheus_requests": s.client.requests.load(), "merged": s.flights.shared.load(),
-		"cache_hits": s.cache.hits.load(), "cache_misses": s.cache.misses.load(), "cache_entries": int64(entries), "cache_bytes": bytes}
+		"cache_hits": s.cache.hits.load(), "cache_misses": s.cache.misses.load(), "cache_entries": int64(entries), "cache_bytes": bytes,
+		"capacity_rejected": s.flights.rejected.load(), "peak_flights": s.flights.peakActive.load(), "peak_waiters": s.flights.peakWait.load(),
+		"active_flights": int64(s.flights.active())}
 }
 
-// PurgeWorkspace drops cached results of ws (binding or rule changes).
+// PurgeWorkspace drops cached results of ws.
 func (s *Service) PurgeWorkspace(ws string) int { return s.cache.purgeWorkspace(ws) }
+
+func alignUp(t time.Time, step time.Duration) time.Time {
+	a := t.Truncate(step)
+	if a.Before(t) {
+		a = a.Add(step)
+	}
+	return a
+}
 
 func (s *Service) validate(req *Request) (Template, error) {
 	t, ok := Templates[req.Template]
@@ -151,11 +199,12 @@ func (s *Service) validate(req *Request) (Template, error) {
 	if !req.Start.Before(req.End) || req.End.After(now.Add(time.Minute)) || req.End.Sub(req.Start) > s.limits.MaxRange {
 		return t, apperr.New(apperr.CodeBadRequest, fmt.Sprintf("time range must be increasing, not in the future and at most %s", s.limits.MaxRange))
 	}
-	// Align to the step so equal questions share a cache key and a flight.
-	req.Start = req.Start.Truncate(req.Step)
-	req.End = req.End.Truncate(req.Step)
-	if !req.Start.Before(req.End) {
-		return t, apperr.New(apperr.CodeBadRequest, "time range is shorter than one step")
+	// Align to the step inwards (B0-R01): the served range never extends
+	// beyond the requested one; equal questions share a key.
+	req.Start = alignUp(req.Start.UTC(), req.Step)
+	req.End = req.End.UTC().Truncate(req.Step)
+	if req.Start.After(req.End) {
+		return t, apperr.New(apperr.CodeBadRequest, "time range contains no step instant")
 	}
 	if points := int(req.End.Sub(req.Start)/req.Step) + 1; points > s.limits.MaxPoints {
 		return t, apperr.New(apperr.CodeBadRequest, fmt.Sprintf("%d points per series exceeds the limit %d; increase the step", points, s.limits.MaxPoints))
@@ -163,9 +212,27 @@ func (s *Service) validate(req *Request) (Template, error) {
 	return t, nil
 }
 
+func (s *Service) binding(ctx context.Context, ws string, req Request) (Binding, error) {
+	var b Binding
+	err := s.store.Read(ctx, func(tx *sql.Tx) error {
+		var err error
+		b, err = resolveBinding(ctx, tx, ws, req.DeviceID, req.PortID, req.Start, req.End, s.limits.MaxSegments)
+		return err
+	})
+	return b, err
+}
+
 // Query authorises p for the template on ws, resolves the trusted binding,
-// and returns the (possibly cached or shared) result. After waiting for
-// shared or slow work it checks again that p's rights did not change.
+// and returns the (possibly cached or shared) result.
+//
+// Linearisation (B0-R02): the binding is read before the Prometheus
+// requests and read again after them, each in its own short read
+// transaction (no transaction is held across HTTP). The result is returned
+// only if both reads give the same fingerprint, i.e. it is consistent with
+// the binding state at every instant between the two reads; otherwise it
+// is discarded (409, retry). The authorisation of the original session is
+// checked after that (B0-R03). Prometheus data itself is what Prometheus
+// returned at request time.
 func (s *Service) Query(ctx context.Context, p auth.Principal, ws string, req Request) (*Result, error) {
 	t, err := s.validate(&req)
 	if err != nil {
@@ -174,50 +241,49 @@ func (s *Service) Query(ctx context.Context, p auth.Principal, ws string, req Re
 	if !p.Can(t.Action, ws) {
 		return nil, apperr.New(apperr.CodeForbidden, "not allowed")
 	}
-	var binding Binding
-	if err := s.store.Read(ctx, func(tx *sql.Tx) error {
-		binding, err = resolveBinding(ctx, tx, ws, req.DeviceID, req.PortID, req.Start, req.End, s.limits.MaxSegments)
-		return err
-	}); err != nil {
-		return nil, err
-	}
-	// The key carries the authorisation scope (Workspace and the action
-	// class the template requires), the query semantics (contract version,
-	// template, subject), the time range and step, and the binding
-	// fingerprint (which moves with any address or ifIndex change).
-	key := cacheKey(ws, string(t.Action), t.Name, req.DeviceID, req.PortID, req.Start, req.End, req.Step, binding.Fingerprint)
-	if cached, ok := s.cache.get(key); ok {
-		out := *cached
-		out.Cached = true
-		return s.deliver(ctx, p, &out)
-	}
-	res, shared, err := s.flights.do(ctx, key, func(runCtx context.Context) (*Result, error) {
-		// One overall budget for the whole query, whatever the number of
-		// segments: a slow Prometheus cannot hold a flight indefinitely.
-		runCtx, cancel := context.WithTimeout(runCtx, 3*s.limits.Timeout)
-		defer cancel()
-		r := s.execute(runCtx, t, req, binding)
-		// Only complete answers are cached; a failure or partial result is
-		// retried by the next request.
-		if r.Status == "ok" || r.Status == "no_data" {
-			raw, _ := json.Marshal(r)
-			s.cache.put(key, ws, r, int64(len(raw)))
-		}
-		return r, nil
-	})
+	binding, err := s.binding(ctx, ws, req)
 	if err != nil {
 		return nil, err
 	}
-	out := *res
-	out.Shared = shared
-	return s.deliver(ctx, p, &out)
-}
-
-// deliver is the last step of every path (cache, own or shared flight).
-// B0-5: rights may have changed after the request was authorised (while it
-// waited for Prometheus or another caller's query). A changed or disabled
-// principal gets nothing.
-func (s *Service) deliver(ctx context.Context, p auth.Principal, r *Result) (*Result, error) {
+	// B0-R03: cache entries and flights are per principal and
+	// authorisation version (SECURITY-CONTRACT), plus Workspace, action
+	// class, query semantics, range, step and binding fingerprint.
+	key := cacheKey(p.ID, p.AuthzVersion, ws, string(t.Action), t.Name, req.DeviceID, req.PortID, req.Start, req.End, req.Step,
+		binding.Fingerprint, s.opts.LookbackDelta, s.opts.SourceMaxAge)
+	var res *Result
+	shared, cached := false, false
+	if hit, ok := s.cache.get(key); ok {
+		res, cached = hit, true
+	} else {
+		res, shared, err = s.flights.do(ctx, key, func(runCtx context.Context) (*Result, error) {
+			// One overall budget for the whole query, whatever the number of
+			// segments: a slow Prometheus cannot hold a flight indefinitely.
+			runCtx, cancel := context.WithTimeout(runCtx, 3*s.limits.Timeout)
+			defer cancel()
+			return s.execute(runCtx, t, req, binding), nil
+		})
+		if errors.Is(err, errCapacity) {
+			return nil, apperr.New(apperr.CodeUnavailable, "metrics query capacity exhausted; retry later")
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if s.afterExecute != nil {
+		s.afterExecute()
+	}
+	again, err := s.binding(ctx, ws, req)
+	if err != nil {
+		return nil, err
+	}
+	if again.Fingerprint != binding.Fingerprint {
+		return nil, apperr.New(apperr.CodeConflict, "the device or port binding changed during the query; retry")
+	}
+	if !cached && (res.Status == "ok" || res.Status == "no_data") {
+		// Only complete answers whose binding held throughout are cached.
+		raw, _ := json.Marshal(res)
+		s.cache.put(key, ws, res, int64(len(raw)))
+	}
 	ok, err := s.authz.StillAuthorized(ctx, p)
 	if err != nil {
 		return nil, err
@@ -225,7 +291,9 @@ func (s *Service) deliver(ctx context.Context, p auth.Principal, r *Result) (*Re
 	if !ok {
 		return nil, apperr.New(apperr.CodeForbidden, "authorisation changed during the query")
 	}
-	return r, nil
+	out := *res
+	out.Cached, out.Shared = cached, shared
+	return &out, nil
 }
 
 func cacheKey(parts ...any) string {
@@ -242,25 +310,56 @@ func cacheKey(parts ...any) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// pointRange returns the evaluation instants of seg that are attributable
+// to its binding: t >= BindingFrom+horizon, inside the served range, and
+// before the end of a closed window (whose end instant belongs to the next
+// holder). ok is false when none qualifies.
+func pointRange(req Request, seg Segment, horizon time.Duration) (time.Time, time.Time, bool) {
+	first := seg.BindingFrom.Add(horizon)
+	if first.Before(req.Start) {
+		first = req.Start
+	}
+	if first.Before(seg.From) {
+		first = seg.From
+	}
+	first = alignUp(first, req.Step)
+	last := seg.To
+	if last.After(req.End) {
+		last = req.End
+	}
+	if seg.Closed {
+		last = last.Add(-time.Millisecond)
+	}
+	last = last.Truncate(req.Step)
+	return first, last, !first.After(last)
+}
+
 // execute runs every expression for every segment. One series per
 // expression and segment is expected: more means the selector is ambiguous
 // (another job or label set matches) and the segment fails closed.
 func (s *Service) execute(ctx context.Context, t Template, req Request, b Binding) *Result {
+	horizon := t.Horizon(s.opts.LookbackDelta)
 	r := &Result{Template: t.Name, Start: timefmt.Format(req.Start), End: timefmt.Format(req.End), StepSec: int64(req.Step / time.Second),
-		Series: []SeriesResult{}, Segments: []SegmentView{}}
+		HorizonSeconds: int64(horizon / time.Second), Series: []SeriesResult{}, Segments: []SegmentView{}}
 	series := make([]SeriesResult, len(t.Expressions))
 	for i, e := range t.Expressions {
 		series[i] = SeriesResult{Name: e.Name, Unit: e.Unit, Points: []Point{}}
 	}
-	failed, samples := 0, 0
-	for _, seg := range b.Segments {
-		view := SegmentView{From: timefmt.Format(seg.From), To: timefmt.Format(seg.To), Target: seg.Target, IfIndex: seg.IfIndex}
-		from, to := seg.From, seg.To
-		if from.Before(req.Start) {
-			from = req.Start
+	failed, queried, samples := 0, 0, 0
+	var lastSeg *Segment
+	for si, seg := range b.Segments {
+		view := SegmentView{BindingFrom: timefmt.Format(seg.BindingFrom), From: timefmt.Format(seg.From), To: timefmt.Format(seg.To),
+			Target: seg.Target, IfIndex: seg.IfIndex}
+		first, last, ok := pointRange(req, seg, horizon)
+		if !ok {
+			r.Segments = append(r.Segments, view)
+			continue
 		}
+		lastSeg = &b.Segments[si]
+		view.FirstPoint = timefmt.Format(first)
 		for i, e := range t.Expressions {
-			raw, err := s.client.QueryRange(ctx, promQL(t, e, s.labels, seg), from, to, req.Step)
+			queried++
+			raw, err := s.client.QueryRange(ctx, promQL(t, e, s.labels, seg), first, last, req.Step)
 			if err == nil && len(raw) > 1 {
 				err = qerr("ambiguous", "%d series matched one binding; refusing to merge them", len(raw))
 			}
@@ -280,17 +379,10 @@ func (s *Service) execute(ctx context.Context, t Template, req Request, b Bindin
 			for _, rs := range raw {
 				series[i].InvalidSamples += rs.Invalid
 				for _, smp := range rs.Samples {
-					at := time.Unix(0, int64(smp.T*1e9)).UTC()
-					// A segment never contributes samples outside its window;
-					// a closed window excludes its end instant (the next
-					// holder's first instant).
-					if at.Before(seg.From) || at.After(seg.To) || (seg.Closed && !at.Before(seg.To)) {
-						continue
-					}
-					// A rate window reaching back across the start of this
-					// binding would include the previous holder's samples.
-					if seg.Opened && t.Window > 0 && at.Before(seg.From.Add(t.Window)) {
-						series[i].BoundaryDropped++
+					at := time.UnixMilli(int64(math.Round(smp.T * 1000))).UTC()
+					// Defence in depth: only instants inside the attributable
+					// range are kept, whatever Prometheus returned.
+					if at.Before(first) || at.After(last) {
 						continue
 					}
 					series[i].Points = append(series[i].Points, Point{T: timefmt.Format(at), V: smp.V})
@@ -299,35 +391,36 @@ func (s *Service) execute(ctx context.Context, t Template, req Request, b Bindin
 		}
 		r.Segments = append(r.Segments, view)
 	}
-	staleAfter := 2 * req.Step
-	if t.Window > staleAfter {
-		staleAfter = t.Window
+	if lastSeg != nil {
+		s.freshness(ctx, t, req, *lastSeg, r, series)
 	}
 	anyData := false
 	for i := range series {
-		if series[i].Quality == "error" {
-			continue
+		switch {
+		case series[i].Quality == "error":
+		case len(series[i].Points) == 0:
+			series[i].Quality, series[i].Freshness = "no_data", "unknown"
+		default:
+			anyData = true
+			series[i].LatestPointAt = series[i].Points[len(series[i].Points)-1].T
+			switch series[i].Freshness {
+			case "fresh":
+				series[i].Quality = "ok"
+			case "stale":
+				series[i].Quality = "stale"
+			default:
+				series[i].Quality, series[i].Freshness = "unknown", "unknown"
+			}
 		}
-		if len(series[i].Points) == 0 {
-			series[i].Quality = "no_data"
-			continue
-		}
-		anyData = true
-		last := series[i].Points[len(series[i].Points)-1].T
-		series[i].LatestAt = last
-		lastAt, _ := timefmt.Parse(last)
-		if req.End.Sub(lastAt) > staleAfter {
-			series[i].Quality = "stale"
-		} else {
-			series[i].Quality = "ok"
+		if series[i].Freshness == "" {
+			series[i].Freshness = "unknown"
 		}
 	}
 	r.Series = series
-	total := len(b.Segments) * len(t.Expressions)
 	switch {
-	case total == 0:
+	case queried == 0:
 		r.Status = "no_data"
-	case failed == total:
+	case failed == queried:
 		r.Status = "error"
 	case failed > 0:
 		r.Status = "partial"
@@ -337,6 +430,69 @@ func (s *Service) execute(ctx context.Context, t Template, req Request, b Bindin
 		r.Status = "ok"
 	}
 	return r
+}
+
+// freshness establishes, per expression, the newest raw sample of the
+// current holder at the reference instant (the end of the served range or
+// of the last binding window): query_range evaluation instants are not
+// collection times, and Prometheus repeats the last value for up to the
+// lookback after scraping stops (B0-R06).
+func (s *Service) freshness(ctx context.Context, t Template, req Request, seg Segment, r *Result, series []SeriesResult) {
+	ref := req.End
+	if seg.To.Before(ref) || (seg.Closed && !seg.To.After(ref)) {
+		ref = seg.To.Add(-time.Millisecond)
+	}
+	r.FreshnessAt = timefmt.Format(ref)
+	newest := func(metric string) (time.Time, bool, error) {
+		raw, err := s.client.QueryInstant(ctx, freshnessQuery(t, metric, s.labels, seg), ref)
+		if err != nil || len(raw) == 0 {
+			return time.Time{}, false, err
+		}
+		if len(raw) > 1 || len(raw[0].Samples) != 1 {
+			return time.Time{}, false, qerr("ambiguous", "freshness matched %d series", len(raw))
+		}
+		return time.UnixMilli(int64(math.Round(raw[0].Samples[0].V * 1000))).UTC(), true, nil
+	}
+	for i, e := range t.Expressions {
+		if series[i].Quality == "error" {
+			continue
+		}
+		at, found, err := newest(e.Source)
+		switch {
+		case err != nil:
+			series[i].Freshness = "unknown"
+			r.Errors = append(r.Errors, e.Name+" freshness: "+err.Error())
+			continue
+		case !found:
+			// Nothing within the lookback at ref: scraping stopped longer
+			// ago than the lookback (or never happened for this holder).
+			series[i].Freshness = "stale"
+			continue
+		case at.Before(seg.BindingFrom):
+			// The newest sample belongs to a previous holder.
+			series[i].Freshness = "unknown"
+			continue
+		}
+		series[i].SourceSampleAt = timefmt.Format(at)
+		series[i].SourceAgeSeconds = ref.Sub(at).Seconds()
+		series[i].Freshness = "fresh"
+		if ref.Sub(at) > s.opts.SourceMaxAge {
+			series[i].Freshness = "stale"
+		}
+		if t.Recorded {
+			ruleAt, found, err := newest(e.Metric)
+			// A rule evaluation at T read samples in (T-W, T]: it belongs to
+			// this holder only if T-W >= BindingFrom.
+			if err != nil || !found || ruleAt.Before(seg.BindingFrom.Add(t.Window)) {
+				series[i].Freshness = "stale"
+				continue
+			}
+			series[i].RuleEvaluatedAt = timefmt.Format(ruleAt)
+			if ref.Sub(ruleAt) > s.opts.SourceMaxAge {
+				series[i].Freshness = "stale"
+			}
+		}
+	}
 }
 
 // ParseRequest builds a Request from query parameters (bounded strings;

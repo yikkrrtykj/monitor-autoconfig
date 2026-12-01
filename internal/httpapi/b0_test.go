@@ -1,8 +1,18 @@
 package httpapi_test
 
 import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/httpapi"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/identity"
 )
@@ -70,4 +80,47 @@ func TestMetricsRouteRefusesPromQLAndReportsUnavailable(t *testing.T) {
 	viewer.do("GET", base+"&query=up", nil, 400)
 	viewer.do("GET", base+"&match%5B%5D=up", nil, 400)
 	e.login("stranger").do("GET", base, nil, 404)
+}
+
+// The metrics route with a configured (fake, loopback) Prometheus: the
+// response matches the OpenAPI schema, a logged-out session is refused,
+// and the served range is inside the requested one.
+func TestMetricsRouteServesTemplateResults(t *testing.T) {
+	e := setup(t)
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		if r.URL.Path == "/api/v1/query" {
+			fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[%s,"%d"]}]}}`, r.PostForm.Get("time"), time.Now().Unix()-30)
+			return
+		}
+		fmt.Fprint(w, `{"status":"success","data":{"resultType":"matrix","result":[]}}`)
+	}))
+	defer fake.Close()
+	client, err := prom.NewClient(fake.URL, prom.DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics, err := prom.New(client, e.store, e.auth, prom.Options{Limits: prom.DefaultLimits(), Labels: prom.LabelContract{Target: "instance", IfIndex: "ifIndex"}, CacheTTL: time.Minute, CacheBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := httpapi.New(httpapi.Deps{Store: e.store, Auth: e.auth, Workspaces: workspace.New(e.store), Inventory: e.inv, Snapshots: e.hub, Metrics: metrics,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Ready: func(context.Context) map[string]string { return map[string]string{"storage": "ok"} }})
+	srv := httptest.NewServer(api.Handler())
+	defer srv.Close()
+	e2 := *e
+	e2.server = srv
+	var device string
+	e.store.Reader().QueryRow(`SELECT id FROM devices WHERE workspace_id='demo' ORDER BY id LIMIT 1`).Scan(&device)
+	now := time.Now().UTC()
+	start, end := now.Add(-30*time.Minute+15*time.Second).Format(time.RFC3339), now.Format(time.RFC3339)
+	path := "/api/v2/workspaces/demo/metrics/device_scrape_up?device=" + device + "&start=" + start + "&end=" + end + "&step=60"
+	viewer := e2.login("viewer")
+	res := data(viewer.do("GET", path, nil, 200))
+	served, _ := time.Parse(time.RFC3339Nano, res["start"].(string))
+	if requested, _ := time.Parse(time.RFC3339, start); served.Before(requested) {
+		t.Fatalf("served start %s before requested %s", served, requested)
+	}
+	viewer.do("POST", "/api/v2/auth/logout", nil, 204, "X-CSRF-Token", viewer.csrf)
+	viewer.do("GET", path, nil, 401)
 }

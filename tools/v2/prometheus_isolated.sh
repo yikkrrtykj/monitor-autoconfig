@@ -34,7 +34,9 @@ start() {
 }
 stop() { kill "$pid"; wait "$pid" 2>/dev/null || true; pid=""; }
 start
-"$release/promtool" tsdb create-blocks-from rules --start 2026-11-20T08:00:00Z --end 2026-11-20T12:00:00Z \
+# Rules are evaluated only until 11:30: afterwards the recorded series stops
+# updating while the raw counters continue (freshness counterexample).
+"$release/promtool" tsdb create-blocks-from rules --start 2026-11-20T08:00:00Z --end 2026-11-20T11:30:00Z \
   --url "$url" --output-dir "$work/rules" "$root/deploy/v2/prometheus/monitor-v2.rules.yml" > /dev/null
 stop
 mv "$work"/rules/* "$work/data/"

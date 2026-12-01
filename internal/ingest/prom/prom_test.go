@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -48,6 +49,7 @@ type fakeProm struct {
 	inflight atomic.Int64
 	peak     atomic.Int64
 	gate     chan struct{}
+	instants atomic.Int64
 }
 
 var selectorRe = regexp.MustCompile(`([a-zA-Z_:][a-zA-Z0-9_:]*)\{([^}]*)\}`)
@@ -62,11 +64,15 @@ func (f *fakeProm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	if err := r.ParseForm(); err != nil || r.URL.Path != "/api/v1/query_range" || r.Method != http.MethodPost {
+	if err := r.ParseForm(); err != nil || r.Method != http.MethodPost || (r.URL.Path != "/api/v1/query_range" && r.URL.Path != "/api/v1/query") {
 		http.Error(w, "bad", 400)
 		return
 	}
 	query := r.PostForm.Get("query")
+	if r.URL.Path == "/api/v1/query" {
+		f.instant(w, r, query)
+		return
+	}
 	f.mu.Lock()
 	f.queries = append(f.queries, query)
 	respond, delay, gate := f.respond, f.delay, f.gate
@@ -84,8 +90,9 @@ func (f *fakeProm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if respond != nil && respond(w, query) {
 		return
 	}
-	start, _ := strconv.ParseInt(r.PostForm.Get("start"), 10, 64)
-	end, _ := strconv.ParseInt(r.PostForm.Get("end"), 10, 64)
+	startF, _ := strconv.ParseFloat(r.PostForm.Get("start"), 64)
+	endF, _ := strconv.ParseFloat(r.PostForm.Get("end"), 64)
+	start, end := int64(math.Ceil(startF)), int64(math.Floor(endF))
 	m := selectorRe.FindStringSubmatch(query)
 	want := map[string]string{"__name__": m[1]}
 	for _, mm := range matcherRe.FindAllStringSubmatch(m[2], -1) {
@@ -119,6 +126,59 @@ func (f *fakeProm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Unlock()
 	json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": out}})
+}
+
+// instant answers timestamp(metric{...}) at time: the newest sample within
+// a 5-minute lookback, per matching series.
+func (f *fakeProm) instant(w http.ResponseWriter, r *http.Request, query string) {
+	f.instants.Add(1)
+	f.mu.Lock()
+	delay, gate := f.delay, f.gate
+	f.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-r.Context().Done():
+			return
+		}
+	}
+	at, _ := strconv.ParseFloat(r.PostForm.Get("time"), 64)
+	m := selectorRe.FindStringSubmatch(query)
+	want := map[string]string{"__name__": m[1]}
+	for _, mm := range matcherRe.FindAllStringSubmatch(m[2], -1) {
+		want[mm[1]] = mm[2]
+	}
+	type result struct {
+		Metric map[string]string `json:"metric"`
+		Value  [2]any            `json:"value"`
+	}
+	out := []result{}
+	f.mu.Lock()
+	for _, s := range f.series {
+		match := true
+		for k, v := range want {
+			if s.labels[k] != v {
+				match = false
+			}
+		}
+		if !match {
+			continue
+		}
+		newest := int64(-1)
+		for ts := range s.samples {
+			if float64(ts) <= at && float64(ts) > at-300 && ts > newest {
+				newest = ts
+			}
+		}
+		if newest >= 0 {
+			out = append(out, result{Metric: map[string]string{}, Value: [2]any{at, strconv.FormatInt(newest, 10)}})
+		}
+	}
+	f.mu.Unlock()
+	json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"resultType": "vector", "result": out}})
 }
 
 func (f *fakeProm) add(labels map[string]string, from, to time.Time, step time.Duration, value func(time.Time) string) {
@@ -250,6 +310,13 @@ func TestTemplatesAndSelectorsAreServerDefined(t *testing.T) {
 	if got := promQL(Templates["device_scrape_up"], Templates["device_scrape_up"].Expressions[0], labels, Segment{Target: "192.0.2.10"}); got != `up{instance="192.0.2.10",job="snmp"}` {
 		t.Fatalf("generated PromQL: %s", got)
 	}
+	// B0-R01 attribution horizons with the default 5-minute lookback.
+	for name, want := range map[string]time.Duration{"interface_traffic": 5 * time.Minute, "interface_errors": 5 * time.Minute,
+		"device_scrape_up": 5 * time.Minute, "interface_traffic_recorded": 10 * time.Minute} {
+		if got := Templates[name].Horizon(5 * time.Minute); got != want {
+			t.Fatalf("%s horizon %s, want %s", name, got, want)
+		}
+	}
 	// Defence in depth: a hostile value cannot leave its string literal.
 	if v := escapeLabelValue(`x"} or vector(1) # \`); v != `"x\"} or vector(1) # \\"` {
 		t.Fatalf("escaped value: %s", v)
@@ -322,6 +389,18 @@ func TestReusedAddressIsIsolatedByBindingWindows(t *testing.T) {
 	if err != nil || r.Status != "ok" || len(r.Segments) != 1 {
 		t.Fatalf("new event: %+v %v", r, err)
 	}
+	// B0-R01: an instant selector looks back 5 minutes: the first
+	// attributable point is the binding start plus the lookback, whatever
+	// the query range.
+	if first, _ := timefmt.Parse(r.Series[0].Points[0].T); !first.Equal(reuse.Add(5 * time.Minute)) {
+		t.Fatalf("first point %s, want %s", r.Series[0].Points[0].T, timefmt.Format(reuse.Add(5*time.Minute)))
+	}
+	late := req
+	late.Start = reuse.Add(2*time.Minute + 30*time.Second) // inside the horizon, not step-aligned
+	r2, err := e.svc.Query(ctx, viewNew, "ws-new", late)
+	if err != nil || r2.Start != timefmt.Format(reuse.Add(3*time.Minute)) || r2.Series[0].Points[0].T != timefmt.Format(reuse.Add(5*time.Minute)) {
+		t.Fatalf("query starting after the binding start: %+v %v", r2, err)
+	}
 	for _, p := range r.Series[0].Points {
 		if at, _ := timefmt.Parse(p.T); at.Before(reuse) || p.V != 1 {
 			t.Fatalf("new event received an old event sample %+v", p)
@@ -387,12 +466,12 @@ func TestErrorsMissingStaleAndZeroAreDistinct(t *testing.T) {
 	// Data that stops early: stale.
 	e.fake.add(map[string]string{"__name__": "up", "instance": "192.0.2.82", "job": "snmp"}, T0, T0.Add(10*time.Minute), time.Minute, func(time.Time) string { return "1" })
 	req.End = T0.Add(time.Hour + time.Minute) // new key
-	if r, err = e.svc.Query(ctx, op, "ws-new", req); err != nil || r.Series[0].Quality != "stale" || r.Series[0].LatestAt == "" {
+	if r, err = e.svc.Query(ctx, op, "ws-new", req); err != nil || r.Series[0].Quality != "stale" || r.Series[0].LatestPointAt == "" {
 		t.Fatalf("stale: %+v %v", r, err)
 	}
 	// NaN samples are dropped and counted, not shown as numbers.
 	e.fake.respond = func(w http.ResponseWriter, _ string) bool {
-		fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[%d,"NaN"],[%d,"0"]]}]}}`, T0.Unix(), T0.Unix()+60)
+		fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[%d,"NaN"],[%d,"0"]]}]}}`, T0.Unix()+600, T0.Unix()+660)
 		return true
 	}
 	req.End = T0.Add(time.Hour + 2*time.Minute)
@@ -477,8 +556,11 @@ func TestMergingCachingAndGlobalBudget(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	if n := e.fake.queryCount(); n != 2 {
-		t.Fatalf("30 identical queries sent %d Prometheus requests, want 2 (one per expression)", n)
+	// B0-R03: flights and cache entries are per principal and version
+	// (SECURITY-CONTRACT): ten identical queries of each of three
+	// principals make three flights of two range requests each.
+	if n := e.fake.queryCount(); n != 6 {
+		t.Fatalf("30 queries of 3 principals sent %d range requests, want 6", n)
 	}
 	shared := 0
 	for _, r := range results {
@@ -490,11 +572,13 @@ func TestMergingCachingAndGlobalBudget(t *testing.T) {
 		}
 	}
 	if shared == 0 {
-		t.Fatal("no caller joined the flight")
+		t.Fatal("no caller joined its principal's flight")
 	}
-	// Cached afterwards; a binding change is a different key.
+	// Cached afterwards for that principal only; a binding change is a
+	// different key.
+	before := e.fake.queryCount()
 	r, _ := e.svc.Query(ctx, users[0], "ws-new", req)
-	if !r.Cached || e.fake.queryCount() != 2 {
+	if !r.Cached || e.fake.queryCount() != before {
 		t.Fatal("repeat was not served from cache")
 	}
 	e.exec(t, `UPDATE port_index_map SET valid_to=? WHERE port_id='p'`, timefmt.Format(T0.Add(30*time.Minute)))
@@ -503,7 +587,7 @@ func TestMergingCachingAndGlobalBudget(t *testing.T) {
 		t.Fatalf("binding change must not hit the old cache entry: %+v", r)
 	}
 	// TTL.
-	before := e.fake.queryCount()
+	before = e.fake.queryCount()
 	e.now = e.now.Add(2 * time.Minute)
 	if r, _ = e.svc.Query(ctx, users[0], "ws-new", req); r.Cached || e.fake.queryCount() == before {
 		t.Fatal("expired entry served")
@@ -525,64 +609,269 @@ func TestMergingCachingAndGlobalBudget(t *testing.T) {
 	}
 }
 
-// B0-5: rights revoked while a query is in flight. The revoked caller gets
-// nothing; a still-authorised caller sharing the same flight gets the
-// result; the revoked principal's sessions are gone.
-func TestRevocationDuringASharedQuery(t *testing.T) {
-	limits := testLimits()
-	limits.Timeout = 5 * time.Second
-	e := newTestEnv(t, limits)
-	e.device(t, "ws-new", "d", "192.0.2.84", T0, nil)
-	e.fake.add(map[string]string{"__name__": "up", "instance": "192.0.2.84", "job": "snmp"}, T0, e.now, time.Minute, func(time.Time) string { return "1" })
-	revoked := e.user(t, "leaving", auth.RoleOperator, "ws-new")
-	staying := e.user(t, "staying", auth.RoleViewer, "ws-new")
-	gate := make(chan struct{})
-	e.fake.gate = gate
-	req := Request{Template: "device_scrape_up", DeviceID: "d", Start: T0, End: T0.Add(time.Hour), Step: time.Minute}
-	type out struct {
-		r   *Result
-		err error
-	}
-	first, second := make(chan out, 1), make(chan out, 1)
-	go func() { r, err := e.svc.Query(ctx, revoked, "ws-new", req); first <- out{r, err} }()
-	for e.fake.queryCount() == 0 {
-		time.Sleep(time.Millisecond)
-	}
-	go func() { r, err := e.svc.Query(ctx, staying, "ws-new", req); second <- out{r, err} }()
-	time.Sleep(20 * time.Millisecond)
-	if err := e.auth.Revoke(ctx, "test", revoked.ID, auth.RoleOperator, "ws-new"); err != nil {
+// loginPrincipal returns a session principal (as HTTP requests have).
+func (e *testEnv) loginPrincipal(t *testing.T, name string, role auth.Role, ws string) (auth.Principal, string) {
+	t.Helper()
+	e.user(t, name, role, ws)
+	sess, err := e.auth.Login(ctx, name, "correct horse battery staple", "127.0.0.1")
+	if err != nil {
 		t.Fatal(err)
 	}
-	close(gate)
-	a, b := <-first, <-second
-	wantCode(t, a.err, apperr.CodeForbidden)
-	if b.err != nil || b.r.Status != "ok" || e.fake.queryCount() != 1 {
-		t.Fatalf("still-authorised caller: %+v %v (requests %d)", b.r, b.err, e.fake.queryCount())
+	p, err := e.auth.Authenticate(ctx, sess.Token)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// The cached result is not reachable for the revoked principal either.
-	_, err := e.svc.Query(ctx, revoked, "ws-new", req)
-	if err == nil {
-		t.Fatal("revoked principal read the cached result")
+	return p, sess.Token
+}
+
+// B0-R03: rights or the session change while a query is in flight. Each
+// case starts queries, blocks Prometheus, applies the change, releases:
+// the affected callers (own flight and a joined one) get nothing, an
+// unaffected caller gets its result.
+func TestRevocationDuringAQuery(t *testing.T) {
+	limits := testLimits()
+	limits.Timeout = 5 * time.Second
+	cases := map[string]func(e *testEnv, p auth.Principal){
+		"role revoked":  func(e *testEnv, p auth.Principal) { e.auth.Revoke(ctx, "test", p.ID, auth.RoleViewer, "ws-new") },
+		"user disabled": func(e *testEnv, p auth.Principal) { e.auth.DisableUser(ctx, "test", p.ID) },
+		"logged out":    func(e *testEnv, p auth.Principal) { e.auth.Logout(ctx, p) },
+		"session expired": func(e *testEnv, p auth.Principal) {
+			e.exec(t, `UPDATE sessions SET expires_at=? WHERE id_hash=?`, timefmt.Format(time.Now().Add(-time.Minute)), p.SessionID)
+		},
+		"revoked then granted again": func(e *testEnv, p auth.Principal) {
+			e.auth.Revoke(ctx, "test", p.ID, auth.RoleViewer, "ws-new")
+			e.auth.Grant(ctx, "test", p.ID, auth.RoleViewer, "ws-new")
+		},
 	}
-	// A caller that gives up does not cancel the shared work.
+	for name, change := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newTestEnv(t, limits)
+			e.device(t, "ws-new", "d", "192.0.2.84", T0, nil)
+			e.fake.add(map[string]string{"__name__": "up", "instance": "192.0.2.84", "job": "snmp"}, T0, e.now, time.Minute, func(time.Time) string { return "1" })
+			affected, token := e.loginPrincipal(t, "leaving", auth.RoleViewer, "ws-new")
+			other, _ := e.loginPrincipal(t, "staying", auth.RoleViewer, "ws-new")
+			e.fake.gate = make(chan struct{})
+			req := Request{Template: "device_scrape_up", DeviceID: "d", Start: T0, End: T0.Add(time.Hour), Step: time.Minute}
+			type out struct {
+				r   *Result
+				err error
+			}
+			a, b, c := make(chan out, 1), make(chan out, 1), make(chan out, 1)
+			go func() { r, err := e.svc.Query(ctx, affected, "ws-new", req); a <- out{r, err} }()
+			go func() { r, err := e.svc.Query(ctx, other, "ws-new", req); b <- out{r, err} }()
+			for e.fake.queryCount() < 2 {
+				time.Sleep(time.Millisecond)
+			}
+			go func() { r, err := e.svc.Query(ctx, affected, "ws-new", req); c <- out{r, err} }() // joins the affected flight
+			for e.svc.flights.shared.load() < 1 {
+				time.Sleep(time.Millisecond)
+			}
+			change(e, affected)
+			close(e.fake.gate)
+			ra, rb, rc := <-a, <-b, <-c
+			if ra.err == nil || rc.err == nil {
+				t.Fatalf("affected caller received a result: %+v %+v", ra.r, rc.r)
+			}
+			if rb.err != nil || rb.r.Status != "ok" {
+				t.Fatalf("unaffected caller: %+v %v", rb.r, rb.err)
+			}
+			// The cached result is not reachable through the old session.
+			if _, err := e.svc.Query(ctx, affected, "ws-new", req); err == nil {
+				t.Fatal("old session read the cached result")
+			}
+			if name != "revoked then granted again" {
+				return
+			}
+			// A new login after the re-grant works; the old session never does.
+			if _, err := e.auth.Authenticate(ctx, token); err == nil {
+				t.Fatal("revoked session accepted again after a re-grant")
+			}
+			sess, err := e.auth.Login(ctx, "leaving", "correct horse battery staple", "127.0.0.1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			fresh, _ := e.auth.Authenticate(ctx, sess.Token)
+			if r, err := e.svc.Query(ctx, fresh, "ws-new", req); err != nil || r.Status != "ok" {
+				t.Fatalf("new session after re-grant: %v", err)
+			}
+		})
+	}
+}
+
+// B0-R02: the binding changes while Prometheus answers; the result is
+// discarded, nothing is cached, and the retry sees the new binding.
+func TestBindingChangeDuringAQuery(t *testing.T) {
+	limits := testLimits()
+	limits.Timeout = 5 * time.Second
+	changes := map[string]func(t *testing.T, e *testEnv){
+		"another workspace claims the address": func(t *testing.T, e *testEnv) { e.device(t, "ws-x", "x", "192.0.2.87", T0.Add(30*time.Minute), nil) },
+		"address moved": func(t *testing.T, e *testEnv) {
+			e.exec(t, `UPDATE management_addresses SET valid_to=? WHERE device_id='d'`, timefmt.Format(T0.Add(40*time.Minute)))
+		},
+		"ifIndex remapped": func(t *testing.T, e *testEnv) {
+			e.exec(t, `UPDATE port_index_map SET valid_to=? WHERE port_id='p'`, timefmt.Format(T0.Add(20*time.Minute)))
+			e.exec(t, `INSERT INTO port_index_map (workspace_id, device_id, port_id, if_index, boot_epoch, valid_from) VALUES ('ws-new','d','p',77,'b2',?)`, timefmt.Format(T0.Add(20*time.Minute)))
+		},
+		"history window corrected": func(t *testing.T, e *testEnv) {
+			e.exec(t, `UPDATE port_index_map SET valid_from=? WHERE port_id='p'`, timefmt.Format(T0.Add(10*time.Minute)))
+		},
+	}
+	for name, change := range changes {
+		for _, cached := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s cached=%t", name, cached), func(t *testing.T) {
+				e := newTestEnv(t, limits)
+				e.device(t, "ws-new", "d", "192.0.2.87", T0, nil)
+				e.port(t, "ws-new", "d", "p", 5, T0, nil)
+				for _, m := range []string{"ifHCInOctets", "ifHCOutOctets"} {
+					e.fake.add(map[string]string{"__name__": m, "instance": "192.0.2.87", "ifIndex": "5"}, T0, e.now, time.Minute, func(time.Time) string { return "1" })
+				}
+				v, _ := e.loginPrincipal(t, "viewer-new", auth.RoleViewer, "ws-new")
+				req := Request{Template: "interface_traffic", PortID: "p", Start: T0, End: T0.Add(time.Hour), Step: time.Minute}
+				if cached {
+					if _, err := e.svc.Query(ctx, v, "ws-new", req); err != nil {
+						t.Fatal(err)
+					}
+				}
+				once := true
+				e.svc.afterExecute = func() {
+					if once {
+						once = false
+						change(t, e)
+					}
+				}
+				_, err := e.svc.Query(ctx, v, "ws-new", req)
+				wantCode(t, err, apperr.CodeConflict)
+				e.svc.afterExecute = nil
+				r, err := e.svc.Query(ctx, v, "ws-new", req)
+				if name == "another workspace claims the address" {
+					wantCode(t, err, apperr.CodeConflict)
+					return
+				}
+				if err != nil || r.Cached {
+					t.Fatalf("retry after the change must be a fresh query on the new binding: %+v %v", r, err)
+				}
+			})
+		}
+	}
+}
+
+// B0-R05: bounded history reads and bounded flights.
+func TestResourceBudgets(t *testing.T) {
+	limits := testLimits()
+	limits.Timeout = 5 * time.Second
+	limits.MaxFlights, limits.MaxWaiters = 3, 4
+	e := newTestEnv(t, limits)
+	e.device(t, "ws-new", "d", "192.0.2.86", T0, nil)
+	e.exec(t, `INSERT INTO ports (workspace_id, device_id, id, name_key, display_name, kind, state, created_at, updated_at) VALUES ('ws-new','d','p','p','p','physical','present','x','x')`)
+	for chunk := 0; chunk < 20000; chunk += 2000 {
+		if err := e.store.Write(ctx, func(tx *sql.Tx) error {
+			for i := chunk; i < chunk+2000; i++ {
+				if _, err := tx.Exec(`INSERT INTO port_index_map (workspace_id, device_id, port_id, if_index, boot_epoch, valid_from, valid_to) VALUES ('ws-new','d','p',?, 'b', ?, ?)`,
+					i+1, timefmt.Format(T0.Add(time.Duration(i)*time.Millisecond)), timefmt.Format(T0.Add(time.Duration(i+1)*time.Millisecond))); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v, _ := e.loginPrincipal(t, "viewer-new", auth.RoleViewer, "ws-new")
+	rowsBefore := windowRowsRead.load()
+	started := time.Now()
+	_, err := e.svc.Query(ctx, v, "ws-new", Request{Template: "interface_traffic", PortID: "p", Start: T0, End: T0.Add(time.Hour), Step: time.Minute})
+	wantCode(t, err, apperr.CodeBadRequest)
+	if d := time.Since(started); d > 2*time.Second || e.fake.queryCount() != 0 {
+		t.Fatalf("20000 history windows refused in %v, %d requests", d, e.fake.queryCount())
+	}
+	if n := windowRowsRead.load() - rowsBefore; n > int64(2*(limits.MaxSegments+1)) {
+		t.Fatalf("read %d history rows to refuse a query (bound %d)", n, 2*(limits.MaxSegments+1))
+	}
+	// The read is an index range scan that stops at the limit, never a
+	// sort of the whole history.
+	for q, index := range map[string]string{
+		`SELECT if_index FROM port_index_map WHERE workspace_id='ws-new' AND port_id='p' AND valid_from <= 'z' AND (valid_to IS NULL OR valid_to >= 'a') ORDER BY valid_from LIMIT 33`:        "port_index_map_port_time",
+		`SELECT address FROM management_addresses WHERE workspace_id='ws-new' AND device_id='d' AND valid_from <= 'z' AND (valid_to IS NULL OR valid_to >= 'a') ORDER BY valid_from LIMIT 33`: "management_addresses_device_time",
+	} {
+		rows, err := e.store.Reader().Query(`EXPLAIN QUERY PLAN ` + q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			rows.Scan(&id, &parent, &unused, &detail)
+			plan = append(plan, detail)
+		}
+		rows.Close()
+		joined := strings.Join(plan, "; ")
+		if !strings.Contains(joined, index) || strings.Contains(joined, "TEMP B-TREE") {
+			t.Fatalf("history read plan: %s", joined)
+		}
+	}
+	// Flights: 3 distinct queries at most; a fourth distinct one is refused
+	// at once; a flight accepts 4 waiters, the fifth is refused.
+	e.device(t, "ws-new", "g", "192.0.2.89", T0, nil)
+	e.fake.add(map[string]string{"__name__": "up", "instance": "192.0.2.89", "job": "snmp"}, T0, e.now, time.Minute, func(time.Time) string { return "1" })
 	e.fake.gate = make(chan struct{})
-	req.End = T0.Add(2 * time.Hour)
-	cctx, cancel := context.WithCancel(ctx)
-	gone := make(chan error, 1)
-	go func() { _, err := e.svc.Query(cctx, staying, "ws-new", req); gone <- err }()
-	for e.fake.queryCount() < 2 {
+	base := Request{Template: "device_scrape_up", DeviceID: "g", Start: T0, End: T0.Add(time.Hour), Step: time.Minute}
+	errs := make(chan error, 32)
+	launch := func(r Request) { go func() { _, err := e.svc.Query(ctx, v, "ws-new", r); errs <- err }() }
+	for i := 0; i < 3; i++ {
+		r := base
+		r.End = T0.Add(time.Hour + time.Duration(i)*time.Minute)
+		launch(r)
+	}
+	for e.svc.flights.active() < 3 {
 		time.Sleep(time.Millisecond)
 	}
-	third := make(chan out, 1)
-	go func() { r, err := e.svc.Query(ctx, staying, "ws-new", req); third <- out{r, err} }()
-	time.Sleep(20 * time.Millisecond)
-	cancel()
-	if err := <-gone; err == nil {
-		t.Fatal("cancelled caller got a result")
+	extra := base
+	extra.End = T0.Add(2 * time.Hour)
+	_, err = e.svc.Query(ctx, v, "ws-new", extra)
+	wantCode(t, err, apperr.CodeUnavailable)
+	for i := 0; i < 5; i++ {
+		launch(base)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for e.svc.flights.rejected.load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
 	}
 	close(e.fake.gate)
-	if c := <-third; c.err != nil || c.r.Status != "ok" {
-		t.Fatalf("remaining caller: %+v %v", c.r, c.err)
+	failed := 0
+	for i := 0; i < 8; i++ {
+		if err := <-errs; err != nil {
+			wantCode(t, err, apperr.CodeUnavailable)
+			failed++
+		}
+	}
+	c := e.svc.Counters()
+	if failed != 1 || c["peak_flights"] != 3 || c["peak_waiters"] != 4 || c["capacity_rejected"] != 2 || c["active_flights"] != 0 {
+		t.Fatalf("flight budget: failed %d, counters %v", failed, c)
+	}
+	// A caller whose context ends leaves at once; the flight finishes and
+	// is released.
+	e.fake.gate = make(chan struct{})
+	cctx, cancel := context.WithCancel(ctx)
+	gone := make(chan error, 1)
+	r := base
+	r.End = T0.Add(3 * time.Hour)
+	go func() { _, err := e.svc.Query(cctx, v, "ws-new", r); gone <- err }()
+	for e.svc.flights.active() < 1 {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-gone:
+		if err == nil {
+			t.Fatal("cancelled caller got a result")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled caller did not leave")
+	}
+	close(e.fake.gate)
+	for e.svc.flights.active() != 0 {
+		time.Sleep(time.Millisecond)
 	}
 }
 

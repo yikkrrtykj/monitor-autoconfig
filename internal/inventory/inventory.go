@@ -95,6 +95,7 @@ type IngestResult struct {
 	PortsAbsent    int               `json:"ports_absent"`
 	PortReviews    int               `json:"port_reviews"`
 	PortsReplaced  int               `json:"ports_replaced,omitempty"`
+	PortsFrozen    int               `json:"ports_frozen,omitempty"`
 	Unmapped       int               `json:"unmapped_interfaces"`
 	AddressClosed  bool              `json:"address_closed"`
 }
@@ -735,6 +736,7 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 	seen := map[string]bool{}
 	byName := map[string]string{} // name key -> port id, for LAG membership
 	reviewedDuplicate := map[string]bool{}
+	frozen := map[string]bool{} // ports whose hardware evidence is missing (B0-R04)
 	for _, itf := range obs.Interfaces {
 		key := identity.NormalizePortName(itf.Name)
 		if key == "" {
@@ -773,6 +775,22 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 		if itf.Component != "" {
 			st, hasComp = comps[itf.Component]
 		}
+		if ok && !hasComp && existing.state != "conflict" {
+			// B0-R04: no hardware evidence for a port that is bound to an
+			// identified serial (the component is missing from the
+			// observation, or the source sent the interface table only).
+			bound, err := portBoundSerial(ctx, tx, ws, existing.id)
+			if err != nil {
+				return err
+			}
+			if bound {
+				if err := freezePort(ctx, tx, ws, existing.id, now, result, obs, key, itf, "port hardware evidence missing from the observation; continuity unproven"); err != nil {
+					return err
+				}
+				frozen[existing.id] = true
+				continue
+			}
+		}
 		action := hardwareKeep
 		if ok && hasComp && existing.state != "conflict" {
 			if action, err = portHardware(ctx, tx, ws, existing.id, st); err != nil {
@@ -780,15 +798,14 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 			}
 			switch action {
 			case hardwareFreeze:
-				if !st.frozen {
-					// The component reports no serial while this port was
-					// on identified hardware: continuity cannot be proven.
-					if _, _, err := recordReview(ctx, tx, ws, "port", identity.ConflictComponentEvidence, "port hardware no longer identified; continuity unproven",
-						[]string{existing.id}, []string{"name=" + key, "component=" + itf.Component}, map[string]any{"management_address": obs.ManagementAddress, "name": itf.Name, "component": itf.Component}, now); err != nil {
-						return err
-					}
-					result.PortReviews++
+				reason := "port hardware no longer identified; continuity unproven"
+				if st.frozen {
+					reason = "" // the component already has its own review
 				}
+				if err := freezePort(ctx, tx, ws, existing.id, now, result, obs, key, itf, reason); err != nil {
+					return err
+				}
+				frozen[existing.id] = true
 				continue // mapping frozen until the hardware evidence is resolved
 			case hardwareReplaced:
 				if err := retirePort(ctx, tx, ws, device, existing.id, key, now); err != nil {
@@ -871,7 +888,7 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 	if obs.CompleteInterfaces {
 		// A full walk is authoritative for LAG membership: members reported
 		// without a parent (or absent) have left their LAG.
-		rows, err := tx.QueryContext(ctx, `SELECT member_port_id FROM lag_members WHERE workspace_id=? AND device_id=? AND valid_to IS NULL`, ws, device)
+		rows, err := tx.QueryContext(ctx, `SELECT member_port_id || ' ' || lag_port_id FROM lag_members WHERE workspace_id=? AND device_id=? AND valid_to IS NULL`, ws, device)
 		if err != nil {
 			return err
 		}
@@ -879,8 +896,14 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 		if err != nil {
 			return err
 		}
-		for _, member := range active {
+		for _, pair := range active {
+			member, lag, _ := strings.Cut(pair, " ")
 			if _, still := memberOf[member]; still {
+				continue
+			}
+			// A frozen member (or LAG) cannot be resolved in this walk:
+			// its membership is kept, not inferred to have ended (B0-R04).
+			if frozen[member] || frozen[lag] {
 				continue
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE lag_members SET valid_to=? WHERE workspace_id=? AND member_port_id=? AND valid_to IS NULL`, now, ws, member); err != nil {

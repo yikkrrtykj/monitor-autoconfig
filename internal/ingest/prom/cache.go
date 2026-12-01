@@ -3,6 +3,7 @@ package prom
 import (
 	"container/list"
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -105,21 +106,42 @@ func (c *cache) stats() (entries int, bytes int64) {
 	return len(c.items), c.bytes
 }
 
-// flights merges identical concurrent queries (singleflight). The leader
-// runs with a context detached from its caller (bounded by its own
-// timeout), so one caller leaving does not fail the others; every waiter
-// still honours its own context.
+// flights merges identical concurrent queries (singleflight) under a
+// resource budget (B0-R05): at most maxFlights distinct queries run at
+// once and at most maxWaiters callers wait on one of them; anything beyond
+// is refused immediately (no unbounded queue). The leader runs with a
+// context detached from its caller (bounded by the query budget), so one
+// caller leaving does not fail the others; every waiter still honours its
+// own context and leaves as soon as it ends.
 type flights struct {
-	mu    sync.Mutex
-	calls map[string]*flight
-	// Shared counts callers that joined an existing flight.
-	shared countingInt
+	mu         sync.Mutex
+	calls      map[string]*flight
+	maxFlights int
+	maxWaiters int
+	// Counters (observability and tests).
+	shared     countingInt
+	rejected   countingInt
+	peakActive countingInt
+	peakWait   countingInt
 }
 
 type flight struct {
-	done chan struct{}
-	res  *Result
-	err  error
+	done    chan struct{}
+	res     *Result
+	err     error
+	waiters int
+}
+
+// errCapacity is returned when the flight or waiter budget is exhausted.
+var errCapacity = errors.New("query capacity exhausted")
+
+func (f *flights) setPeak(c *countingInt, v int) {
+	for {
+		cur := c.n.Load()
+		if int64(v) <= cur || c.n.CompareAndSwap(cur, int64(v)) {
+			return
+		}
+	}
 }
 
 func (f *flights) do(ctx context.Context, key string, run func(context.Context) (*Result, error)) (*Result, bool, error) {
@@ -128,8 +150,20 @@ func (f *flights) do(ctx context.Context, key string, run func(context.Context) 
 		f.calls = map[string]*flight{}
 	}
 	if call, ok := f.calls[key]; ok {
+		if f.maxWaiters > 0 && call.waiters >= f.maxWaiters {
+			f.mu.Unlock()
+			f.rejected.add()
+			return nil, true, errCapacity
+		}
+		call.waiters++
+		f.setPeak(&f.peakWait, call.waiters)
 		f.mu.Unlock()
 		f.shared.add()
+		defer func() {
+			f.mu.Lock()
+			call.waiters--
+			f.mu.Unlock()
+		}()
 		select {
 		case <-call.done:
 			return call.res, true, call.err
@@ -137,8 +171,14 @@ func (f *flights) do(ctx context.Context, key string, run func(context.Context) 
 			return nil, true, ctx.Err()
 		}
 	}
+	if f.maxFlights > 0 && len(f.calls) >= f.maxFlights {
+		f.mu.Unlock()
+		f.rejected.add()
+		return nil, false, errCapacity
+	}
 	call := &flight{done: make(chan struct{})}
 	f.calls[key] = call
+	f.setPeak(&f.peakActive, len(f.calls))
 	f.mu.Unlock()
 	go func() {
 		defer func() {
@@ -155,4 +195,10 @@ func (f *flights) do(ctx context.Context, key string, run func(context.Context) 
 	case <-ctx.Done():
 		return nil, false, ctx.Err()
 	}
+}
+
+func (f *flights) active() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
 }

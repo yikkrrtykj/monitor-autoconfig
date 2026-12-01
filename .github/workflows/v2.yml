@@ -140,7 +140,7 @@ jobs:
           bin="$RUNNER_TEMP/monitor"
           printf '{"data_dir":"%s/data","listen":"127.0.0.1:18391"}\n' "$work" > "$work/config.json"
           "$bin" version | grep -Fx "$GITHUB_SHA"
-          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=7'
+          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=8'
           printf 'ci-only-password-%s\n' "$RANDOM$RANDOM" > "$work/pw"
           "$bin" user-create -config "$work/config.json" -username admin < "$work/pw" > /dev/null
           "$bin" user-grant -config "$work/config.json" -username admin -role admin

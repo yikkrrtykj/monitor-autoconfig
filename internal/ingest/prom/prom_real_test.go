@@ -1,6 +1,7 @@
 package prom
 
 import (
+	"fmt"
 	"math"
 	"os"
 	"strings"
@@ -13,8 +14,14 @@ import (
 
 // TestRealPrometheus runs the query base against a real, isolated
 // Prometheus (loopback only) loaded with fixtures/v2/b0-prometheus and the
-// recording rules backfilled by tools/v2/prometheus_isolated.sh. It needs
-// MONITOR_V2_PROMETHEUS_URL; CI asserts that it PASSes, not skips.
+// recording rules backfilled by tools/v2/prometheus_isolated.sh (rules
+// evaluated until 11:30 only). It needs MONITOR_V2_PROMETHEUS_URL; CI
+// asserts that it PASSes, not skips.
+//
+// Isolation is asserted with zero tolerance: no returned point may have a
+// source window reaching before its binding start, and wherever the source
+// window is entirely the current holder's, the value is the exact value of
+// that holder's data.
 func TestRealPrometheus(t *testing.T) {
 	base := os.Getenv("MONITOR_V2_PROMETHEUS_URL")
 	if base == "" {
@@ -29,125 +36,151 @@ func TestRealPrometheus(t *testing.T) {
 	}
 	e.svc.client = client
 	reuse := T0.Add(2 * time.Hour)
+	portMove := reuse.Add(30 * time.Minute)
 	e.device(t, "ws-old", "old", "192.0.2.80", T0, ptr(reuse))
 	e.port(t, "ws-old", "old", "old-p5", 5, T0, nil)
 	e.device(t, "ws-new", "new", "192.0.2.80", reuse, nil)
 	e.port(t, "ws-new", "new", "new-p5", 5, reuse, nil)
 	e.device(t, "ws-x", "dup", "192.0.2.90", T0, nil)
 	e.port(t, "ws-x", "dup", "dup-p1", 1, T0, nil)
+	e.device(t, "ws-old", "g-old", "192.0.2.88", T0, ptr(reuse))
+	e.device(t, "ws-new", "g-new", "192.0.2.88", reuse, nil)
 	newViewer := e.user(t, "viewer-new", auth.RoleViewer, "ws-new")
 	oldViewer := e.user(t, "viewer-old", auth.RoleViewer, "ws-old")
 	xViewer := e.user(t, "viewer-x", auth.RoleViewer, "ws-x")
-	full := func(tpl, port, device string) Request {
-		return Request{Template: tpl, PortID: port, DeviceID: device, Start: T0, End: T0.Add(4 * time.Hour), Step: time.Minute}
-	}
 	at := func(p Point) time.Time { v, _ := timefmt.Parse(p.T); return v }
-
-	// Later event: only its own window; rate points whose window crosses
-	// the reuse instant are dropped; a gap stays a gap (no zeros); a
-	// counter reset does not produce negative or inflated rates; flat
-	// counters are real zeros.
-	r, err := e.svc.Query(ctx, newViewer, "ws-new", full("interface_traffic", "new-p5", ""))
-	if err != nil || r.Status != "ok" || len(r.Segments) != 1 {
-		t.Fatalf("new event: %+v %v", r, err)
-	}
-	in, out := r.Series[0], r.Series[1]
-	if in.BoundaryDropped == 0 {
-		t.Fatal("no rate point crossed the binding start: the boundary rule was not exercised")
-	}
-	// The scrape gap is 11:00-11:20; a 5-minute rate stays defined while its
-	// window still holds two samples (until about 11:03), so 11:05..11:20
-	// must have no points at all: missing data stays missing, never zero.
-	gapStart, gapEnd := T0.Add(3*time.Hour+4*time.Minute+59*time.Second), T0.Add(3*time.Hour+20*time.Minute+time.Second)
-	close := 0
-	for _, p := range in.Points {
-		ts := at(p)
-		if ts.Before(reuse.Add(5 * time.Minute)) {
-			t.Fatalf("point %s inside the boundary window", p.T)
+	query := func(p auth.Principal, ws, tpl, device, port string, start, end time.Time) *Result {
+		t.Helper()
+		r, err := e.svc.Query(ctx, p, ws, Request{Template: tpl, DeviceID: device, PortID: port, Start: start, End: end, Step: time.Minute})
+		if err != nil {
+			t.Fatalf("%s %s%s %s..%s: %v", tpl, device, port, timefmt.Format(start), timefmt.Format(end), err)
 		}
-		if ts.After(gapStart) && ts.Before(gapEnd) {
-			t.Fatalf("point %s inside the 20-minute gap: missing data must stay missing", p.T)
-		}
-		// Never negative (counter reset) and never inflated; Prometheus
-		// extrapolates partial windows at gap edges, so a few points are
-		// lower.
-		if p.V < 0 || p.V > 24000*1.1 {
-			t.Fatalf("in rate %v at %s outside 0..26400 bit/s", p.V, p.T)
-		}
-		if math.Abs(p.V-24000) <= 2400 {
-			close++
-		}
+		return r
 	}
-	if len(in.Points) < 60 || close*10 < len(in.Points)*8 {
-		t.Fatalf("only %d of %d in points near 24000 bit/s", close, len(in.Points))
-	}
-	if len(out.Points) == 0 || out.Quality != "ok" {
-		t.Fatalf("out series: %+v", out)
-	}
-	for _, p := range out.Points {
-		if p.V != 0 {
-			t.Fatalf("flat counter must be a real zero, got %v at %s", p.V, p.T)
-		}
-	}
-	// Earlier event: its own window only, its own rate.
-	r, err = e.svc.Query(ctx, oldViewer, "ws-old", full("interface_traffic", "old-p5", ""))
-	if err != nil || r.Status != "ok" {
-		t.Fatalf("old event: %+v %v", r, err)
-	}
-	for _, p := range r.Series[0].Points {
-		if !at(p).Before(reuse) || math.Abs(p.V-8000) > 800 {
-			t.Fatalf("old event point %+v", p)
-		}
-	}
-	// Scrape state: real zeros during the outage; the blackbox job for the
-	// same instance is never read (else the result would be ambiguous).
-	r, err = e.svc.Query(ctx, oldViewer, "ws-old", full("device_scrape_up", "", "old"))
-	zeros := 0
-	for _, p := range r.Series[0].Points {
-		if p.V == 0 {
-			zeros++
-		}
-	}
-	if err != nil || r.Status != "ok" || zeros < 25 {
-		t.Fatalf("old event scrape state: %d zeros, %+v %v", zeros, r, err)
-	}
-	r, err = e.svc.Query(ctx, newViewer, "ws-new", full("device_scrape_up", "", "new"))
-	if err != nil || r.Series[0].Quality != "stale" {
-		t.Fatalf("a series that stopped must be stale: %+v %v", r, err)
-	}
-	// Two SNMP jobs scrape the same interface: refused, not merged.
-	r, err = e.svc.Query(ctx, xViewer, "ws-x", full("interface_traffic", "dup-p1", ""))
-	if err != nil || r.Status != "error" || !strings.Contains(strings.Join(r.Errors, " "), "ambiguous") {
-		t.Fatalf("ambiguous selector: %+v %v", r, err)
-	}
-	// Recording rules: same values as the raw template at the same instants.
-	raw, err := e.svc.Query(ctx, newViewer, "ws-new", full("interface_traffic", "new-p5", ""))
-	if err != nil {
-		t.Fatal(err)
-	}
-	rec, err := e.svc.Query(ctx, newViewer, "ws-new", full("interface_traffic_recorded", "new-p5", ""))
-	if err != nil || rec.Status != "ok" || len(rec.Series[0].Points) == 0 {
-		t.Fatalf("recorded template: %+v %v", rec, err)
-	}
-	rawAt := map[string]float64{}
-	for _, p := range raw.Series[0].Points {
-		rawAt[p.T] = p.V
-	}
-	compared, agree := 0, 0
-	for _, p := range rec.Series[0].Points {
-		if v, ok := rawAt[p.T]; ok {
-			compared++
-			// Rule evaluation is aligned to its own schedule, so values at a
-			// counter reset or gap edge may differ; elsewhere they agree.
-			if math.Abs(v-p.V) <= 0.05*math.Max(v, 1) {
-				agree++
+	violations := 0
+	check := func(label string, pts []Point, notBefore, before time.Time, want float64) {
+		t.Helper()
+		for _, p := range pts {
+			if at(p).Before(notBefore) || !at(p).Before(before) {
+				violations++
+				t.Errorf("%s: point %s outside the attributable range [%s, %s)", label, p.T, timefmt.Format(notBefore), timefmt.Format(before))
+			}
+			if !math.IsNaN(want) && math.Abs(p.V-want) > 1e-6 {
+				violations++
+				t.Errorf("%s: value %v at %s, want exactly %v (only this holder's samples)", label, p.V, p.T, want)
 			}
 		}
 	}
-	if agree*10 < compared*9 {
-		t.Fatalf("recorded and raw agree on %d of %d points", agree, compared)
+
+	// R-01: queries starting at, across and after the binding start. The
+	// earlier holder's samples end at 09:59 and the counter restarts at
+	// 10:00; a 5-minute rate is attributable from 10:05 on.
+	gapStart := T0.Add(3 * time.Hour) // the later holder's scrape gap starts at 11:00
+	for _, offset := range []time.Duration{-30 * time.Minute, 0, time.Minute, 2 * time.Minute, 4 * time.Minute, 6 * time.Minute} {
+		start := reuse.Add(offset)
+		r := query(newViewer, "ws-new", "interface_traffic", "", "new-p5", start, gapStart)
+		label := fmt.Sprintf("raw rate from %s", timefmt.Format(start))
+		safe := reuse.Add(5 * time.Minute)
+		if start.After(safe) {
+			safe = start
+		}
+		if len(r.Series[0].Points) == 0 || at(r.Series[0].Points[0]) != safe {
+			t.Fatalf("%s: first point %v, want %s", label, r.Series[0].Points, timefmt.Format(safe))
+		}
+		check(label+" in", r.Series[0].Points, reuse.Add(5*time.Minute), gapStart.Add(time.Second), 24000)
+		check(label+" out", r.Series[1].Points, reuse.Add(5*time.Minute), gapStart.Add(time.Second), 0)
 	}
-	if compared < 30 {
-		t.Fatalf("only %d recorded points comparable", compared)
+	// The earlier holder: its own exact rate, nothing at or after 10:00.
+	r := query(oldViewer, "ws-old", "interface_traffic", "", "old-p5", T0, T0.Add(4*time.Hour))
+	check("earlier holder", r.Series[0].Points, T0.Add(5*time.Minute), reuse, 8000)
+	// Gauge lookback: before the later holder's first sample (10:03), an
+	// instant selector would return the earlier holder's 0.
+	r = query(newViewer, "ws-new", "device_scrape_up", "g-new", "", reuse, reuse.Add(30*time.Minute))
+	check("gauge later holder", r.Series[0].Points, reuse.Add(5*time.Minute), reuse.Add(31*time.Minute), 1)
+	r = query(oldViewer, "ws-old", "device_scrape_up", "g-old", "", T0, reuse.Add(30*time.Minute))
+	check("gauge earlier holder", r.Series[0].Points, T0.Add(5*time.Minute), reuse, 0)
+	// ifIndex reuse inside one device (separate database): ifIndex 5 moves
+	// from port A to port B at 10:30; port B is attributable from 10:35.
+	e2 := newTestEnv(t, limits)
+	e2.svc.client = client
+	e2.device(t, "ws-new", "new", "192.0.2.80", reuse, nil)
+	e2.port(t, "ws-new", "new", "new-a", 5, reuse, portMove)
+	e2.port(t, "ws-new", "new", "new-b", 5, portMove, nil)
+	v2 := e2.user(t, "viewer-new", auth.RoleViewer, "ws-new")
+	for _, c := range []struct {
+		port      string
+		notBefore time.Time
+		before    time.Time
+	}{{"new-b", portMove.Add(5 * time.Minute), gapStart.Add(time.Second)}, {"new-a", reuse.Add(5 * time.Minute), portMove}} {
+		res, err := e2.svc.Query(ctx, v2, "ws-new", Request{Template: "interface_traffic", PortID: c.port, Start: reuse, End: gapStart, Step: time.Minute})
+		if err != nil || len(res.Series[0].Points) == 0 {
+			t.Fatalf("%s: %+v %v", c.port, res, err)
+		}
+		check("ifIndex move "+c.port, res.Series[0].Points, c.notBefore, c.before, 24000)
+	}
+	// Recorded series: the rule's own window plus the lookback (10:10),
+	// whatever the rule's evaluation schedule.
+	for _, offset := range []time.Duration{0, 2 * time.Minute, 7 * time.Minute} {
+		r = query(newViewer, "ws-new", "interface_traffic_recorded", "", "new-p5", reuse.Add(offset), gapStart)
+		check(fmt.Sprintf("recorded from +%s", offset), r.Series[0].Points, reuse.Add(10*time.Minute), gapStart.Add(time.Second), 24000)
+		if len(r.Series[0].Points) == 0 {
+			t.Fatal("recorded template returned nothing")
+		}
+	}
+	if violations != 0 {
+		t.Fatalf("%d attribution violations", violations)
+	}
+
+	// Counter reset (11:40) inside the later holder: never negative.
+	r = query(newViewer, "ws-new", "interface_traffic", "", "new-p5", T0.Add(3*time.Hour+30*time.Minute), T0.Add(3*time.Hour+55*time.Minute))
+	for _, p := range r.Series[0].Points {
+		if p.V < 0 || p.V > 24000*1.1 {
+			t.Fatalf("rate across the counter reset: %v at %s", p.V, p.T)
+		}
+	}
+	// A gap stays a gap: no point from 11:05 to 11:20.
+	r = query(newViewer, "ws-new", "interface_traffic", "", "new-p5", reuse, T0.Add(3*time.Hour+40*time.Minute))
+	for _, p := range r.Series[0].Points {
+		if t0 := at(p); t0.After(gapStart.Add(4*time.Minute+59*time.Second)) && t0.Before(gapStart.Add(20*time.Minute+time.Second)) {
+			t.Fatalf("point %s inside the scrape gap", p.T)
+		}
+	}
+
+	// R-06 freshness: evaluation instants are not collection times.
+	upEnd := T0.Add(3*time.Hour + 49*time.Minute) // the up series' last sample is 11:49
+	for _, c := range []struct {
+		end       time.Time
+		freshness string
+		sampleAt  string
+	}{
+		{upEnd.Add(time.Minute), "fresh", "2026-11-20T11:49:00.000000000Z"},
+		{upEnd.Add(3 * time.Minute), "stale", "2026-11-20T11:49:00.000000000Z"}, // lookback still repeats 11:49
+		{upEnd.Add(10 * time.Minute), "stale", ""},                              // nothing within the lookback
+	} {
+		r = query(newViewer, "ws-new", "device_scrape_up", "new", "", reuse, c.end)
+		s := r.Series[0]
+		if s.Freshness != c.freshness || s.SourceSampleAt != c.sampleAt || (c.freshness == "fresh") != (s.Quality == "ok") {
+			t.Fatalf("freshness at %s: %+v", timefmt.Format(c.end), s)
+		}
+	}
+	// A real zero is a value with fresh quality, not missing data.
+	r = query(newViewer, "ws-new", "interface_traffic", "", "new-p5", reuse, T0.Add(3*time.Hour+59*time.Minute))
+	if out := r.Series[1]; out.Quality != "ok" || len(out.Points) == 0 || out.Points[len(out.Points)-1].V != 0 {
+		t.Fatalf("flat counter: %+v", out)
+	}
+	// The recording rule stopped at 11:30 while the counter continues.
+	r = query(newViewer, "ws-new", "interface_traffic_recorded", "", "new-p5", reuse, T0.Add(3*time.Hour+50*time.Minute))
+	if s := r.Series[0]; s.Freshness != "stale" || s.SourceSampleAt == "" {
+		t.Fatalf("stopped recording rule must be stale while the raw source is current: %+v", s)
+	}
+	r = query(newViewer, "ws-new", "interface_traffic_recorded", "", "new-p5", reuse, T0.Add(3*time.Hour+25*time.Minute))
+	if s := r.Series[0]; s.Freshness != "fresh" || s.RuleEvaluatedAt == "" {
+		t.Fatalf("recorded series while the rule runs: %+v", s)
+	}
+
+	// Two SNMP jobs scrape the same interface: refused, not merged.
+	r = query(xViewer, "ws-x", "interface_traffic", "", "dup-p1", T0, T0.Add(4*time.Hour))
+	if r.Status != "error" || !strings.Contains(strings.Join(r.Errors, " "), "ambiguous") {
+		t.Fatalf("ambiguous selector: %+v", r)
 	}
 }

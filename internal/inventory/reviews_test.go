@@ -53,7 +53,7 @@ func newReviewEnv(t *testing.T) *reviewEnv {
 }
 
 func (e *reviewEnv) resolve(principal, ws, review string, req inventory.ResolveRequest) (inventory.ResolveResult, error) {
-	return e.repo.ResolveReview(ctx, ws, review, req, e.auth.Guard(principal, auth.ActionReviewResolve))
+	return e.repo.ResolveReview(ctx, ws, review, req, e.auth.TrustedGuard(principal, auth.ActionReviewResolve))
 }
 
 func (e *reviewEnv) count(query string, args ...any) int {
@@ -333,7 +333,7 @@ func TestConcurrentDecisionsAndRevocationInFlight(t *testing.T) {
 	// The guard re-reads rights inside the decision transaction: a
 	// revocation committed after the request was authorised still wins.
 	r2 := ingest(t, e.repo, "ws-a", weakObs(10, "192.0.2.66", "edge-66-c"))
-	guard := e.auth.Guard(e.operator, auth.ActionReviewResolve)
+	guard := e.auth.TrustedGuard(e.operator, auth.ActionReviewResolve)
 	if err := e.auth.Revoke(ctx, "test", e.operator, auth.RoleOperator, "ws-a"); err != nil {
 		t.Fatal(err)
 	}
@@ -393,4 +393,87 @@ func TestReviewRevisionMovesWithEveryOccurrence(t *testing.T) {
 		TargetDeviceID: p, RequestKey: "req-rev-0002"}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// B0-R08: resolving one port review never unfreezes a port that another
+// pending review still names.
+func TestPortReviewKeepsOtherConflictsFrozen(t *testing.T) {
+	e := newReviewEnv(t)
+	d := ingest(t, e.repo, "ws-a", core(0, "192.0.2.69", "SER0000069", "core-69", itf(1, "Gi1/0/1", 6))).Decision.DeviceID
+	ingest(t, e.repo, "ws-a", core(5, "192.0.2.69", "SER0000069", "core-69", itf(1, "Gi1/0/1", 161))) // now a LAG
+	ingest(t, e.repo, "ws-a", core(6, "192.0.2.69", "SER0000069", "core-69", itf(1, "Gi1/0/1", 24)))  // now logical
+	reviews, _ := allReviews(t, e.repo, "ws-a")
+	var kind []inventory.ReviewView
+	for _, rv := range reviews {
+		if rv.ConflictType == identity.ConflictPortKind && rv.State == "pending" {
+			kind = append(kind, rv)
+		}
+	}
+	if len(kind) != 2 {
+		t.Fatalf("expected two pending port kind reviews, got %d", len(kind))
+	}
+	if _, err := e.resolve(e.operator, "ws-a", kind[0].ID, inventory.ResolveRequest{Decision: inventory.DecisionRejected, ExpectedRevision: kind[0].Revision, RequestKey: "req-port-k1"}); err != nil {
+		t.Fatal(err)
+	}
+	if p := portByKey(t, e.repo, "ws-a", d, "gigabitethernet1/0/1"); p.State != "conflict" {
+		t.Fatalf("port unfrozen while another review names it: %+v", p)
+	}
+	if _, err := e.resolve(e.operator, "ws-a", kind[1].ID, inventory.ResolveRequest{Decision: inventory.DecisionRejected, ExpectedRevision: kind[1].Revision, RequestKey: "req-port-k2"}); err != nil {
+		t.Fatal(err)
+	}
+	if p := portByKey(t, e.repo, "ws-a", d, "gigabitethernet1/0/1"); p.State != "present" || p.Kind != identity.PortPhysical {
+		t.Fatalf("after the last review: %+v", p)
+	}
+}
+
+// B0-R08 / B0-R03: an HTTP decision is bound to its session: logout,
+// expiry or any right change before the decision transaction refuses it.
+func TestDecisionRequiresTheOriginalSession(t *testing.T) {
+	e := newReviewEnv(t)
+	p := ingest(t, e.repo, "ws-a", weakObs(0, "192.0.2.70", "edge-70")).Decision.DeviceID
+	login := func() auth.Principal {
+		sess, err := e.auth.Login(ctx, "op-a", "correct horse battery staple", "127.0.0.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pr, err := e.auth.Authenticate(ctx, sess.Token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pr
+	}
+	changes := map[string]func(pr auth.Principal){
+		"logout": func(pr auth.Principal) { e.auth.Logout(ctx, pr) },
+		"expired": func(pr auth.Principal) {
+			e.store.Write(ctx, func(tx *sql.Tx) error {
+				_, err := tx.Exec(`UPDATE sessions SET idle_expires_at='2000-01-01T00:00:00.000000000Z' WHERE id_hash=?`, pr.SessionID)
+				return err
+			})
+		},
+		"re-granted": func(pr auth.Principal) {
+			e.auth.Revoke(ctx, "test", e.operator, auth.RoleOperator, "ws-a")
+			e.auth.Grant(ctx, "test", e.operator, auth.RoleOperator, "ws-a")
+		},
+	}
+	i := 0
+	for name, change := range changes {
+		i++
+		r := ingest(t, e.repo, "ws-a", weakObs(i, "192.0.2.70", "edge-70-"+name))
+		pr := login()
+		change(pr)
+		_, err := e.repo.ResolveReview(ctx, "ws-a", r.ReviewID, inventory.ResolveRequest{Decision: inventory.DecisionRejected, ExpectedRevision: 1,
+			RequestKey: "req-sess-" + name}, e.auth.Guard(pr, auth.ActionReviewResolve))
+		if err == nil {
+			t.Fatalf("%s: decision accepted with an invalid session", name)
+		}
+		if e.count(`SELECT count(*) FROM identity_reviews WHERE id=? AND state='pending'`, r.ReviewID) != 1 {
+			t.Fatalf("%s: review changed", name)
+		}
+		// A valid session works.
+		if _, err := e.repo.ResolveReview(ctx, "ws-a", r.ReviewID, inventory.ResolveRequest{Decision: inventory.DecisionRejected, ExpectedRevision: 1,
+			RequestKey: "req-sess-ok-" + name}, e.auth.Guard(login(), auth.ActionReviewResolve)); err != nil {
+			t.Fatalf("%s: valid session refused: %v", name, err)
+		}
+	}
+	_ = p
 }

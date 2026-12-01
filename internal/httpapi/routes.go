@@ -436,7 +436,7 @@ func (s *Server) resolveReview(w http.ResponseWriter, r *http.Request, rc *reque
 	if err := decodeJSON(r, w, &req); err != nil {
 		return err
 	}
-	result, err := s.deps.Inventory.ResolveReview(r.Context(), rc.ws, r.PathValue("id"), req, s.deps.Auth.Guard(rc.principal.ID, auth.ActionReviewResolve))
+	result, err := s.deps.Inventory.ResolveReview(r.Context(), rc.ws, r.PathValue("id"), req, s.deps.Auth.Guard(rc.principal, auth.ActionReviewResolve))
 	if err != nil {
 		if apperr.As(err).Code == apperr.CodeForbidden {
 			s.deny(r, rc, Route{Method: r.Method, Path: "/api/v2/workspaces/{ws}/identity-reviews/{id}/decisions", Action: auth.ActionReviewResolve}, "rights changed before the decision")

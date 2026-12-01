@@ -109,6 +109,14 @@ type Config struct {
 	MetricsCacheMaxBytes        int64    `json:"metrics_cache_max_bytes"`
 	PrometheusTargetLabel       string   `json:"prometheus_target_label"`
 	PrometheusInterfaceIdxLabel string   `json:"prometheus_ifindex_label"`
+	// PrometheusLookbackDelta must equal Prometheus' --query.lookback-delta.
+	PrometheusLookbackDelta Duration `json:"prometheus_lookback_delta"`
+	// MetricsSourceMaxAge bounds the age of the newest raw sample for fresh.
+	MetricsSourceMaxAge Duration `json:"metrics_source_max_age"`
+	// MetricsMaxFlights / MetricsMaxWaiters bound distinct in-flight
+	// queries and callers waiting on one.
+	MetricsMaxFlights int `json:"metrics_max_flights"`
+	MetricsMaxWaiters int `json:"metrics_max_waiters"`
 }
 
 // Default returns the defaults used for any field the file omits.
@@ -151,6 +159,10 @@ func Default() Config {
 		MetricsCacheMaxBytes:        32 << 20,
 		PrometheusTargetLabel:       "instance",
 		PrometheusInterfaceIdxLabel: "ifIndex",
+		PrometheusLookbackDelta:     Duration(5 * time.Minute),
+		MetricsSourceMaxAge:         Duration(2 * time.Minute),
+		MetricsMaxFlights:           16,
+		MetricsMaxWaiters:           64,
 	}
 }
 
@@ -280,6 +292,10 @@ func (c Config) Validate() error {
 		} else if addr, err := netip.ParseAddr(u.Hostname()); err != nil || !addr.IsLoopback() {
 			problems = append(problems, "prometheus_url must name a loopback IP address (Prometheus is never exposed to the venue LAN)")
 		}
+	}
+	if c.PrometheusLookbackDelta.D() < time.Minute || c.PrometheusLookbackDelta.D() > time.Hour || c.MetricsSourceMaxAge <= 0 ||
+		c.MetricsMaxFlights < 1 || c.MetricsMaxFlights > 256 || c.MetricsMaxWaiters < 1 || c.MetricsMaxWaiters > 1024 {
+		problems = append(problems, "prometheus_lookback_delta must be 1m..1h, metrics_source_max_age positive, metrics_max_flights 1..256 and metrics_max_waiters 1..1024")
 	}
 	if c.PrometheusTimeout.D() > 30*time.Second || c.PrometheusMaxConcurrency < 1 || c.PrometheusMaxConcurrency > 64 {
 		problems = append(problems, "prometheus_timeout must be <= 30s and prometheus_max_concurrency 1..64")

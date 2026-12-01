@@ -382,3 +382,38 @@ func retirePort(ctx context.Context, tx *sql.Tx, ws, device, port, key, now stri
 	return appendEvent(ctx, tx, ws, now, "port_hardware_replaced", port, map[string]any{"device": device, "name_key": key,
 		"active_bindings_kept_on_retired_port": bindings})
 }
+
+// portBoundSerial reports whether a port is bound to an identified serial.
+func portBoundSerial(ctx context.Context, tx *sql.Tx, ws, port string) (bool, error) {
+	var n int
+	err := tx.QueryRowContext(ctx, `SELECT count(*) FROM port_components WHERE workspace_id=? AND port_id=? AND valid_to IS NULL AND serial <> ''`, ws, port).Scan(&n)
+	return n > 0, err
+}
+
+// freezePort keeps a port's identity, hardware binding and LAG membership
+// unchanged while its hardware evidence is missing (B0-R04). Its active
+// ifIndex mapping ends now ("ifindex_unverified"): metrics of the frozen
+// period are not attributed to it, and a later observation with the same
+// hardware opens a new mapping window. reason, when not empty, opens (or
+// merges into) a port review.
+func freezePort(ctx context.Context, tx *sql.Tx, ws, port, now string, result *IngestResult, obs identity.Observation, key string, itf identity.Interface, reason string) error {
+	res, err := tx.ExecContext(ctx, `UPDATE port_index_map SET valid_to=? WHERE workspace_id=? AND port_id=? AND valid_to IS NULL`, now, ws, port)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		if err := appendEvent(ctx, tx, ws, now, "ifindex_unverified", port, map[string]any{"if_index_reported": itf.IfIndex}); err != nil {
+			return err
+		}
+	}
+	result.PortsFrozen++
+	if reason == "" {
+		return nil
+	}
+	if _, _, err := recordReview(ctx, tx, ws, "port", identity.ConflictComponentEvidence, reason, []string{port},
+		[]string{"name=" + key, "component=" + itf.Component}, map[string]any{"management_address": obs.ManagementAddress, "name": itf.Name, "component": itf.Component}, now); err != nil {
+		return err
+	}
+	result.PortReviews++
+	return nil
+}

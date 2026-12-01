@@ -17,20 +17,23 @@ import (
 //
 // The writer connection runs with wal_autocheckpoint=0, so no commit ever
 // performs a checkpoint in the request path. Checkpoints run in the
-// background, on a dedicated query_only connection with busy_timeout=0
-// (it never waits on, and never blocks, readers or the writer):
-//   - PASSIVE every interval while the WAL holds frames: copies what no
-//     reader still needs, never waits;
-//   - TRUNCATE only when PASSIVE reached the end of the log and the WAL file
-//     is larger than TruncateBytes; a busy result is recorded, not retried
-//     in a loop;
+// background, on a dedicated query_only connection:
+//   - PASSIVE every interval while the WAL holds frames, with busy_timeout
+//     0: copies what no reader still needs, never waits and never blocks;
+//   - TRUNCATE whenever the WAL file is larger than TruncateBytes, even if
+//     overlapping readers keep PASSIVE from reaching the end (checkpoint
+//     starvation). It waits at most TruncateWait for the read transactions
+//     already open and holds off writers for at most that long; a busy
+//     result is recorded, not retried in a loop;
 //   - a checkpoint that cannot reach the end of the log is "blocked": the
 //     active read transactions (count, oldest age and label) are recorded,
 //     and a warning is logged once the block lasts longer than BlockedWarn;
-//   - errors (disk full, I/O) are recorded with their time and the next
-//     attempt backs off exponentially up to MaxBackoff;
-//   - the WAL size is compared against HardLimitBytes and reported as
-//     critical above it.
+//   - errors of either checkpoint (disk full, I/O) are recorded with their
+//     time, the level is failing and the next attempt backs off
+//     exponentially up to MaxBackoff; only an error-free run is ok;
+//   - HardLimitBytes is an alarm threshold (level critical), not a
+//     capacity limit: writes are never refused because of WAL size. Disk
+//     capacity is a separate production gate.
 // journal_size_limit bounds the file left behind after a reset.
 
 // WALPolicy configures maintenance.
@@ -76,12 +79,15 @@ type CheckpointRun struct {
 
 // WALStatus is the maintenance state shown by System Health and the CLI.
 type WALStatus struct {
-	Running             bool           `json:"running"`
-	Policy              WALPolicy      `json:"policy"`
-	WALBytes            int64          `json:"wal_bytes"`
-	DBBytes             int64          `json:"db_bytes"`
-	PeakWALBytes        int64          `json:"peak_wal_bytes"`
-	Level               string         `json:"level"` // ok, blocked, failing, critical
+	Running      bool      `json:"running"`
+	Policy       WALPolicy `json:"policy"`
+	WALBytes     int64     `json:"wal_bytes"`
+	DBBytes      int64     `json:"db_bytes"`
+	PeakWALBytes int64     `json:"peak_wal_bytes"`
+	Level        string    `json:"level"` // ok, blocked, failing, critical
+	// Risk explains a non-ok level in one sentence (System Health, CLI and
+	// logs use the same text).
+	Risk                string         `json:"risk,omitempty"`
 	LastRun             *CheckpointRun `json:"last_run,omitempty"`
 	LastTruncate        *CheckpointRun `json:"last_truncate,omitempty"`
 	LastError           string         `json:"last_error,omitempty"`
@@ -175,10 +181,16 @@ func (s *Store) maintenanceDB() (*sql.DB, error) {
 	return db, nil
 }
 
+// walTestHook, set only by tests, can fail a checkpoint of a given mode.
+var walTestHook func(mode string) error
+
 func (s *Store) walCheckpoint(ctx context.Context, mode string, wait time.Duration) CheckpointRun {
 	run := CheckpointRun{Mode: mode, At: timefmt.Format(time.Now())}
 	started := time.Now()
 	db, err := s.maintenanceDB()
+	if err == nil && walTestHook != nil {
+		err = walTestHook(mode)
+	}
 	if err == nil {
 		err = s.checkpointOn(ctx, db, mode, wait, &run)
 	}
@@ -249,12 +261,17 @@ func (s *Store) MaintainWAL(ctx context.Context, policy WALPolicy, warn func(msg
 	st := &w.status
 	st.Policy, st.Running = policy, w.running.Load()
 	st.LastRun = &run
+	failed := run.Error != "" || (truncate != nil && truncate.Error != "")
 	if run.Error != "" {
 		st.FailedCheckpoints++
-		st.ConsecutiveFailures++
 		st.LastError, st.LastErrorAt = run.Error, run.At
+	}
+	if failed {
+		st.ConsecutiveFailures++
 	} else {
 		st.ConsecutiveFailures = 0
+	}
+	if run.Error == "" {
 		if walBytes > 0 {
 			st.Checkpoints++
 		}
@@ -291,15 +308,21 @@ func (s *Store) MaintainWAL(ctx context.Context, policy WALPolicy, warn func(msg
 	if !w.blocked.IsZero() {
 		st.BlockedSince = timefmt.Format(w.blocked)
 	}
+	if st.ConsecutiveFailures > 0 {
+		warn("WAL checkpoint failed", "error", st.LastError, "consecutive", st.ConsecutiveFailures)
+	}
+	st.Risk = ""
 	switch {
 	case policy.HardLimitBytes > 0 && st.WALBytes > policy.HardLimitBytes:
 		st.Level = "critical"
-		warn("WAL above hard limit", "wal_bytes", st.WALBytes, "limit", policy.HardLimitBytes, "active_reads", reads, "oldest_read_label", label)
+		st.Risk = "WAL above the alarm threshold; disk space is at risk until checkpoints succeed"
+		warn("WAL above alarm threshold", "wal_bytes", st.WALBytes, "threshold", policy.HardLimitBytes, "active_reads", reads, "oldest_read_label", label)
 	case st.ConsecutiveFailures > 0:
 		st.Level = "failing"
-		warn("WAL checkpoint failed", "error", run.Error, "consecutive", st.ConsecutiveFailures)
+		st.Risk = "checkpoints are failing; the WAL keeps growing and maintenance is backing off"
 	case !w.blocked.IsZero():
 		st.Level = "blocked"
+		st.Risk = "open read transactions hold the WAL; it grows until they end or the bounded TRUNCATE succeeds"
 		if now.Sub(w.blocked) >= policy.BlockedWarn && !w.warned {
 			w.warned = true
 			warn("WAL checkpoint blocked by readers", "blocked_since", st.BlockedSince, "active_reads", reads,

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -353,5 +354,35 @@ func TestWALStaysBoundedUnderContinuousReaders(t *testing.T) {
 	st, _ := s.WALStatus(context.Background())
 	if st.PeakWALBytes > 6<<20 || st.Truncates < 2 {
 		t.Fatalf("WAL not bounded under continuous readers: peak %d bytes, %+v", st.PeakWALBytes, st)
+	}
+}
+
+// B0-R07: a TRUNCATE error is a failure (level failing, backoff), never ok;
+// the risk sentence names the condition; recovery resets the state.
+func TestTruncateFailureIsFailing(t *testing.T) {
+	s := openStore(t, filepath.Join(t.TempDir(), "w.db"), Options{})
+	addWorkspace(t, s, "w")
+	fill(t, s, 200, 8192) // above the 1 MiB TruncateBytes of walPolicy
+	walTestHook = func(mode string) error {
+		if mode == "TRUNCATE" {
+			return errors.New("injected truncate failure")
+		}
+		return nil
+	}
+	defer func() { walTestHook = nil }()
+	policy := walPolicy()
+	d1 := s.MaintainWAL(context.Background(), policy, nil)
+	d2 := s.MaintainWAL(context.Background(), policy, nil)
+	st, _ := s.WALStatus(context.Background())
+	if st.Level != "failing" || st.ConsecutiveFailures != 2 || d1 != 20*time.Millisecond || d2 != 40*time.Millisecond ||
+		!strings.Contains(st.LastError, "injected") || st.Risk == "" || st.LastTruncate == nil || st.LastTruncate.Error == "" {
+		t.Fatalf("truncate failure state: %+v delays %v %v", st, d1, d2)
+	}
+	walTestHook = nil
+	if d := s.MaintainWAL(context.Background(), policy, nil); d != policy.Interval {
+		t.Fatalf("delay after recovery %v", d)
+	}
+	if st, _ = s.WALStatus(context.Background()); st.Level != "ok" || st.Risk != "" || st.ConsecutiveFailures != 0 {
+		t.Fatalf("after recovery: %+v", st)
 	}
 }

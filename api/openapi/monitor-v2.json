@@ -1589,7 +1589,7 @@
             "bearerSession": []
           }
         ],
-        "description": "Runs a server-defined template (interface_traffic, interface_errors, device_scrape_up, interface_traffic_recorded) for a device or port of the Workspace. No PromQL is accepted; selectors come from the trusted address/ifIndex history.",
+        "description": "Runs a server-defined template (interface_traffic, interface_errors, device_scrape_up, interface_traffic_recorded) for a device or port of the Workspace. No PromQL is accepted; selectors come from the trusted address/ifIndex history. Cache entries and merged flights are per principal and authorisation version; the binding is re-read after Prometheus answers and a changed binding returns 409; a changed or ended session returns 403. 503 when the flight or waiter budget is exhausted.",
         "parameters": [
           {
             "name": "ws",
@@ -3548,7 +3548,7 @@
       },
       "WALMaintenance": {
         "type": "object",
-        "description": "B0-2 WAL maintenance state. level: ok, blocked (readers hold the log), failing (checkpoint errors, backing off), critical (above the hard limit).",
+        "description": "B0-2 WAL maintenance state. level: ok (last run error-free), blocked (open readers hold the log), failing (a PASSIVE or TRUNCATE checkpoint failed; backing off), critical (above the alarm threshold wal_hard_limit_bytes; not a capacity limit).",
         "properties": {
           "running": {
             "type": "boolean"
@@ -3618,6 +3618,10 @@
           },
           "oldest_read_label": {
             "type": "string"
+          },
+          "risk": {
+            "type": "string",
+            "description": "One sentence explaining a non-ok level."
           }
         },
         "required": [
@@ -3656,7 +3660,8 @@
             ]
           },
           "start": {
-            "type": "string"
+            "type": "string",
+            "description": "Served evaluation range: inside the requested range, aligned inwards to the step."
           },
           "end": {
             "type": "string"
@@ -3680,6 +3685,7 @@
                   "enum": [
                     "ok",
                     "stale",
+                    "unknown",
                     "no_data",
                     "error"
                   ]
@@ -3706,18 +3712,36 @@
                 "invalid_samples": {
                   "type": "integer"
                 },
-                "boundary_dropped": {
-                  "type": "integer"
+                "latest_point_at": {
+                  "type": "string",
+                  "description": "Evaluation instant of the last point (not a collection time)."
                 },
-                "latest_at": {
-                  "type": "string"
+                "source_sample_at": {
+                  "type": "string",
+                  "description": "Timestamp of the newest raw sample of the current holder (B0-R06)."
+                },
+                "source_age_seconds": {
+                  "type": "number"
+                },
+                "rule_evaluated_at": {
+                  "type": "string",
+                  "description": "Newest recording rule evaluation (recorded templates)."
+                },
+                "freshness": {
+                  "type": "string",
+                  "enum": [
+                    "fresh",
+                    "stale",
+                    "unknown"
+                  ]
                 }
               },
               "required": [
+                "freshness",
                 "name",
-                "unit",
+                "points",
                 "quality",
-                "points"
+                "unit"
               ],
               "additionalProperties": false
             }
@@ -3741,12 +3765,21 @@
                 },
                 "error": {
                   "type": "string"
+                },
+                "binding_from": {
+                  "type": "string",
+                  "description": "True start of the binding window (decides attribution whatever the query range)."
+                },
+                "first_point": {
+                  "type": "string",
+                  "description": "First attributable evaluation instant; absent when none in the range."
                 }
               },
               "required": [
+                "binding_from",
                 "from",
-                "to",
-                "target"
+                "target",
+                "to"
               ],
               "additionalProperties": false
             }
@@ -3762,18 +3795,27 @@
           },
           "shared": {
             "type": "boolean"
+          },
+          "horizon_seconds": {
+            "type": "integer",
+            "description": "How far before a point its source samples may lie (rate window, lookback, or lookback plus rule window). Points are returned only where the whole source window lies inside the binding (B0-R01)."
+          },
+          "freshness_at": {
+            "type": "string",
+            "description": "Reference instant of the freshness check (end of the served range or of the last binding window)."
           }
         },
         "required": [
-          "template",
-          "status",
-          "start",
-          "end",
-          "step_seconds",
-          "series",
-          "segments",
           "cached",
-          "shared"
+          "end",
+          "horizon_seconds",
+          "segments",
+          "series",
+          "shared",
+          "start",
+          "status",
+          "step_seconds",
+          "template"
         ],
         "additionalProperties": false
       }

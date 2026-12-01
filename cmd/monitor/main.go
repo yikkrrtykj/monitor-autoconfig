@@ -168,7 +168,7 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 			return err
 		}
 		result, err := a.Inventory.ResolveReview(ctx, *wsID, *reviewID, inventory.ResolveRequest{Decision: *decision, ExpectedRevision: *revision,
-			TargetDeviceID: *targetDevice, TargetPortID: *targetPort, RequestKey: *requestKey}, a.Auth.Guard(principal, auth.ActionReviewResolve))
+			TargetDeviceID: *targetDevice, TargetPortID: *targetPort, RequestKey: *requestKey}, a.Auth.TrustedGuard(principal, auth.ActionReviewResolve))
 		if err != nil {
 			if apperr.As(err).Code == apperr.CodeForbidden {
 				_ = a.Auth.AuditDenied(ctx, principal, *wsID, string(auth.ActionReviewResolve), "cli review-resolve", "rights checked in the decision transaction")

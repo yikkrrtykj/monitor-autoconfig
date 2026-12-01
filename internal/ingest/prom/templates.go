@@ -33,8 +33,11 @@ type Expression struct {
 	Name   string
 	Metric string
 	Format string
-	// Unit and Kind describe the values ("bits_per_second", gauge/rate).
+	// Unit describes the values ("bits_per_second").
 	Unit string
+	// Source is the raw scraped metric behind the expression; its newest
+	// sample time is the source freshness (B0-R06).
+	Source string
 }
 
 // Template is a server-defined query. Users choose a template and a
@@ -47,7 +50,8 @@ type Template struct {
 	// FixedLabels are extra exact matchers (e.g. job) from the contract.
 	FixedLabels map[string]string
 	Expressions []Expression
-	// Window is the rate window; it must cover at least two scrapes.
+	// Window is the rate window (for recorded templates: the window inside
+	// the recording rule); it must cover at least two scrapes.
 	Window time.Duration
 	// Recorded marks templates served from Recording Rules.
 	Recorded bool
@@ -70,22 +74,22 @@ var AllowedMetrics = map[string]bool{
 var Templates = map[string]Template{
 	"interface_traffic": {Name: "interface_traffic", Description: "interface throughput (bits/s) from 64-bit IF-MIB counters",
 		Scope: ScopePort, Action: auth.ActionMetricsRead, Window: 5 * time.Minute, Expressions: []Expression{
-			{Name: "in", Metric: "ifHCInOctets", Format: "rate(ifHCInOctets{%s}[%ds]) * 8", Unit: "bits_per_second"},
-			{Name: "out", Metric: "ifHCOutOctets", Format: "rate(ifHCOutOctets{%s}[%ds]) * 8", Unit: "bits_per_second"},
+			{Name: "in", Metric: "ifHCInOctets", Format: "rate(ifHCInOctets{%s}[%ds]) * 8", Unit: "bits_per_second", Source: "ifHCInOctets"},
+			{Name: "out", Metric: "ifHCOutOctets", Format: "rate(ifHCOutOctets{%s}[%ds]) * 8", Unit: "bits_per_second", Source: "ifHCOutOctets"},
 		}},
 	"interface_errors": {Name: "interface_errors", Description: "interface error rate (errors/s)",
 		Scope: ScopePort, Action: auth.ActionMetricsRead, Window: 5 * time.Minute, Expressions: []Expression{
-			{Name: "in", Metric: "ifInErrors", Format: "rate(ifInErrors{%s}[%ds])", Unit: "errors_per_second"},
-			{Name: "out", Metric: "ifOutErrors", Format: "rate(ifOutErrors{%s}[%ds])", Unit: "errors_per_second"},
+			{Name: "in", Metric: "ifInErrors", Format: "rate(ifInErrors{%s}[%ds])", Unit: "errors_per_second", Source: "ifInErrors"},
+			{Name: "out", Metric: "ifOutErrors", Format: "rate(ifOutErrors{%s}[%ds])", Unit: "errors_per_second", Source: "ifOutErrors"},
 		}},
 	"device_scrape_up": {Name: "device_scrape_up", Description: "SNMP scrape success of the device (1 up, 0 down)",
 		Scope: ScopeDevice, Action: auth.ActionMetricsRead, FixedLabels: map[string]string{"job": "snmp"}, Expressions: []Expression{
-			{Name: "up", Metric: "up", Format: "up{%s}", Unit: "boolean"},
+			{Name: "up", Metric: "up", Format: "up{%s}", Unit: "boolean", Source: "up"},
 		}},
 	"interface_traffic_recorded": {Name: "interface_traffic_recorded", Description: "interface throughput from Recording Rules (5m rate)",
 		Scope: ScopePort, Action: auth.ActionMetricsRead, Recorded: true, Window: 5 * time.Minute, Expressions: []Expression{
-			{Name: "in", Metric: "monitor_v2:interface_in_bits:rate5m", Format: "monitor_v2:interface_in_bits:rate5m{%s}", Unit: "bits_per_second"},
-			{Name: "out", Metric: "monitor_v2:interface_out_bits:rate5m", Format: "monitor_v2:interface_out_bits:rate5m{%s}", Unit: "bits_per_second"},
+			{Name: "in", Metric: "monitor_v2:interface_in_bits:rate5m", Format: "monitor_v2:interface_in_bits:rate5m{%s}", Unit: "bits_per_second", Source: "ifHCInOctets"},
+			{Name: "out", Metric: "monitor_v2:interface_out_bits:rate5m", Format: "monitor_v2:interface_out_bits:rate5m{%s}", Unit: "bits_per_second", Source: "ifHCOutOctets"},
 		}},
 }
 
@@ -154,14 +158,40 @@ func promQL(t Template, e Expression, labels LabelContract, seg Segment) string 
 // validateTemplates checks the static template table (tests and startup).
 func validateTemplates() error {
 	for name, t := range Templates {
-		if t.Name != name || len(t.Expressions) == 0 || t.Action == "" {
+		if t.Name != name || len(t.Expressions) == 0 || t.Action == "" || (t.Recorded && t.Window <= 0) {
 			return fmt.Errorf("template %s is incomplete", name)
 		}
 		for _, e := range t.Expressions {
-			if !AllowedMetrics[e.Metric] || !metricName.MatchString(e.Metric) || !strings.Contains(e.Format, e.Metric+"{%s}") {
+			if !AllowedMetrics[e.Metric] || !metricName.MatchString(e.Metric) || !strings.Contains(e.Format, e.Metric+"{%s}") || !AllowedMetrics[e.Source] {
 				return fmt.Errorf("template %s uses a metric outside the allowlist or without the selector", name)
 			}
 		}
 	}
 	return nil
+}
+
+// Horizon is how far before an evaluation instant t the source samples of
+// a returned point can lie (B0-R01). A point at t is attributable to a
+// binding that started at B only if t-Horizon >= B (Prometheus windows and
+// lookback are left-open):
+//   - range-vector rate: the rate window W;
+//   - instant selector on a raw series: the lookback delta (the newest
+//     sample within it is returned, possibly the previous holder's);
+//   - recorded series: lookback plus the rule window: the returned sample
+//     was evaluated by the rule at some T in (t-lookback, t] from samples in
+//     (T-W, T], whatever the rule's evaluation schedule.
+func (t Template) Horizon(lookback time.Duration) time.Duration {
+	switch {
+	case t.Recorded:
+		return lookback + t.Window
+	case t.Window > 0:
+		return t.Window
+	}
+	return lookback
+}
+
+// freshnessQuery returns the PromQL giving the timestamp of the newest raw
+// sample (or recorded evaluation) of metric for one segment.
+func freshnessQuery(t Template, metric string, labels LabelContract, seg Segment) string {
+	return "timestamp(" + metric + "{" + selector(t, labels, seg) + "})"
 }

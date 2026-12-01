@@ -33,12 +33,14 @@ type Limits struct {
 	MaxSeries        int // per Prometheus response
 	MaxSamples       int // per query result, all series
 	MaxSegments      int // binding windows per query
+	MaxFlights       int // distinct queries in flight at once
+	MaxWaiters       int // callers waiting on one flight
 }
 
 // DefaultLimits are the B0 defaults.
 func DefaultLimits() Limits {
 	return Limits{Timeout: 2 * time.Second, MaxConcurrency: 4, MaxResponseBytes: 8 << 20, MaxRange: 7 * 24 * time.Hour,
-		MinStep: 15 * time.Second, MaxPoints: 1440, MaxSeries: 8, MaxSamples: 20_000, MaxSegments: 32}
+		MinStep: 15 * time.Second, MaxPoints: 1440, MaxSeries: 8, MaxSamples: 20_000, MaxSegments: 32, MaxFlights: 16, MaxWaiters: 64}
 }
 
 // Client issues range queries to one Prometheus.
@@ -111,6 +113,7 @@ type apiResponse struct {
 		Result     []struct {
 			Metric map[string]string `json:"metric"`
 			Values [][2]any          `json:"values"`
+			Value  []any             `json:"value"`
 		} `json:"result"`
 	} `json:"data"`
 }
@@ -126,12 +129,38 @@ func (c *Client) QueryRange(ctx context.Context, promql string, start, end time.
 	defer release()
 	form := url.Values{}
 	form.Set("query", promql)
-	form.Set("start", strconv.FormatInt(start.Unix(), 10))
-	form.Set("end", strconv.FormatInt(end.Unix(), 10))
+	form.Set("start", promTime(start))
+	form.Set("end", promTime(end))
 	form.Set("step", strconv.FormatInt(int64(step/time.Second), 10))
 	// Prometheus' own per-query timeout, slightly below ours.
 	form.Set("timeout", strconv.FormatInt(max(c.limits.Timeout.Milliseconds()-100, 100), 10)+"ms")
-	endpoint := c.base.JoinPath("api", "v1", "query_range")
+	return c.post(ctx, "query_range", form, "matrix")
+}
+
+// QueryInstant evaluates promql at one instant (vector result).
+func (c *Client) QueryInstant(ctx context.Context, promql string, at time.Time) ([]RawSeries, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.limits.Timeout)
+	defer cancel()
+	release, err := c.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	form := url.Values{}
+	form.Set("query", promql)
+	form.Set("time", promTime(at))
+	form.Set("timeout", strconv.FormatInt(max(c.limits.Timeout.Milliseconds()-100, 100), 10)+"ms")
+	return c.post(ctx, "query", form, "vector")
+}
+
+// promTime is a Prometheus timestamp with millisecond precision (the
+// precision of Prometheus samples).
+func promTime(t time.Time) string {
+	return strconv.FormatFloat(float64(t.UnixMilli())/1000, 'f', 3, 64)
+}
+
+func (c *Client) post(ctx context.Context, api string, form url.Values, resultType string) ([]RawSeries, error) {
+	endpoint := c.base.JoinPath("api", "v1", api)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, err
@@ -178,7 +207,7 @@ func (c *Client) QueryRange(ctx context.Context, promql string, start, end time.
 		}
 		return nil, qerr(kind, "%s: %s", parsed.ErrorType, truncate(parsed.Error, 200))
 	}
-	if parsed.Data.ResultType != "matrix" {
+	if parsed.Data.ResultType != resultType {
 		return nil, qerr("bad_response", "result type %q", parsed.Data.ResultType)
 	}
 	if len(parsed.Data.Result) > c.limits.MaxSeries {
@@ -187,7 +216,14 @@ func (c *Client) QueryRange(ctx context.Context, promql string, start, end time.
 	out := make([]RawSeries, 0, len(parsed.Data.Result))
 	for _, r := range parsed.Data.Result {
 		s := RawSeries{Labels: r.Metric}
-		for _, pair := range r.Values {
+		values := r.Values
+		if resultType == "vector" {
+			if len(r.Value) != 2 {
+				return nil, qerr("bad_response", "malformed sample")
+			}
+			values = [][2]any{{r.Value[0], r.Value[1]}}
+		}
+		for _, pair := range values {
 			t, ok1 := pair[0].(float64)
 			text, ok2 := pair[1].(string)
 			if !ok1 || !ok2 {

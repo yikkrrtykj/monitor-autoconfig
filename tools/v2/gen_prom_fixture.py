@@ -9,7 +9,10 @@ Deterministic, no inputs. Reserved addresses only. Scenarios:
     counter reset at 11:40; out flat (real zero traffic);
   - up{job="snmp"} with a real outage (0) 09:00-09:30, ending at 11:50;
   - decoys: up{job="blackbox"} for the same instance (must not be read),
-    another instance, and an instance scraped by two SNMP jobs (ambiguous).
+    another instance, and an instance scraped by two SNMP jobs (ambiguous);
+  - gauge lookback (B0-R01): up{instance="192.0.2.88"} is 0 for the earlier
+    holder until 09:59 and 1 for the later holder only from 10:03, so an
+    instant selector at 10:00-10:02 would return the earlier holder's value.
 """
 import datetime
 
@@ -49,6 +52,9 @@ series("ifHCInOctets", {"instance": "192.0.2.81", "ifIndex": "5", "job": "snmp"}
 for job in ("snmp", "snmp_dup"):
     series("ifHCInOctets", {"instance": "192.0.2.90", "ifIndex": "1", "job": job}, counter(100, T0, END))
     series("ifHCOutOctets", {"instance": "192.0.2.90", "ifIndex": "1", "job": job}, counter(100, T0, END))
+
+series("up", {"instance": "192.0.2.88", "job": "snmp"},
+       [(t, 0) for t in range(T0, REUSE, STEP)] + [(t, 1) for t in range(REUSE + 180, END, STEP)])
 
 out = []
 for name in sorted({n for n, _ in lines}):
