@@ -79,7 +79,9 @@ type Config struct {
 	LoginClientBurst  int      `json:"login_client_burst"`
 	LoginClientRefill Duration `json:"login_client_refill"`
 
-	// BackupMaxBytes bounds the in-memory plaintext a backup may hold.
+	// BackupMaxBytes bounds the database size for the in-memory deep check
+	// of backup-verify (about 2x memory). Backup creation streams and is not
+	// limited by it.
 	BackupMaxBytes int64 `json:"backup_max_bytes"`
 	// AuditMaxRows / AuditMaxAge bound audit retention (anchored pruning).
 	AuditMaxRows int64    `json:"audit_max_rows"`

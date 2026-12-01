@@ -48,7 +48,8 @@ type Options struct {
 	// ReadIdleConnections limits idle readers; tests set -1 to force reconnects.
 	ReadIdleConnections int
 
-	// MaxBackupBytes bounds the in-memory backup copy (default 256 MiB).
+	// MaxBackupBytes bounds the in-memory deep check of a backup (default
+	// 256 MiB). Backup creation and restore stream and are not limited by it.
 	MaxBackupBytes int64
 
 	// RequireCurrentSchema refuses to create or migrate the database: the
@@ -333,7 +334,7 @@ func (s *Store) Close() error {
 	return errors.Join(errs...)
 }
 
-// MaxBackupBytes is the configured in-memory backup bound.
+// MaxBackupBytes is the configured bound for the in-memory deep check.
 func (s *Store) MaxBackupBytes() int64 { return s.opts.MaxBackupBytes }
 
 // Path returns the database file path.

@@ -55,8 +55,17 @@ Network Health 为 Normal、Degraded、Critical 或 Unknown；Coverage 另存必
    - 模块更换导致接口改名：按新端口建立身份，旧端口在完整接口表中标为 absent。
    - 管理地址被另一台持有有效序列号的设备复用：视为设备更换，新建设备并迁出地址；同时出现强证据冲突时进入待确认。
 10. 厂商作用域（F-05）：序列号作用域取规范厂商名，来源依次为 sysObjectID 企业号、精确别名表（`VendorRegistryVersion` 版本化）。原始厂商文本始终保留在观测记录中。两种来源矛盾时进入待确认；无法识别厂商的序列号只作弱历史（scope `unscoped`），不同未知厂商永不合并。Chassis ID 只有 LLDP 子类型为 MAC 且已验证时才是强证据。
-11. 观测记录（F-09）：每次观测写入 `device_observations`，带处理结果 created / attached / provisional_refresh / isolated / late。待确认期间观测仍被记录（isolated），不挂到任何设备。临时设备在“无强证据、Hostname 相同且唯一、sysObjectID 相同”的弱连续条件下继续刷新 `last_seen_at`，不修改身份证据或地址。观测有保留上限与最长保留期。
-12. 待确认生命周期（F-08）：每条记录带 `conflict_type`、`evidence_key`（相同证据去重并累计 `occurrences`、`first_seen`、`last_seen`）、`resolution`（confirmed_same / confirmed_replacement / kept_separate / evidence_rejected / superseded）、处理人、处理时间和审计序号。已处理记录由触发器冻结。待确认总数有上限 `MaxPendingReviews`，超出的计数记入 `workspace_state.review_overflow`，不静默丢弃。确认、合并与拒绝的管理界面属 V2.0-C，V2.0 出口前必须交付。
+11. 观测与实时视图（F-09 / R-03）：实时观测与稳定身份、稳定端口及其历史分离。
+    - 每次观测写入 `device_observations`：处理结果（created / attached / provisional_refresh / isolated / late）、连续性、启动代际、是否完整遍历，以及完整接口明细（名称、ifIndex、类型、LAG 父口）。0004 之前的记录只有接口数量，标为 `legacy_count_only`，不重建、不删除。
+    - `device_live_view` 保存每台设备最新一次被接受的观测，经设备详情的 `live_observation` 提供。
+    - 弱连续条件（临时设备、无强证据、Hostname 相同且唯一、sysObjectID 相同）下只更新 `last_seen_at` 和实时视图，连续性标为 `weak_consistent`。它不是物理连续性的证明：外观相同的替换设备也只会改变实时视图。弱证据从不创建或修改稳定端口、ifIndex 映射及其历史，不改身份证据和地址。
+    - 稳定端口只在设备首次被创建时，或在强身份（attach）下维护。
+    - 待确认期间的观测记为 isolated，不挂到任何设备，也不进入实时视图；迟到观测记为 late，不回退实时视图。
+    - 观测记录按行数（50 000）、时长（7 天）和每 Workspace 字节预算（256 MiB）三重上限保留；实时视图不随之删除。含 200 个接口的一行约 9.7 KB。
+12. 待确认生命周期（F-08）：每条记录带 `conflict_type`、`evidence_key`（相同证据去重并累计 `occurrences`、`first_seen`、`last_seen`）、`resolution`（confirmed_same / confirmed_replacement / kept_separate / evidence_rejected / superseded）、处理人、处理时间和审计序号。已处理记录由触发器冻结。待确认总数有上限 `MaxPendingReviews`，超出的计数记入 `workspace_state.review_overflow`，不静默丢弃。分阶段（Owner 决定）：
+    - A（本批）：数据合同、生命周期、冲突记录、状态隔离、证据保留、权限与审计合同。
+    - B 前置：最小身份确认与拒绝能力、冲突处理入口、设备替换确认、防止未经授权的历史合并；启用真实采集前必须具备。
+    - C：完整管理 API/UI、React 管理页面、冲突证据可视化。
 
 ## 正式 Schema（V2.0-A）
 
@@ -74,10 +83,15 @@ Network Health 为 Normal、Degraded、Critical 或 Unknown；Coverage 另存必
   - 待确认生命周期字段、去重唯一索引与一致性触发器。
   - `audit_anchors` 与带锚点的审计保留规则。
   - 既有证据按厂商注册表重新确定作用域；未知厂商降为弱证据；规范化后发生碰撞的记为 `migration_collision` 待确认，并把相关设备标为冲突；缺少强证据的设备退回 provisional。
+- `0004_observation_detail`：观测接口明细、启动代际与完整遍历标志，`device_live_view`。
+
+迁移只由 `serve`（启动时）或 `migrate` 执行，且须先取得独占的 schema 锁；其他命令要求库已是当前 schema，从不创建或迁移数据库（见[安全合同](SECURITY-CONTRACT.md)“数据目录所有权”）。
 
 ## 快照发布（F-01）
 
 快照由每个 Workspace 唯一的生成器产生：数据变更通知或定时复查触发，在一个读事务中读取 `workspace_state.revision` 与全部输入。内容变化时先持久化新版本、再以原子指针发布；内容不变只更新 `checked_at`，不写库。旧的计算结果永远不会覆盖修订号更新的快照。持久化失败时保留已发布版本并报告错误。`GET` 只读已发布的快照，不计算、不写库、不创建版本；首次发布前返回 503。重启后先发布最后一个持久化版本（标记 `restored`），再重新计算。
+
+读取时按当前时间判断发布是否过期（R-05）：超过 `expires_at` 仍未成功复查时，返回 `freshness: stale`，`network_health` 为 `unknown`，原计算值保留在 `last_known_network_health` 供诊断。这表示监控系统本身的状况，不是网络故障。刷新失败期间带 `refresh_failed` 与 `refresh_failing_since`。已发布对象本身不可变，读取从不写库；重启恢复的快照同样适用。快照正文中的来源新鲜度等字段反映 `checked_at` 时的状态。Workspace 名称属于发布正文，大屏不再单独查询。
 
 ## 列表分页（F-07）
 

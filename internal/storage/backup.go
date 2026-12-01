@@ -34,7 +34,7 @@ const (
 	backupMACName      = "manifest.hmac"
 	backupSumsName     = "SHA256SUMS"
 	maxManifestBytes   = 64 << 10
-	// DefaultMaxBackupBytes bounds the in-memory plaintext copy.
+	// DefaultMaxBackupBytes bounds the in-memory deep check of a backup.
 	DefaultMaxBackupBytes = 256 << 20
 )
 
