@@ -171,6 +171,24 @@ jobs:
           "$bin" backup-restore -config "$work/config.json" -dir "$work/data/backups/$backup" -target "$work/restored.db" | grep -F '"target"'
           test ! -e "$work/data/monitor.db"
           test "$(grep -c '"outcome":"success"' "$work/data/recovery/recovery.log")" = 2
+          # B0: intake deduplication, review decision as a named user, revocation.
+          cfg=(-config "$work/config.json")
+          "$bin" migrate "${cfg[@]}" > /dev/null
+          "$bin" workspace-create "${cfg[@]}" -workspace ws-b0 -name B0 > /dev/null
+          "$bin" user-create "${cfg[@]}" -username op-b0 < "$work/pw" > /dev/null
+          "$bin" user-grant "${cfg[@]}" -username op-b0 -role operator -workspace ws-b0
+          obs() { printf '{"workspace_id":"ws-b0","collector":"ci","quality":"complete","observation":{"observed_at":"%s","source":"snmp","management_address":"192.0.2.150","hostname":"%s","boot_epoch":"b1","kind":"switch","role":"access","complete_interfaces":true}}' "$(date -u -d "-$1 min" +%Y-%m-%dT%H:%M:%SZ)" "$2" > "$work/obs.json"; }
+          obs 10 edge-a
+          "$bin" observe "${cfg[@]}" -file "$work/obs.json" | grep -F '"disposition":"created"'
+          "$bin" observe "${cfg[@]}" -file "$work/obs.json" | grep -F '"disposition":"duplicate"'
+          obs 5 edge-b
+          "$bin" observe "${cfg[@]}" -file "$work/obs.json" | grep -F '"disposition":"isolated"'
+          review=$("$bin" review-list "${cfg[@]}" -workspace ws-b0 -state pending | grep -o '"id":"rev_[0-9a-f]*"' | head -1 | cut -d'"' -f4)
+          "$bin" review-resolve "${cfg[@]}" -workspace ws-b0 -id "$review" -decision kept_separate -revision 1 -request-key ci-req-0001 -actor op-b0 | grep -F '"repeated":false'
+          "$bin" review-resolve "${cfg[@]}" -workspace ws-b0 -id "$review" -decision kept_separate -revision 1 -request-key ci-req-0001 -actor op-b0 | grep -F '"repeated":true'
+          "$bin" user-revoke "${cfg[@]}" -username op-b0 -role operator -workspace ws-b0
+          if "$bin" review-resolve "${cfg[@]}" -workspace ws-b0 -id "$review" -decision kept_separate -revision 1 -request-key ci-req-0002 -actor op-b0; then exit 1; fi
+          "$bin" wal-status "${cfg[@]}" | grep -F '"level":"ok"'
           rm -rf "$work"
       - name: Real ENOSPC on a private 4 MiB tmpfs (amd64)
         if: matrix.arch == 'amd64'

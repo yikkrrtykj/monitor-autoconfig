@@ -780,6 +780,15 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 			}
 			switch action {
 			case hardwareFreeze:
+				if !st.frozen {
+					// The component reports no serial while this port was
+					// on identified hardware: continuity cannot be proven.
+					if _, _, err := recordReview(ctx, tx, ws, "port", identity.ConflictComponentEvidence, "port hardware no longer identified; continuity unproven",
+						[]string{existing.id}, []string{"name=" + key, "component=" + itf.Component}, map[string]any{"management_address": obs.ManagementAddress, "name": itf.Name, "component": itf.Component}, now); err != nil {
+						return err
+					}
+					result.PortReviews++
+				}
 				continue // mapping frozen until the hardware evidence is resolved
 			case hardwareReplaced:
 				if err := retirePort(ctx, tx, ws, device, existing.id, key, now); err != nil {

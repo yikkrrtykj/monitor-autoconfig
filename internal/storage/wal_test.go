@@ -15,7 +15,7 @@ import (
 // B0-2 (F-12): WAL maintenance.
 
 func walPolicy() WALPolicy {
-	return WALPolicy{Interval: 10 * time.Millisecond, TruncateBytes: 1 << 20, HardLimitBytes: 256 << 20, MaxBackoff: 80 * time.Millisecond}
+	return WALPolicy{Interval: 10 * time.Millisecond, TruncateBytes: 1 << 20, HardLimitBytes: 256 << 20, MaxBackoff: 80 * time.Millisecond, TruncateWait: 200 * time.Millisecond}
 }
 
 func fill(t testing.TB, s *Store, rows, size int) {
@@ -91,8 +91,10 @@ func TestSlowReaderBlocksCheckpointButNotWriters(t *testing.T) {
 	policy.BlockedWarn = 0
 	s.MaintainWAL(context.Background(), policy, func(msg string, _ ...any) { warned = append(warned, msg) })
 	st, _ := s.WALStatus(context.Background())
+	// The escalation waited its bounded time for the open reader and
+	// reported busy; it did not wait longer.
 	if st.Level != "blocked" || st.BlockedCheckpoints != 1 || st.ActiveReads != 1 || st.OldestReadLabel != "read" || st.BlockedSince == "" ||
-		st.LastTruncate != nil || len(warned) != 1 {
+		st.LastTruncate == nil || !st.LastTruncate.Busy || st.TruncateBusy != 1 || st.LastTruncate.DurationMS > 1000 || len(warned) != 1 {
 		t.Fatalf("blocked checkpoint not identified: %+v warnings %v", st, warned)
 	}
 	// Writers are not blocked by the reader or by maintenance.
@@ -300,5 +302,56 @@ func TestWALFilesystemFull(t *testing.T) {
 	}
 	if err := s.IntegrityCheck(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Checkpoint starvation: readers that overlap continuously keep PASSIVE
+// from ever reaching the end of the log. Above TruncateBytes the
+// maintenance escalates to a TRUNCATE that waits briefly for the readers
+// already open (new readers then read the database file), so the WAL stays
+// bounded under constant read load.
+func TestWALStaysBoundedUnderContinuousReaders(t *testing.T) {
+	s := openStore(t, filepath.Join(t.TempDir(), "w.db"), Options{ReadConnections: 4})
+	addWorkspace(t, s, "w")
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_ = s.Read(context.Background(), func(tx *sql.Tx) error {
+					var n int
+					if err := tx.QueryRow(`SELECT count(*) FROM workspace_config`).Scan(&n); err != nil {
+						return err
+					}
+					// Overlapping 20 ms snapshots: some reader is always open.
+					time.Sleep(20 * time.Millisecond)
+					return nil
+				})
+			}
+		}()
+	}
+	policy := walPolicy()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.RunWALMaintenance(ctx, policy, nil); close(done) }()
+	// About 20 MiB of WAL without maintenance, written at a sustained rate.
+	for i := 0; i < 600; i++ {
+		fill(t, s, 1, 16384)
+		time.Sleep(2 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	close(stop)
+	wg.Wait()
+	st, _ := s.WALStatus(context.Background())
+	if st.PeakWALBytes > 6<<20 || st.Truncates < 2 {
+		t.Fatalf("WAL not bounded under continuous readers: peak %d bytes, %+v", st.PeakWALBytes, st)
 	}
 }

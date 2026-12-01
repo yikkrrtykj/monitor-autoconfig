@@ -18,8 +18,35 @@
 | UniFi | Supported：Unpoller 控制器指标与 AP ICMP 分开 | 控制器实际能力及未来专项负载按场地验证 |
 | Huawei/H3C 等 | 测试覆盖部分厂商交换机识别分类 | 生产专项 MIB、被动事件、拓扑覆盖 Unknown |
 
+Stack 与模块证据（B0-3）。夹具均为合成（`fixtures/v2/b0-stack/`），只证明处理规则，不证明设备能力：
+
+| 设备族 | Stack 成员序列号 | Stack 角色 | 模块序列号 | 接口所属部件 | Stack MAC 保持 |
+| --- | --- | --- | --- | --- | --- |
+| Catalyst 2960X | Unknown | Unknown | Unknown | Unknown | Unknown |
+| Catalyst 3850 | Unknown | Unknown | Unknown | Unknown | Unknown |
+| Catalyst 9300 | Unknown | Unknown | Unknown | Unknown | Unknown |
+| Catalyst 9200 | Unknown | Unknown | Unknown | Unknown | Unknown |
+| Catalyst C1000 | Unknown | Unknown | Unknown | Unknown | Unknown |
+
+获得脱敏现场样本前全部保持 Unknown；Unsupported 同样需要明确证据。各型号证据缺失、矛盾、陈旧时的处理一律按 [数据模型](DATA-MODEL.md)“Stack 与模块身份”失败关闭。
+
 Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需要明确证据，不以缺测代替。被动事件自 V2.1 采集，保留设备原始时间与入库接收时间、来源身份及受控原文；记录 NTP 状态/偏差、按源及全局限流、队列积压与丢弃。用轮询交叉验证 UDP 事件；校时不可靠时显式标记排序置信度。
 
 ## 无线与 FDB
 
 先独立迁移 infra-ap-ping 目标生成，保留去重、原子发布、陈旧降级和 System Health。AP 控制器在线/ICMP 各有来源与时刻，AP 不计入原基础设施分母。退役 AP 定位及影子之前，逐项验证 Unpoller、Grafana、告警、AP 纳管、选手机位及非 AP 的 FDB 消费者。证据和处置见 [V1 兼容矩阵](V1-COMPATIBILITY-MATRIX.md)。
+
+## Prometheus 查询底座（B0-4）
+
+- 只有服务端模板：`interface_traffic`、`interface_errors`、`device_scrape_up`、`interface_traffic_recorded`（代表性模板；WAN、HA、Tunnel、SVI、Ping、DNS 与选手适配属正式 B 阶段）。请求只能指定模板、本 Workspace 的设备或端口、时间范围与步长；任何 PromQL、匹配器或额外参数一律拒绝。
+- 指标允许名单固定在代码中；选择器只用精确匹配，标签名来自合同（`prometheus_target_label`，默认 `instance`；`prometheus_ifindex_label`，默认 `ifIndex`；模板固定标签，如 `job="snmp"`），值来自已校验的地址与 ifIndex，并按 PromQL 字符串规则转义。
+- 绑定：按查询时间范围读取该设备管理地址与该端口 ifIndex 的有效窗，形成若干段，每段单独查询并只取窗口内样本。已结束的窗口为左闭右开，边界时刻属于下一持有者；窗口在查询范围内开始时，rate 窗口跨过开始时刻的点被丢弃（计入 `boundary_dropped`），避免混入前一持有者的样本。同一地址在重叠时间内被另一 Workspace 或另一设备持有时整体拒绝（409）。一段返回多条序列视为选择器有歧义，该段失败、不合并。
+- 预算（可配置）：范围 ≤ 7 天，步长 ≥ 15 s 且为整秒，每序列 ≤ 1440 点，每次响应 ≤ 8 条序列与 8 MiB，每次查询 ≤ 20 000 个样本、≤ 32 段；单请求超时 2 s，单次查询总预算 3 倍超时，全局并发 4。
+- 语义：`ok`；`stale`（最新样本早于结束时刻超过 max(2 个步长, rate 窗口)）；`no_data`（查询成功但无样本，即 Unknown，从不补 0）；`error`（超时、不可用、被拒绝、过大、歧义）。真实 0 原样返回，NaN 与无穷丢弃并计数。只缓存完整结果。
+- 合并与缓存：相同查询经 Singleflight 合并（发起者使用与调用方脱钩、有界的上下文）；有界 TTL/LRU 缓存。键包含合同版本、Workspace、模板所需权限类别、模板、对象、对齐后的时间范围与步长、绑定指纹（地址或 ifIndex 历史变化即换键）。结果不含主体专属内容；每次返回前（缓存、本次查询或合并查询）都核对调用方授权版本，见[安全合同](SECURITY-CONTRACT.md)。
+- Recording Rules：`deploy/v2/prometheus/monitor-v2.rules.yml`，命名 `monitor_v2:<对象>_<量>:<运算><窗口>`，保留输入的身份标签；名称须在允许名单内并由测试核对。
+- Prometheus 地址必须是回环地址（配置校验）。验证使用隔离的 Prometheus 3.5.0（CI 下载时校验 SHA-256）、合成 TSDB 夹具 `fixtures/v2/b0-prometheus/`（`tools/v2/gen_prom_fixture.py` 生成）与 promtool 回填规则：`tools/v2/prometheus_isolated.sh`。
+
+## 观测接入（B0-6）
+
+见 [数据模型](DATA-MODEL.md)“观测接入合同”。真实 SNMP 采集器与领域接入仍属正式 B 阶段。

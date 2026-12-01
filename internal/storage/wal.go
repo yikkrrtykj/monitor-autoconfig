@@ -40,18 +40,24 @@ type WALPolicy struct {
 	HardLimitBytes int64         `json:"hard_limit_bytes"`
 	MaxBackoff     time.Duration `json:"max_backoff"`
 	BlockedWarn    time.Duration `json:"blocked_warn"`
+	// TruncateWait bounds how long a TRUNCATE escalation waits for the
+	// read transactions already open (and delays a writer at most this
+	// long). Readers starting after the log is fully checkpointed read the
+	// database file and do not hold the log.
+	TruncateWait time.Duration `json:"truncate_wait"`
 }
 
 // MarshalJSON reports durations in milliseconds.
 func (p WALPolicy) MarshalJSON() ([]byte, error) {
 	return json.Marshal(map[string]int64{"interval_ms": p.Interval.Milliseconds(), "truncate_bytes": p.TruncateBytes,
-		"hard_limit_bytes": p.HardLimitBytes, "max_backoff_ms": p.MaxBackoff.Milliseconds(), "blocked_warn_ms": p.BlockedWarn.Milliseconds()})
+		"hard_limit_bytes": p.HardLimitBytes, "max_backoff_ms": p.MaxBackoff.Milliseconds(), "blocked_warn_ms": p.BlockedWarn.Milliseconds(),
+		"truncate_wait_ms": p.TruncateWait.Milliseconds()})
 }
 
 // DefaultWALPolicy returns the default maintenance policy.
 func DefaultWALPolicy() WALPolicy {
 	return WALPolicy{Interval: 10 * time.Second, TruncateBytes: 64 << 20, HardLimitBytes: 1 << 30,
-		MaxBackoff: 5 * time.Minute, BlockedWarn: time.Minute}
+		MaxBackoff: 5 * time.Minute, BlockedWarn: time.Minute, TruncateWait: 50 * time.Millisecond}
 }
 
 // DefaultJournalSizeLimit bounds the WAL file kept after a reset.
@@ -169,20 +175,39 @@ func (s *Store) maintenanceDB() (*sql.DB, error) {
 	return db, nil
 }
 
-func (s *Store) walCheckpoint(ctx context.Context, mode string) CheckpointRun {
+func (s *Store) walCheckpoint(ctx context.Context, mode string, wait time.Duration) CheckpointRun {
 	run := CheckpointRun{Mode: mode, At: timefmt.Format(time.Now())}
 	started := time.Now()
 	db, err := s.maintenanceDB()
 	if err == nil {
-		var busy int
-		err = db.QueryRowContext(ctx, "PRAGMA wal_checkpoint("+mode+")").Scan(&busy, &run.LogFrames, &run.Checkpointed)
-		run.Busy = busy != 0
+		err = s.checkpointOn(ctx, db, mode, wait, &run)
 	}
 	run.DurationMS = time.Since(started).Milliseconds()
 	if err != nil {
 		run.Error = classify("checkpoint", err).Error()
 	}
 	return run
+}
+
+// checkpointOn runs one checkpoint on the maintenance connection. A
+// positive wait raises its busy timeout for this statement only (pinned
+// connection) and restores zero afterwards.
+func (s *Store) checkpointOn(ctx context.Context, db *sql.DB, mode string, wait time.Duration, run *CheckpointRun) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if wait > 0 {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout=%d", wait.Milliseconds())); err != nil {
+			return err
+		}
+		defer conn.ExecContext(context.WithoutCancel(ctx), "PRAGMA busy_timeout=0")
+	}
+	var busy int
+	err = conn.QueryRowContext(ctx, "PRAGMA wal_checkpoint("+mode+")").Scan(&busy, &run.LogFrames, &run.Checkpointed)
+	run.Busy = busy != 0
+	return err
 }
 
 func fileSize(path string) int64 {
@@ -203,13 +228,19 @@ func (s *Store) MaintainWAL(ctx context.Context, policy WALPolicy, warn func(msg
 	walBytes := fileSize(s.path + "-wal")
 	run := CheckpointRun{Mode: "PASSIVE", At: timefmt.Format(now)}
 	if walBytes > 0 {
-		run = s.walCheckpoint(ctx, "PASSIVE")
+		run = s.walCheckpoint(ctx, "PASSIVE", 0)
 	}
 	var truncate *CheckpointRun
 	reachedEnd := run.Error == "" && !run.Busy && run.Checkpointed >= run.LogFrames
-	if reachedEnd && walBytes >= policy.TruncateBytes && policy.TruncateBytes > 0 {
-		t := s.walCheckpoint(ctx, "TRUNCATE")
+	// Above TruncateBytes, escalate even when overlapping readers keep
+	// PASSIVE from reaching the end (checkpoint starvation): TRUNCATE waits
+	// at most TruncateWait for the readers already open.
+	if run.Error == "" && walBytes >= policy.TruncateBytes && policy.TruncateBytes > 0 {
+		t := s.walCheckpoint(ctx, "TRUNCATE", policy.TruncateWait)
 		truncate = &t
+		if t.Error == "" && !t.Busy {
+			reachedEnd = true
+		}
 	}
 	reads, oldest, label := s.reads.oldest(time.Now())
 	w := &s.wal
@@ -313,7 +344,7 @@ func (s *Store) RunWALMaintenance(ctx context.Context, policy WALPolicy, warn fu
 // FinalCheckpoint runs one TRUNCATE attempt (shutdown): best effort, never
 // waits for readers.
 func (s *Store) FinalCheckpoint(ctx context.Context) CheckpointRun {
-	return s.walCheckpoint(ctx, "TRUNCATE")
+	return s.walCheckpoint(ctx, "TRUNCATE", 0)
 }
 
 // WALStatus returns the maintenance state with current file sizes.

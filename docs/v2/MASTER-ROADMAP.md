@@ -2,7 +2,7 @@
 
 * **文档路径**：`docs/v2/MASTER-ROADMAP.md`
 * **目标项目**：`monitor-autoconfig`
-* **文档状态**：`OWNER-CONFIRMED ARCHITECTURE / PHASE 0 EXIT APPROVED WITH DEFERRALS`（历史结果 PARTIAL_PASS，见 [#160 Owner 决定](https://github.com/yikkrrtykj/monitor-autoconfig/issues/160#issuecomment-7290640663)；V2.0 跟踪 [#162](https://github.com/yikkrrtykj/monitor-autoconfig/issues/162)）
+* **文档状态**：`OWNER-CONFIRMED ARCHITECTURE / PHASE 0 EXIT APPROVED WITH DEFERRALS`（历史结果 PARTIAL_PASS，见 [#160 Owner 决定](https://github.com/yikkrrtykj/monitor-autoconfig/issues/160#issuecomment-7290640663)；V2.0-A 已合并（#163，审查记录 [#162](https://github.com/yikkrrtykj/monitor-autoconfig/issues/162)）；V2.0-B0 跟踪 [#164](https://github.com/yikkrrtykj/monitor-autoconfig/issues/164)）
 * **架构基线**：Go 模块化单体 + React + TypeScript + SQLite（WAL）+ 现有 Prometheus 采集生态
 * **范围锁定**：固定 30 项总体需求，不再新增产品功能；本文件作为后续 AI 分阶段开发、独立审查与生产验收的总合同
 
@@ -51,7 +51,7 @@ docs/v2/
 | --- | --- | --- |
 | **自研核心后端** | **Go（模块化单体）** | 负责统一调度、查询聚合、内存快照、SSE 推送、专项采集、拓扑计算、事件关联与业务分析。自研应用构建为 `amd64/arm64` 静态单二进制（**不包含** Prometheus 等外部依赖组件）。 |
 | **前端控制台** | **React + TypeScript + Vite** | Tailwind、shadcn/ui、Radix、Lucide、TanStack Query/Table/Virtual、uPlot 时序和 Cytoscape.js 骨干拓扑。详细见 [UI Design System](UI-DESIGN-SYSTEM.md)。 |
-| **配置与事件库** | **SQLite（WAL 模式）** | 存储 Workspace、设备身份与历史关系、端口-业务映射、拓扑变更与检查点、原始告警、故障事件、配置审计与报告产物。Phase 0 验证纯 Go 候选驱动 `modernc.org/sqlite`；通过目标负载、恢复和构建门禁后正式采用；一致性备份采用 SQLite 原生机制：实例备份经在线备份 API 取得内存副本后加密写出（V2.0-A F-04：`VACUUM INTO` 必然写出明文文件，不满足“持久文件系统无明文”）；单 Workspace 归档接入时须满足同一无明文要求。通过 Repository 接口层降低未来中心端向 PostgreSQL 迁移的成本，但迁移时仍需完整的 SQL、事务与兼容测试。 |
+| **配置与事件库** | **SQLite（WAL 模式）** | 存储 Workspace、设备身份与历史关系、端口-业务映射、拓扑变更与检查点、原始告警、故障事件、配置审计与报告产物。Phase 0 验证纯 Go 候选驱动 `modernc.org/sqlite`；通过目标负载、恢复和构建门禁后正式采用；一致性备份采用 SQLite 原生机制：实例备份在固定读快照内校验后按页（`sqlite_dbpage`）流式加密写出，磁盘与内存中都没有完整明文库（V2.0-A F-04：`VACUUM INTO` 必然写出明文文件，不满足“持久文件系统无明文”）；单 Workspace 归档接入时须满足同一无明文要求。通过 Repository 接口层降低未来中心端向 PostgreSQL 迁移的成本，但迁移时仍需完整的 SQL、事务与兼容测试。 |
 | **时序指标库** | **保留 Prometheus** | 存储全量标准时序指标并通过 Recording Rules 预聚合；前端严禁直连 Prometheus 执行重查询。 |
 | **实时状态层** | **Go 进程内存快照** | 周期性预计算与 Singleflight 重复查询合并；控制台优先读取已生成的内存快照并通过 SSE 增量更新。 |
 | **远期专项引擎** | **Rust Sidecar + ClickHouse（按需）** | 仅在 V2.3+ 落地大规模 NetFlow / sFlow / IPFIX 且实测 Go 出现明确 CPU / GC 瓶颈时作为独立 Sidecar 引入，核心控制面保持纯 Go。 |
@@ -148,7 +148,7 @@ V2.2 才上线完整的历史回放交互界面，但底层历史状态记录必
 ```text
 archive-<workspace_id>-<timestamp>/
 ├── manifest.json                # 归档类型、格式版本、赛事身份、时间窗、源版本元数据
-├── workspace.db                 # 通过 SQLite VACUUM INTO 生成的一致性单文件快照
+├── workspace.db                 # 一致性单文件快照（生成方式须满足无明文落盘，见安全合同）
 ├── metrics/                     # 通过 Prometheus TSDB Snapshot 导出的完整时序块
 ├── topology/                    # 关键拓扑检查点与结构导出
 ├── reports/                     # 故障报告、事件时间线与复盘产物
@@ -275,7 +275,7 @@ API 响应快不等于数据实时。系统必须在自监控面板（P0）中**
 * 对接现有 Prometheus / SNMP Exporter / Blackbox Exporter / Unpoller，剥离 LibreNMS 强依赖，上线轻量 Go 专项 SNMP 模块。
 * 内存快照缓存、Singleflight 合并、高可靠 SSE 通道（版本号、断线重连、心跳、慢客户端隔离）与 System Health（P0，故障发现延迟归属 V2.1）。
 * React + TypeScript + Vite 高密度离线前端（`web/embed.go` 内嵌）、大列表虚拟化、**全局时间选择器与多图表联动**、大屏只读模式。正式铺开前必须通过 [六视图 Prototype Gate](FRONTEND-CONTRACT.md)。
-* Workspace 管理、三类归档机制（含 Prometheus TSDB Snapshot + `VACUUM INTO` + 完整性校验）与 **V2.0 历史记录底层落盘**（设备上下线、拓扑边变化、端口绑定变更、配置版本、原始告警）。
+* Workspace 管理、三类归档机制（含 Prometheus TSDB Snapshot + 无明文落盘的一致性 SQLite 快照 + 完整性校验）与 **V2.0 历史记录底层落盘**（设备上下线、拓扑边变化、端口绑定变更、配置版本、原始告警）。
 * 完成 V1 兼容矩阵中全部“V2.0 原生迁移”及“保底”项（Owner 批准退役项除外），通过 72h Shadow Mode 与分级回滚演练。
 
 
@@ -329,7 +329,7 @@ API 响应快不等于数据实时。系统必须在自监控面板（P0）中**
 | 02 | 核心运行时 Go 选型锁定 | P0 | V2.0 | 不做多语言原型压测，直接定 Go |
 | 03 | 全站 UI/UX 重构和六视图 Prototype Gate | P0 | V2.0 | React/TS/Vite；固定夹具、分辨率截图、Owner 签字后批量实施 |
 | 04 | 已审批完整 Design System | P0 | V2.0 | Dark Mode + Data Dense + Linear Style；Tailwind/shadcn/Radix/Lucide/TanStack；uPlot 与 Cytoscape |
-| 05 | SQLite WAL 持久化与 Repository 隔离 | P0 | V2.0 | 优先 `modernc.org/sqlite`，SQLite 在线备份到内存后加密写出 |
+| 05 | SQLite WAL 持久化与 Repository 隔离 | P0 | V2.0 | `modernc.org/sqlite`；固定读快照内按页流式加密备份，无明文落盘 |
 | 06 | 统一数据模型、稳定身份与 OpenAPI 契约 | P0 | Phase 0 + V2.0 | 解耦 IP/`ifIndex`，仅契约变更时更新 |
 | 07 | 内存快照、查询合并、降采样与高可靠 SSE | P0 | V2.0 | 含断线恢复、心跳与慢客户端隔离 |
 | 08 | System Health 与四维延迟 | P0 | V2.0 + V2.1 | V2.0 API、快照生成、真实采样新鲜度；V2.1 故障发现延迟；指标按实际能力显示 |

@@ -25,4 +25,6 @@ Phase 0 现场证据缺失时默认保持 PENDING。真实赛事期间可提议�
 
 Phase 0：Owner 已批准 **PHASE 0 EXIT APPROVED WITH DEFERRALS**，PR #161 已合并（`5a809c2`）。历史验收结果保留 PARTIAL_PASS，批准延期 D1–D5 见 [#160 决定记录](https://github.com/yikkrrtykj/monitor-autoconfig/issues/160#issuecomment-7290640663)。这些延期只解除隔离开发的阻塞，V2.0 性能对照、相关现场对等验收和生产切换门禁维持原状。人工安全签署须在生产发布前完成。
 
-V2.0-A 已授权隔离实施（[#162](https://github.com/yikkrrtykj/monitor-autoconfig/issues/162)）。**V2.0-A MERGE HOLD / V2.0-B HOLD / PRODUCTION HOLD** 在 Owner 独立审查和正式授权之前有效。开发代理的自审不算独立审查。
+V2.0-A：**COMPLETE WITH DEFERRALS**，PR #163 已合并（`9393d43`），审查与整改记录见 [#162](https://github.com/yikkrrtykj/monitor-autoconfig/issues/162)。
+
+V2.0-B0（B 入口资格与底座加固，[#164](https://github.com/yikkrrtykj/monitor-autoconfig/issues/164)）已授权隔离开发：**V2.0-B0 MERGE HOLD / V2.0-B COLLECTION IMPLEMENTATION HOLD / PRODUCTION HOLD**。B0 关闭 [路线图](MASTER-ROADMAP.md) 所列 B 前置门禁；正式 B 采集迁移须另行授权。生产门禁（恢复目录安全约束、swap、core dump、备份容量预警）与 D1–D5 维持原状。开发代理的自审不算独立审查。

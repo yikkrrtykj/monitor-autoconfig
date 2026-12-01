@@ -11,6 +11,6 @@
 
 增加样本时先在隔离区脱敏，使用保留地址、随机稳定代号与相对时间，移除凭据、名称/站点和业务标识；保存来源、版本、相对窗口和原样本范围。保持计数器宽度、采集顺序、相互关联及缺失语义，真实 0、reset、缺样、过期分别处理。可核查黄金结果独立于被测投影。更新固定版本内容需新版本与审查，导入的真实片段不能按合成结果填空。
 
-当前测试含 SNMP 身份和接口、骨干 LLDP/CDP/FDB、服务器换线、选手、AP ICMP 和告警、Unpoller/Grafana 配置接线、WAN/Hillstone HA/Tunnel/SVI、DNS 和配置恢复。V2 实现后使用同样输入验证退休路由不到达旧展示、独立 AP 生成任务、真实指标连续性以及跨代置换。实际站点数据缺口见[遗留验收](V1-LEGACY-ACCEPTANCE.md)及[只读测量方案](PERFORMANCE-CONTRACT.md)。
+B0 增加两组合成夹具：`fixtures/v2/b0-stack/`（Cisco Stack 与模块证据序列，含手写预期）与 `fixtures/v2/b0-prometheus/`（OpenMetrics 时序，由 `tools/v2/gen_prom_fixture.py` 确定性生成），均不代表现场证据。当前测试含 SNMP 身份和接口、骨干 LLDP/CDP/FDB、服务器换线、选手、AP ICMP 和告警、Unpoller/Grafana 配置接线、WAN/Hillstone HA/Tunnel/SVI、DNS 和配置恢复。V2 实现后使用同样输入验证退休路由不到达旧展示、独立 AP 生成任务、真实指标连续性以及跨代置换。实际站点数据缺口见[遗留验收](V1-LEGACY-ACCEPTANCE.md)及[只读测量方案](PERFORMANCE-CONTRACT.md)。
 
 回放检查 manifest 所列夹具与 SHA-256 清单完全相符，拒绝空组与跳过的 Python 用例；每个被回放模块实际执行的用例数必须与 [replay-expected.json](../../tools/phase0/replay-expected.json) 完全一致，Node 入口数也一样。数量下降视为覆盖退化；合法的测试变更必须在同一个经审查的变更中更新该文件。SHA-256 只固定数据夹具；被回放的 V1 测试与源码取自当前工作树，因此 Phase 0 工作流也在 `librenms+grafana/**` 变更及 main 推送时运行，V1 行为或夹具漂移即失败。v1.0.0 不原地改哈希：V1 合法修改所固定夹具或被回放用例时，在同一 PR 新建 `fixtures/v1/<新版本>/` 并更新回放入口，经审查后合并。现场证据延期由 [发布门禁](RELEASE-GATES.md) 约束；兼容回放通过只证明已执行用例。

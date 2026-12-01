@@ -96,6 +96,7 @@ type Config struct {
 	WALMaxBackoff         Duration `json:"wal_max_backoff"`
 	WALBlockedWarn        Duration `json:"wal_blocked_warn"`
 	WALJournalSizeLimit   int64    `json:"wal_journal_size_limit"`
+	WALTruncateWait       Duration `json:"wal_truncate_wait"`
 
 	// B0-4 Prometheus query base (COLLECTION-CONTRACT "Prometheus 查询").
 	// Empty PrometheusURL disables metric queries. The URL must name a
@@ -141,6 +142,7 @@ func Default() Config {
 		WALMaxBackoff:         Duration(5 * time.Minute),
 		WALBlockedWarn:        Duration(time.Minute),
 		WALJournalSizeLimit:   64 << 20,
+		WALTruncateWait:       Duration(50 * time.Millisecond),
 
 		PrometheusTimeout:           Duration(2 * time.Second),
 		PrometheusMaxConcurrency:    4,
@@ -265,6 +267,9 @@ func (c Config) Validate() error {
 	}
 	if c.WALCheckpointInterval.D() < 100*time.Millisecond || c.WALCheckpointInterval.D() > 10*time.Minute || c.WALMaxBackoff < c.WALCheckpointInterval {
 		problems = append(problems, "wal_checkpoint_interval must be 100ms..10m and wal_max_backoff at least that")
+	}
+	if c.WALTruncateWait < 0 || c.WALTruncateWait.D() > 2*time.Second {
+		problems = append(problems, "wal_truncate_wait must be 0..2s")
 	}
 	if c.WALTruncateBytes < 1<<20 || c.WALHardLimitBytes < c.WALTruncateBytes || c.WALJournalSizeLimit < 1<<20 {
 		problems = append(problems, "wal_truncate_bytes and wal_journal_size_limit must be at least 1 MiB and wal_hard_limit_bytes at least wal_truncate_bytes")

@@ -312,5 +312,6 @@ func OpenRecoveryAudit(ctx context.Context, cfg config.Config) (*auth.Service, f
 // WALPolicy is the configured WAL maintenance policy.
 func (a *App) WALPolicy() storage.WALPolicy {
 	return storage.WALPolicy{Interval: a.Config.WALCheckpointInterval.D(), TruncateBytes: a.Config.WALTruncateBytes,
-		HardLimitBytes: a.Config.WALHardLimitBytes, MaxBackoff: a.Config.WALMaxBackoff.D(), BlockedWarn: a.Config.WALBlockedWarn.D()}
+		HardLimitBytes: a.Config.WALHardLimitBytes, MaxBackoff: a.Config.WALMaxBackoff.D(), BlockedWarn: a.Config.WALBlockedWarn.D(),
+		TruncateWait: a.Config.WALTruncateWait.D()}
 }

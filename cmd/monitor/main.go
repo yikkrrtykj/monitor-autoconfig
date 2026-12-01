@@ -198,6 +198,9 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 		if err != nil {
 			return err
 		}
+		// Maintenance runs inside serve; this process reports the
+		// configured policy and the current file sizes.
+		status.Policy = a.WALPolicy()
 		return json.NewEncoder(stdout).Encode(status)
 	case "workspace-create":
 		ws, err := a.Workspaces.Create(ctx, *wsID, *name, workspaceDefaults(), "cli", "cli", time.Now())

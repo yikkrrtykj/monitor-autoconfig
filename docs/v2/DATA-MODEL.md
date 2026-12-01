@@ -17,7 +17,7 @@ V2.0 开始写上下线/身份、拓扑边、端口绑定、Workspace 配置与�
 
 ## SQLite 持久性
 
-设置 `journal_mode=WAL`，写连接池上限 1、可取消的写预算、每连接 `foreign_keys=ON`、有界 `busy_timeout`。重要配置、审计和事件默认以 `synchronous=FULL` 作为持久性验证档，`NORMAL` 对照用于评估吞吐与可接受的断电数据损失。开发入口使用本地文件系统，短读取事务，记录 WAL 体积、checkpoint 阻塞和剩余磁盘，磁盘满时明确失败并保留既有事务。迁移按 schema 版本和事务运行，未知新版本停写。备份在内存中取得一致副本（有界，超出 `backup_max_bytes` 即拒绝，不回退到磁盘明文），校验后加密写出，校验结果持久化后才登记可用；详见[安全合同](SECURITY-CONTRACT.md)。稳定合同与最终基准阈值分开登记。 [SQLite PRAGMA](https://sqlite.org/pragma.html)
+设置 `journal_mode=WAL`，写连接池上限 1、可取消的写预算、每连接 `foreign_keys=ON`、有界 `busy_timeout`。重要配置、审计和事件默认以 `synchronous=FULL` 作为持久性验证档，`NORMAL` 对照用于评估吞吐与可接受的断电数据损失。开发入口使用本地文件系统，短读取事务，记录 WAL 体积、checkpoint 阻塞和剩余磁盘，磁盘满时明确失败并保留既有事务。迁移按 schema 版本和事务运行，未知新版本停写。备份在一个固定读快照内校验后按页流式加密写出，任何时刻磁盘和内存中都没有完整明文库；写后流式认证校验，结果持久化后才登记可用（V2.0-A F-04 实际架构，详见[安全合同](SECURITY-CONTRACT.md)）。WAL 长期维护见下文“WAL 维护（B0-2）”。稳定合同与最终基准阈值分开登记。 [SQLite PRAGMA](https://sqlite.org/pragma.html)
 
 Template 剥离历史及凭据；Backup 包含恢复所需状态并严格加密保护；Archive 的每个组件均须验证仅含授权 Workspace。单场归档保有 workspace.db、metrics/、topology/、reports/、config/、manifest.json 和 SHA256SUMS。详见[恢复与归档](MIGRATION-ROLLBACK.md)。
 
@@ -73,7 +73,7 @@ Network Health 为 Normal、Degraded、Critical 或 Unknown；Coverage 另存必
     - 观测记录按行数（50 000）、时长（7 天）和每 Workspace 字节预算（256 MiB）三重上限保留；实时视图不随之删除。含 200 个接口的一行约 9.7 KB。
 12. 待确认生命周期（F-08）：每条记录带 `conflict_type`、`evidence_key`（相同证据去重并累计 `occurrences`、`first_seen`、`last_seen`）、`resolution`（confirmed_same / confirmed_replacement / kept_separate / evidence_rejected / superseded）、处理人、处理时间和审计序号。已处理记录由触发器冻结。待确认总数有上限 `MaxPendingReviews`，超出的计数记入 `workspace_state.review_overflow`，不静默丢弃。分阶段（Owner 决定）：
     - A（本批）：数据合同、生命周期、冲突记录、状态隔离、证据保留、权限与审计合同。
-    - B 前置：最小身份确认与拒绝能力、冲突处理入口、设备替换确认、防止未经授权的历史合并；启用真实采集前必须具备。
+    - B 前置（B0-1 已实现，见下文“身份确认工作流”）：最小身份确认与拒绝能力、冲突处理入口、设备替换确认、防止未经授权的历史合并；启用真实采集前必须具备。
     - C：完整管理 API/UI、React 管理页面、冲突证据可视化。
 
 ## 正式 Schema（V2.0-A）
@@ -95,6 +95,12 @@ Network Health 为 Normal、Degraded、Critical 或 Unknown；Coverage 另存必
 - `0004_observation_detail`：观测接口明细、启动代际与完整遍历标志，`device_live_view`。
 - `0005_time_order`：把所有存储时间改写为统一的定宽形式（见下），时刻不变。只追加、带哈希链的 `audit_log`、`audit_anchors` 保持原样，其按时长保留时用 `julianday()` 比较。
 - `0006_history_watermarks`：地址与链路历史水位的索引。
+- `0007_b0_readiness`：
+  - 重建 `identity_reviews`（逐行原样复制）：增加 `revision` 与 Stack/组件冲突类型，0003/0005 的索引和生命周期触发器原样重建；
+  - `identity_decisions`：决定记录，只追加，`(workspace_id, request_key)` 与 `(workspace_id, review_id)` 唯一；
+  - `device_components`、`port_components`：Stack 成员、模块及端口所在硬件的有效窗；
+  - `principals.authz_version`；
+  - `device_observations` 增加 `fingerprint`、`collector`、`quality`（既有行为空/`unspecified`，不重建）。
 
 ## 时间表示（R-08）
 
@@ -113,3 +119,31 @@ Network Health 为 Normal、Degraded、Critical 或 Unknown；Coverage 另存必
 所有列表按唯一稳定键做 keyset 分页：默认 100、最大 500。游标由服务端 HMAC 签名，绑定 Workspace、列表和过滤条件，篡改或换用即返回 400；签名密钥按进程生成，重启后游标失效，客户端从第一页重新开始。历史与证据按整页批量查询。
 
 所有表均为 STRICT。跨实体外键都包含 `workspace_id`。配置更新以 `expected_revision` 条件写入：修订号与配置行在同一事务内提交，冲突返回 409，不覆盖活动配置。
+
+## 身份确认工作流（B0-1，F-08 B 前置）
+
+- 入口：`GET /api/v2/workspaces/{ws}/identity-reviews/{id}`（结构化证据与候选设备摘要，需 `inventory.reviews.read` 与 `inventory.identity_values`）、`POST …/identity-reviews/{id}/decisions`（`inventory.reviews.resolve`，Operator 本 WS 与 Admin），以及 CLI `review-list`、`review-show`、`review-resolve -actor <用户>`。不提供 React 页面（V2.0-C）。
+- 决定：`confirmed_same`（把待确认观测归入一台候选设备）、`confirmed_replacement`（新建设备，被替换设备交出地址与本观测证明的证据窗口，历史留在原设备）、`kept_separate`、`evidence_rejected`（均不应用任何变化）。组件类待确认与迁移碰撞只接受后两者；端口类型冲突接受 `confirmed_same`（采用新类型）与拒绝。
+- 一个写事务内完成：在事务中按当前权限重新授权、核对 `revision`（每次新出现同一冲突都递增）、应用、写审计并取得序号、冻结待确认记录、写入 `identity_decisions`、记录变更事件、递增 Workspace 修订。
+- 幂等：`request_key` 相同且参数相同返回已记录结果（仍需授权）；相同键不同参数、已处理记录上的第二个决定、过期 revision 均返回 409。
+- 禁止未经授权合并：观测中的任何强证据或 Stack 成员序列号仍由另一台设备持有时，`confirmed_same` 被拒绝；替换只能释放被替换设备自己的证据。确认不得回退状态：证据早于目标设备最新已接受观测或地址水位时拒绝确认，只能拒绝或保留。冲突标记只在没有其他待确认记录指向该设备时解除。已拒绝的证据与决定永久保留。
+
+## Stack 与模块身份（B0-3）
+
+- 观测可带 `components`（`stack_member` 或 `module`，槽位、序列号、型号、Stack 角色）与 `complete_components`，接口以 `component` 引用所在部件。
+- 设备身份：只有 Stack 成员序列号与机箱序列号参与，模块序列号不参与（备件可在设备间移动）。主设备切换（机箱序列号或 Stack MAC 变化）只在下列条件同时成立时视为同一 Stack：观测列出成员、设备已有活动成员、新的主设备序列号是已知成员、至少一半已知成员仍在、没有成员序列号属于其他设备。否则进入 `stack_continuity_unproven`；独立设备上报另一 Stack 的成员序列号进入 `stack_member_conflict`；成员序列号分属多台设备时进入待确认并标记冲突。
+- 部件有效窗：同一序列号换槽位为移动或成员编号变化（事件 `stack_member_renumbered`/`component_moved`），同一槽位换序列号为替换，只有完整部件清单才关闭未上报的部件。同一观测中槽位重复或序列号重复、同序列号不同型号、序列号已在另一设备活动，均进入 `component_conflict`，不应用该部件。已知序列号不再上报（证据缺失）时保留原窗口、冻结其端口并进入 `component_evidence_missing`。
+- 端口硬件：端口记录所在部件的序列号。同名接口出现在不同序列号上即为不同硬件：旧端口变为 absent、释放名称键（保留全部历史与名称）、结束 ifIndex 映射、LAG 成员与活动链路，再建立新端口身份；业务绑定留在旧端口上，迁移属于配置决定。没有旧证据的端口首次取得部件证据时直接绑定（缺少旧证据不等于发生变化）。成员编号变化导致接口改名时按名称规则建立新端口，不按序列号合并。
+- 夹具与能力边界见 `fixtures/v2/b0-stack/` 与[采集合同](COLLECTION-CONTRACT.md)。
+
+## WAL 维护（B0-2，F-12）
+
+- 写连接 `wal_autocheckpoint=0`：任何提交都不在请求路径执行 checkpoint。`journal_size_limit` 默认 64 MiB。
+- 唯一的 checkpoint 执行者是 `serve` 内的后台维护（`wal_checkpoint_interval`，默认 10 s），使用独立的 `query_only` 连接：WAL 有帧时执行 PASSIVE（`busy_timeout=0`，从不等待，也不阻塞读写）。
+- WAL 超过 `wal_truncate_bytes`（64 MiB）时升级为 TRUNCATE，即使 PASSIVE 因读事务持续重叠而无法到达日志末尾（checkpoint 饥饿）。TRUNCATE 只等待已打开的读事务，最长 `wal_truncate_wait`（默认 50 ms，上限 2 s）：日志完全回填后新开始的读事务读取数据库文件，不再占用日志。等待期间写入最多被推迟这么久；超时记为 busy，下一周期再试，不循环。B0 的 1000 台隔离运行中未加升级时峰值 WAL 达 856 MiB，即由此问题导致（见[性能合同](PERFORMANCE-CONTRACT.md)）。
+- PASSIVE 未到达日志末尾即“被阻塞”：记录活动读事务数、最老读事务的时长与类别（`read`、`backup`），超过 `wal_blocked_warn` 告警一次。错误（含磁盘满）记录时间与内容，按 2 的幂退避至 `wal_max_backoff`；超过 `wal_hard_limit_bytes`（1 GiB）为 critical。
+- 状态（level、WAL/DB 大小与峰值、最近一次及最近一次 TRUNCATE 结果、计数、退避、阻塞起点、读事务）经 `GET /api/v2/system/storage` 与 CLI `wal-status` 提供。退出时尝试一次 TRUNCATE。
+
+## 观测接入合同（B0-6）
+
+真实采集器只能经 `internal/ingest/intake` 交付观测（CLI `observe` 用于冒烟）：来源须在允许名单内；带 Workspace、采集器标识与质量（complete、partial、timeout、error）；`observed_at` 不得超前接收时钟 2 分钟以上、不得早于 24 小时；编码后不超过 1 MiB。质量不是 complete 时撤销完整遍历声明，因此不会把端口或部件标为缺失。内容指纹在同一写事务内去重：重复交付不改变任何状态，返回原记录序号。之后的处理完全由清单规则决定（强弱证据、迟到水位、待确认、端口历史），接入层无法绕过。

@@ -155,6 +155,54 @@
       }
     },
     {
+      "name": "C reports the module bay again but without a serial: its old ports stay frozen",
+      "observation": {
+        "observed_at": "2026-01-10T08:12:00Z",
+        "serial": "FXS3850Y001",
+        "components": [
+          {
+            "class": "stack_member",
+            "slot": "1",
+            "serial": "FXS3850Y001",
+            "role": "active"
+          },
+          {
+            "class": "module",
+            "slot": "1/1",
+            "serial": "",
+            "model": "C3850-NM-4-10G"
+          }
+        ],
+        "interfaces": [
+          {
+            "if_index": 1,
+            "name": "Gi1/0/1",
+            "if_type": 6,
+            "component": "stack_member:1"
+          },
+          {
+            "if_index": 61,
+            "name": "Te1/1/1",
+            "if_type": 6,
+            "component": "module:1/1"
+          }
+        ]
+      },
+      "expect": {
+        "disposition": "attached",
+        "device": "C",
+        "ports_replaced": 0,
+        "present_ports": 1,
+        "reviews": [
+          "component_evidence_missing"
+        ],
+        "no_events": [
+          "port_returned",
+          "port_hardware_replaced"
+        ]
+      }
+    },
+    {
       "name": "D reports the module again: first evidence binds its existing port",
       "observation": {
         "observed_at": "2026-01-10T08:15:00Z",
