@@ -93,8 +93,8 @@ Network Health 为 Normal、Degraded、Critical 或 Unknown；Coverage 另存必
   - `audit_anchors` 与带锚点的审计保留规则。
   - 既有证据按厂商注册表重新确定作用域；未知厂商降为弱证据；规范化后发生碰撞的记为 `migration_collision` 待确认，并把相关设备标为冲突；缺少强证据的设备退回 provisional。
 - `0004_observation_detail`：观测接口明细、启动代际与完整遍历标志，`device_live_view`。
-- `0006_history_watermarks`：地址与链路历史水位的索引。
 - `0005_time_order`：把所有存储时间改写为统一的定宽形式（见下），时刻不变。只追加、带哈希链的 `audit_log`、`audit_anchors` 保持原样，其按时长保留时用 `julianday()` 比较。
+- `0006_history_watermarks`：地址与链路历史水位的索引。
 
 ## 时间表示（R-08）
 
