@@ -33,9 +33,21 @@ const Genesis = "genesis"
 // FileName is the log file inside the recovery directory.
 const FileName = "recovery.log"
 
-// Record is one recovery command.
+// Phases of one recovery operation. A "started" record is written before
+// the operation does anything; "finished" carries the outcome. An
+// operation with a started record and no finished one did not complete
+// its bookkeeping (killed, or the final record failed): its outcome must be
+// checked by hand (for a restore: does the target exist?).
+const (
+	PhaseStarted  = "started"
+	PhaseFinished = "finished"
+)
+
+// Record is one recovery log line.
 type Record struct {
 	At           string `json:"at"`
+	OpID         string `json:"op_id"`
+	Phase        string `json:"phase"`
 	Command      string `json:"command"`
 	BackupDir    string `json:"backup_dir"`
 	BackupID     string `json:"backup_id,omitempty"`
@@ -43,9 +55,9 @@ type Record struct {
 	KeyID        string `json:"key_id,omitempty"`
 	Target       string `json:"target,omitempty"`
 	Verification string `json:"verification,omitempty"`
-	Outcome      string `json:"outcome"` // success or failure
+	Outcome      string `json:"outcome,omitempty"` // success or failure (finished only)
 	Error        string `json:"error,omitempty"`
-	Audit        string `json:"audit"` // written, or why not
+	Audit        string `json:"audit,omitempty"` // written, or why not (finished only)
 	UID          int    `json:"uid"`
 	Prev         string `json:"prev"`
 }
@@ -160,4 +172,21 @@ func Verify(dir string) ([]Record, error) {
 		out = append(out, rec)
 	}
 	return out, scanner.Err()
+}
+
+// Unfinished returns the started records that have no finished record.
+func Unfinished(records []Record) []Record {
+	done := map[string]bool{}
+	for _, r := range records {
+		if r.Phase == PhaseFinished {
+			done[r.OpID] = true
+		}
+	}
+	var out []Record
+	for _, r := range records {
+		if r.Phase == PhaseStarted && !done[r.OpID] {
+			out = append(out, r)
+		}
+	}
+	return out
 }

@@ -236,3 +236,30 @@ func TestHistoryWatermarksSurviveRestart(t *testing.T) {
 		t.Fatalf("watermark lost across restart: %+v", late)
 	}
 }
+
+// The pair's own history: A-B seen at 0 and 10, then expired. A late A-B
+// observation from 5 must not revive it (no other link involved).
+func TestExpiredPairIsNotRevivedByItsOwnOlderEvidence(t *testing.T) {
+	repo, _ := setup(t)
+	a := ingest(t, repo, "ws-a", chassisObs(0, "192.0.2.1", "02:00:00:00:00:0a", "Gi1/0/1"))
+	ingest(t, repo, "ws-a", chassisObs(0, "192.0.2.2", "02:00:00:00:00:0b", "Gi1/0/24"))
+	link := func(m int) inventory.LinkResult {
+		res, err := repo.IngestLink(ctx, "ws-a", inventory.LinkObservation{ObservedAt: minute(m), Source: "lldp", LocalDeviceID: a.Decision.DeviceID,
+			LocalPort: "Gi1/0/1", RemoteChassisID: "02:00:00:00:00:0b", RemotePort: "Gi1/0/24", HoldTime: 2 * time.Minute})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	link(0)
+	link(10)
+	if n, _ := repo.ExpireLinks(ctx, "ws-a", minute(30)); n != 1 {
+		t.Fatal("A-B should have expired")
+	}
+	if late := link(5); late.LinkID != "" {
+		t.Fatalf("older evidence revived the expired pair: %+v", late)
+	}
+	if fresh := link(40); fresh.LinkID == "" {
+		t.Fatal("newer evidence must re-enable the pair")
+	}
+}

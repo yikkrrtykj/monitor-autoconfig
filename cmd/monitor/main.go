@@ -41,6 +41,7 @@ commands:
   backup-create    write an authenticated, verified SQLite backup
   backup-verify    verify a backup directory
   backup-restore   restore a backup to a new database path
+  recovery-status  show recovery operations without a finished record
   version          print the version`
 
 func main() {
@@ -89,8 +90,11 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 		fmt.Fprintln(stderr, usage)
 		return fmt.Errorf("unknown command %q", command)
 	}
-	if command == "backup-verify" || command == "backup-restore" {
-		return recoverCommand(ctx, command, cfg, logger, *dir, *target, *verifyMode, stdout)
+	switch command {
+	case "backup-verify", "backup-restore":
+		return recoverCommand(ctx, command, cfg, logger, *dir, *target, *verifyMode, stdout, stderr)
+	case "recovery-status":
+		return recoveryStatus(cfg, stdout)
 	}
 	a, err := app.Open(ctx, cfg, logger, mode)
 	if err != nil {
@@ -191,8 +195,9 @@ var commandModes = map[string]app.Mode{
 	"backup-create":    app.ModeOnline,
 	// Recovery commands do not open the active database at all (R-07);
 	// they are listed only so that the command is known.
-	"backup-verify":  0,
-	"backup-restore": 0,
+	"backup-verify":   0,
+	"backup-restore":  0,
+	"recovery-status": 0,
 }
 
 func readBounded(path string) ([]byte, error) {

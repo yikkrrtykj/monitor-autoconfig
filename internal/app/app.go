@@ -251,3 +251,36 @@ func (a *App) prune(ctx context.Context) {
 		}
 	}
 }
+
+// OpenRecoveryAudit opens only what appending an audit row needs, for the
+// recovery commands (R-07): online ownership, the store (current schema
+// required; never created or migrated) and the auth service. No backup
+// keyring is opened, so a missing active key is never created. close
+// releases everything.
+func OpenRecoveryAudit(ctx context.Context, cfg config.Config) (*auth.Service, func(), error) {
+	owner, err := acquire(ctx, cfg.DataDir, ModeOnline)
+	if err != nil {
+		return nil, nil, err
+	}
+	store, err := storage.Open(ctx, cfg.DatabasePath(), storage.Options{
+		BusyTimeout: cfg.BusyTimeout.D(), WriteTimeout: cfg.WriteTimeout.D(), ReadConnections: 1, RequireCurrentSchema: true,
+	})
+	if err != nil {
+		if store != nil {
+			store.Close()
+		}
+		owner.release()
+		return nil, nil, err
+	}
+	svc, err := auth.NewService(store, auth.Options{
+		IdleTimeout: cfg.SessionIdleTimeout.D(), AbsoluteTimeout: cfg.SessionAbsoluteTimeout.D(),
+		KioskMaxTTL: cfg.KioskMaxTTL.D(), KioskSessionTTL: cfg.KioskSessionTTL.D(),
+		MaxFailures: cfg.LoginMaxFailures, Lockout: cfg.LoginLockout.D(),
+	})
+	if err != nil {
+		store.Close()
+		owner.release()
+		return nil, nil, err
+	}
+	return svc, func() { store.Close(); owner.release() }, nil
+}

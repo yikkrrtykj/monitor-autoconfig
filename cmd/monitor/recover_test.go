@@ -61,13 +61,24 @@ func (c *cli) backup() string {
 
 func (c *cli) db() string { return filepath.Join(c.data, "monitor.db") }
 
+// records returns the finished records (each operation also has a
+// started record) after verifying the chain.
 func (c *cli) records() []recoverylog.Record {
 	c.t.Helper()
 	recs, err := recoverylog.Verify(filepath.Join(c.data, "recovery"))
 	if err != nil {
 		c.t.Fatalf("recovery log: %v", err)
 	}
-	return recs
+	var finished []recoverylog.Record
+	for _, r := range recs {
+		if r.Phase == recoverylog.PhaseFinished {
+			finished = append(finished, r)
+		}
+	}
+	if u := recoverylog.Unfinished(recs); len(u) != 0 {
+		c.t.Fatalf("unfinished operations: %+v", u)
+	}
+	return finished
 }
 
 func workspaces(t *testing.T, path string) int {

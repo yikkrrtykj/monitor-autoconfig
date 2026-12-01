@@ -70,7 +70,7 @@ func TestBackupIsExactlyThePinnedSnapshot(t *testing.T) {
 		t.Fatalf("backup holds %d bytes; the pinned snapshot was %d", m.PlainBytes, before)
 	}
 	target := filepath.Join(dir, "restored.db")
-	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, ""); err != nil {
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	restored := openStore(t, target, Options{})
@@ -265,7 +265,7 @@ func TestRestorePauseChild(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, ""); err != nil {
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, "", nil); err != nil {
 		os.WriteFile(ready+".err", []byte(err.Error()), 0o600)
 		os.Exit(4)
 	}
@@ -315,7 +315,7 @@ func TestRestoreResidueIsCleanedOnlyWhenAbandoned(t *testing.T) {
 	}
 	// 2. A concurrent restore to the same target wins; the paused one then
 	// fails at the link step without overwriting.
-	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, ""); err != nil {
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, "", nil); err != nil {
 		t.Fatalf("concurrent restore: %v", err)
 	}
 	restored, _ := os.ReadFile(target)
@@ -343,7 +343,7 @@ func TestRestoreResidueIsCleanedOnlyWhenAbandoned(t *testing.T) {
 	if found := scanPlaintext(t, filepath.Dir(target)); len(found) == 0 {
 		t.Fatal("test precondition: the killed restore's temporary holds plaintext")
 	}
-	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, ""); err != nil {
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, "", nil); err != nil {
 		t.Fatalf("restore after a killed one: %v", err)
 	}
 	if left := residue(t, target); len(left) != 0 {
@@ -382,5 +382,27 @@ func TestVerifyModes(t *testing.T) {
 	os.WriteFile(enc, raw, 0o600)
 	if _, _, err := VerifyBackupMode(context.Background(), backupDir, keys, 4<<10, "", "stream"); !apperr.Is(err, apperr.CodeIntegrity) {
 		t.Fatalf("streaming verification must detect tampering: %v", err)
+	}
+}
+
+// The library refuses restore targets whose name would change meaning in
+// the SQLite file: URI used to check the restored database.
+func TestRestoreRefusesURIMetacharacters(t *testing.T) {
+	dir := t.TempDir()
+	keys := keyring(t, filepath.Join(dir, "keys"))
+	s := openStore(t, filepath.Join(dir, "live.db"), Options{})
+	seedMarker(t, s, 5)
+	_, backupDir, err := s.Backup(context.Background(), filepath.Join(dir, "backups"), keys, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a?mode=rwc.db", "a#b.db", "a%20b.db"} {
+		target := filepath.Join(dir, name)
+		if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, "", nil); !apperr.Is(err, apperr.CodeBadRequest) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if matches, _ := filepath.Glob(filepath.Join(dir, "a*")); len(matches) != 0 {
+			t.Fatalf("%s: files created: %v", name, matches)
+		}
 	}
 }

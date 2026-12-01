@@ -620,7 +620,7 @@ func TestBackupRestoreAsPrimary(t *testing.T) {
 		}
 	}
 	target := filepath.Join(dir, "restore", "monitor.db")
-	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, ""); err != nil {
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	restored := openStore(t, target, Options{})
@@ -635,7 +635,7 @@ func TestBackupRestoreAsPrimary(t *testing.T) {
 		t.Fatal("restored copy is not point-in-time")
 	}
 	addWorkspace(t, restored, "promoted-write") // usable as a primary store
-	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, ""); !apperr.Is(err, apperr.CodeConflict) {
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, "", nil); !apperr.Is(err, apperr.CodeConflict) {
 		t.Fatalf("restore must refuse an existing target, got %v", err)
 	}
 }
@@ -675,7 +675,7 @@ func TestRestoreRejectsTamperingAndUntrustedKeys(t *testing.T) {
 	data, _ := os.ReadFile(dbPath)
 	data[len(data)-10] ^= 0xff
 	os.WriteFile(dbPath, data, 0o600)
-	if _, err := RestoreIsolated(context.Background(), corrupt, filepath.Join(dir, "x.db"), keys, 0, ""); !apperr.Is(err, apperr.CodeIntegrity) {
+	if _, err := RestoreIsolated(context.Background(), corrupt, filepath.Join(dir, "x.db"), keys, 0, "", nil); !apperr.Is(err, apperr.CodeIntegrity) {
 		t.Fatalf("corrupt database accepted: %v", err)
 	}
 	// Another instance's key cannot authenticate this backup.
@@ -947,7 +947,7 @@ func TestBackupWritesNoPlaintextAndSurvivesConcurrentWrites(t *testing.T) {
 		t.Fatalf("unexpected backup files: %v", names)
 	}
 	target := filepath.Join(dir, "restored", "monitor.db")
-	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, ""); err != nil {
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	restored := openStore(t, target, Options{})
@@ -990,7 +990,7 @@ func TestDatabasesLargerThanTheDeepCheckBoundAreStillBackedUp(t *testing.T) {
 	if _, err := verifyStreaming(backupDir, keys); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := RestoreIsolated(context.Background(), backupDir, filepath.Join(dir, "restored.db"), keys, 64<<10, ""); err != nil {
+	if _, err := RestoreIsolated(context.Background(), backupDir, filepath.Join(dir, "restored.db"), keys, 64<<10, "", nil); err != nil {
 		t.Fatalf("restore above the deep-check bound: %v", err)
 	}
 }
@@ -1113,14 +1113,14 @@ func TestRestoreAndCleanupRefuseUnsafePaths(t *testing.T) {
 	if err := os.Symlink(victim, target); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, ""); !apperr.Is(err, apperr.CodeConflict) {
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, "", nil); !apperr.Is(err, apperr.CodeConflict) {
 		t.Fatalf("symlink at the restore target must be refused, got %v", err)
 	}
 	os.Remove(target)
 	if err := os.Symlink(victim, target+".restoring"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, ""); err != nil {
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, "", nil); err != nil {
 		t.Fatalf("restore with an unrelated planted link: %v", err)
 	}
 	if raw, _ := os.ReadFile(victim); string(raw) != "keep" {
@@ -1129,7 +1129,7 @@ func TestRestoreAndCleanupRefuseUnsafePaths(t *testing.T) {
 	if info, err := os.Lstat(target); err != nil || !info.Mode().IsRegular() {
 		t.Fatalf("restore target must be a regular file: %v %v", info, err)
 	}
-	if _, err := RestoreIsolated(context.Background(), backupDir, s.Path(), keys, 0, ""); !apperr.Is(err, apperr.CodeConflict) {
+	if _, err := RestoreIsolated(context.Background(), backupDir, s.Path(), keys, 0, "", nil); !apperr.Is(err, apperr.CodeConflict) {
 		t.Fatalf("restore onto the live database must be refused, got %v", err)
 	}
 	// Residue of the pre-remediation design and an interrupted backup are removed.

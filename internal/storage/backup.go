@@ -499,9 +499,23 @@ func openBackup(ctx context.Context, dir string, signer Signer, maxBytes int64) 
 // exist. It never touches the active database; promoting the restored copy is
 // an explicit, separately authorised step. The plaintext is written only to
 // the restore target (which is a database file by definition).
-func RestoreIsolated(ctx context.Context, dir, target string, signer Signer, maxBytes int64, lockRoot string) (BackupManifest, error) {
+//
+// guard, if not nil, decides whether target is an acceptable path; it is
+// called before any work and again immediately before the target is
+// linked into place, so a path swapped to an alias meanwhile is caught.
+func RestoreIsolated(ctx context.Context, dir, target string, signer Signer, maxBytes int64, lockRoot string, guard func(string) error) (BackupManifest, error) {
 	if !filepath.IsAbs(target) {
 		return BackupManifest{}, apperr.New(apperr.CodeBadRequest, "restore target must be absolute")
+	}
+	// The target is later opened through a SQLite file: URI; characters
+	// with URI meaning would make that check open a different file.
+	if strings.ContainsAny(target, "?#%") {
+		return BackupManifest{}, apperr.New(apperr.CodeBadRequest, "restore target must not contain ?, # or %")
+	}
+	if guard != nil {
+		if err := guard(target); err != nil {
+			return BackupManifest{}, err
+		}
 	}
 	for _, path := range []string{target, target + "-wal", target + "-shm"} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
@@ -573,6 +587,11 @@ func RestoreIsolated(ctx context.Context, dir, target string, signer Signer, max
 	}
 	if schema != m.SchemaVersion {
 		return BackupManifest{}, apperr.New(apperr.CodeIntegrity, "backup schema version does not match manifest")
+	}
+	if guard != nil {
+		if err := guard(target); err != nil {
+			return BackupManifest{}, err
+		}
 	}
 	if err := os.Link(temp, target); err != nil {
 		if errors.Is(err, os.ErrExist) {
