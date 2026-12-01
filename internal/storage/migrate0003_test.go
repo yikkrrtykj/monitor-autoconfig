@@ -1,0 +1,109 @@
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// F-05: upgrading a 0002 database re-scopes existing serial evidence with the
+// vendor registry, detects collisions instead of merging, and never deletes
+// history. Synthetic data only.
+func TestMigration0003NormalisesVendorsAndRecordsCollisions(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "old.db")
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	raw.SetMaxOpenConns(1)
+	all, err := Migrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := applyMigrations(ctx, raw, all[:2], time.Now); err != nil {
+		t.Fatal(err)
+	}
+	const at = "2026-01-01T00:00:00Z"
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := raw.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	exec(`INSERT INTO workspaces (id, name, mode, status, created_at) VALUES ('w', 'w', 'live', 'active', ?)`, at)
+	for _, id := range []string{"a", "b", "c", "d", "e"} {
+		exec(`INSERT INTO devices (workspace_id, id, kind, role, identity_state, lifecycle, display_name, created_at, updated_at)
+			VALUES ('w', ?, 'switch', 'access', 'verified', 'active', ?, ?, ?)`, id, id, at, at)
+	}
+	serial := func(device, scope, value, from string) {
+		exec(`INSERT INTO device_evidence (workspace_id, device_id, kind, scope, value, confidence, source, valid_from)
+			VALUES ('w', ?, 'serial', ?, ?, 'strong', 'old', ?)`, device, scope, value, from)
+	}
+	serial("a", "Cisco Systems", "FOC1111", at) // collides with b after normalisation
+	serial("b", "cisco", "FOC1111", at)
+	serial("c", "Cisco Systems, Inc.", "FOC2222", at) // renamed to cisco
+	serial("d", "Acme Widgets", "ACME0001", at)       // unknown vendor: weak history
+	serial("e", "cisco", "FOC3333", at)               // same device, two spellings
+	serial("e", "CISCO SYSTEMS", "FOC3333", "2026-01-02T00:00:00Z")
+	if err := applyMigrations(ctx, raw, all, time.Now); err != nil {
+		t.Fatal(err)
+	}
+	state := func(id string) string {
+		var s string
+		if err := raw.QueryRowContext(ctx, `SELECT identity_state FROM devices WHERE workspace_id='w' AND id=?`, id).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	for id, want := range map[string]string{"a": "conflict", "b": "conflict", "c": "verified", "d": "provisional", "e": "verified"} {
+		if got := state(id); got != want {
+			t.Errorf("device %s: %s want %s", id, got, want)
+		}
+	}
+	var reviews int
+	var candidates string
+	if err := raw.QueryRowContext(ctx, `SELECT count(*), max(candidates) FROM identity_reviews
+		WHERE conflict_type='migration_collision' AND state='pending'`).Scan(&reviews, &candidates); err != nil {
+		t.Fatal(err)
+	}
+	if reviews != 1 || candidates != `["a","b"]` {
+		t.Fatalf("collision reviews %d candidates %s", reviews, candidates)
+	}
+	active := func(device string) (scopes []string) {
+		rows, err := raw.QueryContext(ctx, `SELECT scope || '/' || confidence FROM device_evidence
+			WHERE workspace_id='w' AND device_id=? AND kind='serial' AND valid_to IS NULL ORDER BY scope`, device)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var s string
+			rows.Scan(&s)
+			scopes = append(scopes, s)
+		}
+		return scopes
+	}
+	if got := active("c"); len(got) != 1 || got[0] != "cisco/strong" {
+		t.Errorf("c: %v", got)
+	}
+	if got := active("d"); len(got) != 1 || got[0] != "Acme Widgets/weak" {
+		t.Errorf("d: %v", got)
+	}
+	if got := active("e"); len(got) != 1 || got[0] != "cisco/strong" {
+		t.Errorf("e: %v", got)
+	}
+	// Colliding rows keep their original scope; nothing was merged or deleted.
+	var total int
+	raw.QueryRowContext(ctx, `SELECT count(*) FROM device_evidence WHERE workspace_id='w'`).Scan(&total)
+	if total != 6 {
+		t.Fatalf("history rows %d want 6 (none deleted)", total)
+	}
+	var revision int
+	if err := raw.QueryRowContext(ctx, `SELECT revision FROM workspace_state WHERE workspace_id='w'`).Scan(&revision); err != nil || revision < 1 {
+		t.Fatalf("workspace_state seeded: %d %v", revision, err)
+	}
+}
