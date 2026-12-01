@@ -1897,6 +1897,9 @@
             "items": {
               "$ref": "#/components/schemas/Evidence"
             }
+          },
+          "live_observation": {
+            "$ref": "#/components/schemas/LiveObservation"
           }
         },
         "required": [
@@ -2705,6 +2708,75 @@
           "count",
           "source",
           "as_of"
+        ],
+        "additionalProperties": false
+      },
+      "LiveObservation": {
+        "type": "object",
+        "description": "Latest accepted observation of the device (device detail only). Separate from stable identity and stable ports: weak evidence updates only this view; continuity weak_consistent is not proof of physical continuity.",
+        "properties": {
+          "observation_seq": {
+            "type": "integer"
+          },
+          "observed_at": {
+            "type": "string"
+          },
+          "received_at": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "boot_epoch": {
+            "type": "string"
+          },
+          "continuity": {
+            "type": "string",
+            "enum": [
+              "strong",
+              "weak_consistent",
+              "none"
+            ]
+          },
+          "complete_interfaces": {
+            "type": "boolean"
+          },
+          "interfaces": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "if_index": {
+                  "type": "integer"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "if_type": {
+                  "type": "integer"
+                },
+                "lag_parent": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "if_index",
+                "name",
+                "if_type"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "observation_seq",
+          "observed_at",
+          "received_at",
+          "source",
+          "boot_epoch",
+          "continuity",
+          "complete_interfaces",
+          "interfaces"
         ],
         "additionalProperties": false
       }

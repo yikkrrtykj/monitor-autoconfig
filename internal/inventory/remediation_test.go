@@ -232,16 +232,21 @@ func TestProvisionalContinuityRefreshesWithoutChangingIdentity(t *testing.T) {
 	id := first.Decision.DeviceID
 	second := ingest(t, repo, "ws-a", weak(5, "ap-1", "1.3.6.1.4.1.41112.1.6", itf(1, "eth0", 6), itf(2, "eth1", 6)))
 	if second.Decision.Action != identity.ActionRefresh || second.Disposition != inventory.DispositionRefreshed ||
-		second.Decision.DeviceID != id || second.PortsCreated != 1 {
-		t.Fatalf("identical weak evidence must refresh the provisional device: %+v", second)
+		second.Decision.DeviceID != id || second.PortsCreated != 0 || second.IndexChanges != 0 {
+		t.Fatalf("identical weak evidence must refresh the live view only: %+v", second)
 	}
 	d := device(t, repo, "ws-a", id)
 	if d.IdentityState != "provisional" || d.LastSeenAt == nil || *d.LastSeenAt != testutil.Clock(5).Format(time.RFC3339Nano) {
 		t.Fatalf("refresh must advance last_seen and keep provisional: %+v", d)
 	}
+	// R-03: the new interface is visible in the live view, not in the
+	// stable ports.
+	if d.Live == nil || len(d.Live.Interfaces) != 2 || d.Live.Continuity != "weak_consistent" {
+		t.Fatalf("live view must show the current interfaces: %+v", d.Live)
+	}
 	ports, _ := allPorts(t, repo, "ws-a", id)
-	if len(ports) != 2 {
-		t.Fatalf("port state not refreshed: %d ports", len(ports))
+	if len(ports) != 1 {
+		t.Fatalf("weak evidence changed stable ports: %d ports", len(ports))
 	}
 	// Possible replacement (different model OID): isolated, device untouched.
 	replaced := ingest(t, repo, "ws-a", weak(6, "ap-1", "1.3.6.1.4.1.41112.1.99", itf(1, "eth0", 6)))
@@ -258,8 +263,11 @@ func TestProvisionalContinuityRefreshesWithoutChangingIdentity(t *testing.T) {
 	if late.Disposition != inventory.DispositionLate {
 		t.Fatalf("late observation: %+v", late)
 	}
-	if ports, _ := allPorts(t, repo, "ws-a", id); len(ports) != 2 || ports[0].State != "present" || ports[1].State != "present" {
+	if ports, _ := allPorts(t, repo, "ws-a", id); len(ports) != 1 || ports[0].State != "present" {
 		t.Fatalf("late observation changed ports: %+v", ports)
+	}
+	if d := device(t, repo, "ws-a", id); d.Live.ObservedAt != testutil.Clock(5).Format(time.RFC3339Nano) {
+		t.Fatalf("late observation rolled the live view back: %+v", d.Live)
 	}
 	// First strong evidence at the provisional address: review, no upgrade.
 	strong := weak(8, "ap-1", "1.3.6.1.4.1.41112.1.6")

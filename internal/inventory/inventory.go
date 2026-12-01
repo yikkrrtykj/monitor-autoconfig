@@ -29,6 +29,11 @@ const (
 	ObservationMaxAge = 7 * 24 * time.Hour
 )
 
+// ObservationMaxBytes bounds the stored size of the observation log per
+// Workspace (enforced by PruneObservations, newest rows kept). A variable
+// only so tests can exercise the bound.
+var ObservationMaxBytes int64 = 256 << 20
+
 // MaxPendingReviews bounds pending reviews per Workspace; beyond it new
 // conflicts are counted in workspace_state.review_overflow (a variable only
 // so tests can exercise the bound).
@@ -204,8 +209,15 @@ func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observa
 				return err
 			}
 		}
-		if err := applyPorts(ctx, tx, ws, deviceID, obs, now, &result); err != nil {
-			return err
+		// Stable ports are written only from a strong identity (attach) or
+		// for a device's own first observation (create). A weak-continuity
+		// refresh never changes stable ports, ifIndex mappings or their
+		// history (R-03): its interface detail goes to the observation log
+		// and the device's live view only.
+		if decision.Action != identity.ActionRefresh {
+			if err := applyPorts(ctx, tx, ws, deviceID, obs, now, &result); err != nil {
+				return err
+			}
 		}
 		continuity := decision.Continuity
 		if continuity == "" {
@@ -214,6 +226,9 @@ func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observa
 		seq, err := logObservation(ctx, tx, ws, obs, received, deviceID, "", result.Disposition, continuity)
 		result.ObservationSeq = seq
 		if err != nil {
+			return err
+		}
+		if err := updateLiveView(ctx, tx, ws, deviceID, obs, received, seq, continuity); err != nil {
 			return err
 		}
 		_, err = storage.BumpState(ctx, tx, ws, received)
@@ -247,11 +262,42 @@ func logObservation(ctx context.Context, tx *sql.Tx, ws string, obs identity.Obs
 	}
 	var seq int64
 	err := tx.QueryRowContext(ctx, `INSERT INTO device_observations (workspace_id, seq, observed_at, received_at, source, management_address,
-		device_id, review_id, disposition, continuity, evidence, interface_count)
-		VALUES (?, (SELECT ifnull(max(seq), 0) + 1 FROM device_observations WHERE workspace_id=?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq`,
+		device_id, review_id, disposition, continuity, evidence, interface_count, boot_epoch, complete_interfaces, interfaces)
+		VALUES (?, (SELECT ifnull(max(seq), 0) + 1 FROM device_observations WHERE workspace_id=?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq`,
 		ws, ws, ts(obs.ObservedAt), ts(received), obs.Source, obs.ManagementAddress, device, review, disposition, continuity,
-		observationEvidence(obs), len(obs.Interfaces)).Scan(&seq)
+		observationEvidence(obs), len(obs.Interfaces), obs.BootEpoch, boolInt(obs.CompleteInterfaces), interfacesJSON(obs.Interfaces)).Scan(&seq)
 	return seq, err
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// interfacesJSON is the observed interface detail (bounded by Validate:
+// at most 4096 interfaces, names at most 255 bytes).
+func interfacesJSON(itfs []identity.Interface) string {
+	if itfs == nil {
+		itfs = []identity.Interface{}
+	}
+	raw, _ := json.Marshal(itfs)
+	return string(raw)
+}
+
+// updateLiveView records the latest accepted observation of a device. Late
+// observations never reach this point (they are logged as late).
+func updateLiveView(ctx context.Context, tx *sql.Tx, ws, deviceID string, obs identity.Observation, received time.Time, seq int64, continuity string) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO device_live_view (workspace_id, device_id, observation_seq, observed_at, received_at, source,
+		boot_epoch, continuity, complete_interfaces, interfaces) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (workspace_id, device_id) DO UPDATE SET observation_seq=excluded.observation_seq, observed_at=excluded.observed_at,
+		received_at=excluded.received_at, source=excluded.source, boot_epoch=excluded.boot_epoch, continuity=excluded.continuity,
+		complete_interfaces=excluded.complete_interfaces, interfaces=excluded.interfaces
+		WHERE excluded.observed_at >= device_live_view.observed_at`,
+		ws, deviceID, seq, ts(obs.ObservedAt), ts(received), obs.Source, obs.BootEpoch, continuity,
+		boolInt(obs.CompleteInterfaces), interfacesJSON(obs.Interfaces))
+	return err
 }
 
 func requireWorkspace(ctx context.Context, tx *sql.Tx, ws string) error {
@@ -984,6 +1030,21 @@ func (r *Repository) PruneObservations(ctx context.Context, ws string) (int64, e
 			return err
 		}
 		removed, _ = res.RowsAffected()
+		// Byte budget: interface detail makes rows variable in size, so the
+		// newest rows are kept up to ObservationMaxBytes per Workspace.
+		var over sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT max(seq) FROM (SELECT seq, sum(length(interfaces) + length(evidence) + 128)
+			OVER (ORDER BY seq DESC) AS acc FROM device_observations WHERE workspace_id=?) WHERE acc > ?`, ws, ObservationMaxBytes).Scan(&over); err != nil {
+			return err
+		}
+		if over.Valid {
+			res, err := tx.ExecContext(ctx, `DELETE FROM device_observations WHERE workspace_id=? AND seq <= ?`, ws, over.Int64)
+			if err != nil {
+				return err
+			}
+			n, _ := res.RowsAffected()
+			removed += n
+		}
 		return nil
 	})
 	return removed, err

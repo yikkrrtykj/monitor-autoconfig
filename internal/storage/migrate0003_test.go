@@ -107,3 +107,40 @@ func TestMigration0003NormalisesVendorsAndRecordsCollisions(t *testing.T) {
 		t.Fatalf("workspace_state seeded: %d %v", revision, err)
 	}
 }
+
+// R-03: rows written before 0004 only kept an interface count; they are
+// marked legacy_count_only, never reconstructed or deleted.
+func TestMigration0004MarksLegacyObservations(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v3.db")
+	if err := CreateAtVersion(ctx, path, 3); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	raw.SetMaxOpenConns(1)
+	for _, q := range []string{
+		`INSERT INTO workspaces (id, name, mode, status, created_at) VALUES ('w', 'w', 'live', 'active', 'now')`,
+		`INSERT INTO device_observations (workspace_id, seq, observed_at, received_at, source, management_address, disposition, continuity, evidence, interface_count, review_id)
+		 VALUES ('w', 1, 'now', 'now', 's', '192.0.2.1', 'isolated', 'none', '{}', 12, 'r')`,
+	} {
+		if _, err := raw.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all, _ := Migrations()
+	if err := applyMigrations(ctx, raw, all, time.Now); err != nil {
+		t.Fatal(err)
+	}
+	var state, itfs string
+	var count int
+	if err := raw.QueryRowContext(ctx, `SELECT detail_state, interfaces, interface_count FROM device_observations WHERE seq=1`).Scan(&state, &itfs, &count); err != nil {
+		t.Fatal(err)
+	}
+	if state != "legacy_count_only" || itfs != "[]" || count != 12 {
+		t.Fatalf("legacy observation after 0004: %s %s %d", state, itfs, count)
+	}
+}

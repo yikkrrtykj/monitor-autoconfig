@@ -72,6 +72,23 @@ type DeviceView struct {
 	LastSeenAt    *string        `json:"last_seen_at"`
 	Addresses     []AddressView  `json:"management_addresses"`
 	Evidence      []EvidenceView `json:"evidence"`
+	// Live is the latest accepted observation (device detail only). It is
+	// the current observed state, separate from stable identity and stable
+	// ports; for a provisional device under weak continuity it is not proof
+	// of physical continuity.
+	Live *LiveView `json:"live_observation,omitempty"`
+}
+
+// LiveView is the latest accepted observation of a device.
+type LiveView struct {
+	ObservationSeq     int64             `json:"observation_seq"`
+	ObservedAt         string            `json:"observed_at"`
+	ReceivedAt         string            `json:"received_at"`
+	Source             string            `json:"source"`
+	BootEpoch          string            `json:"boot_epoch"`
+	Continuity         string            `json:"continuity"`
+	CompleteInterfaces bool              `json:"complete_interfaces"`
+	Interfaces         []json.RawMessage `json:"interfaces"`
 }
 
 // IndexView is one ifIndex mapping window.
@@ -239,6 +256,26 @@ func (r *Repository) Device(ctx context.Context, ws, id string) (DeviceView, err
 			return err
 		}
 		d = list[0]
+		var live LiveView
+		var complete int
+		var itfs string
+		err = tx.QueryRowContext(ctx, `SELECT observation_seq, observed_at, received_at, source, boot_epoch, continuity, complete_interfaces, interfaces
+			FROM device_live_view WHERE workspace_id=? AND device_id=?`, ws, id).Scan(&live.ObservationSeq, &live.ObservedAt,
+			&live.ReceivedAt, &live.Source, &live.BootEpoch, &live.Continuity, &complete, &itfs)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		live.CompleteInterfaces = complete == 1
+		if err := json.Unmarshal([]byte(itfs), &live.Interfaces); err != nil {
+			return err
+		}
+		if live.Interfaces == nil {
+			live.Interfaces = []json.RawMessage{}
+		}
+		d.Live = &live
 		return nil
 	})
 	return d, err
