@@ -104,6 +104,26 @@ type IngestResult struct {
 // a provisional device, may update an existing device; anything else is
 // isolated with a review and never touches another device's history.
 func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observation) (IngestResult, error) {
+	return r.IngestWith(ctx, ws, obs, IngestMeta{})
+}
+
+// IngestMeta is intake metadata (B0-6). A non-empty Fingerprint makes the
+// observation idempotent: a delivery whose fingerprint is already logged in
+// the Workspace changes nothing and reports the earlier entry.
+type IngestMeta struct {
+	Fingerprint string
+	Collector   string
+	Quality     string
+}
+
+// DispositionDuplicate reports a repeated delivery (nothing applied).
+const DispositionDuplicate = "duplicate"
+
+// IngestWith is Ingest with intake metadata.
+func (r *Repository) IngestWith(ctx context.Context, ws string, obs identity.Observation, meta IngestMeta) (IngestResult, error) {
+	if meta.Quality == "" {
+		meta.Quality = "unspecified"
+	}
 	if err := obs.Validate(); err != nil {
 		return IngestResult{}, apperr.Wrap(apperr.CodeBadRequest, "invalid observation", err)
 	}
@@ -114,6 +134,18 @@ func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observa
 		if err := requireWorkspace(ctx, tx, ws); err != nil {
 			return err
 		}
+		if meta.Fingerprint != "" {
+			var seq int64
+			err := tx.QueryRowContext(ctx, `SELECT seq FROM device_observations WHERE workspace_id=? AND fingerprint=? ORDER BY seq LIMIT 1`, ws, meta.Fingerprint).Scan(&seq)
+			if err == nil {
+				result.Disposition, result.ObservationSeq = DispositionDuplicate, seq
+				return nil
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		ctx := withMeta(ctx, meta)
 		view, err := buildView(ctx, tx, ws, obs)
 		if err != nil {
 			return err
@@ -324,11 +356,13 @@ func logObservation(ctx context.Context, tx *sql.Tx, ws string, obs identity.Obs
 		review = reviewID
 	}
 	var seq int64
+	meta := metaFrom(ctx)
 	err := tx.QueryRowContext(ctx, `INSERT INTO device_observations (workspace_id, seq, observed_at, received_at, source, management_address,
-		device_id, review_id, disposition, continuity, evidence, interface_count, boot_epoch, complete_interfaces, interfaces)
-		VALUES (?, (SELECT ifnull(max(seq), 0) + 1 FROM device_observations WHERE workspace_id=?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq`,
+		device_id, review_id, disposition, continuity, evidence, interface_count, boot_epoch, complete_interfaces, interfaces, fingerprint, collector, quality)
+		VALUES (?, (SELECT ifnull(max(seq), 0) + 1 FROM device_observations WHERE workspace_id=?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq`,
 		ws, ws, ts(obs.ObservedAt), ts(received), obs.Source, obs.ManagementAddress, device, review, disposition, continuity,
-		observationEvidence(obs), len(obs.Interfaces), obs.BootEpoch, boolInt(obs.CompleteInterfaces), interfacesJSON(obs.Interfaces)).Scan(&seq)
+		observationEvidence(obs), len(obs.Interfaces), obs.BootEpoch, boolInt(obs.CompleteInterfaces), interfacesJSON(obs.Interfaces),
+		meta.Fingerprint, meta.Collector, meta.Quality).Scan(&seq)
 	return seq, err
 }
 
@@ -1209,4 +1243,18 @@ func (r *Repository) PruneObservations(ctx context.Context, ws string) (int64, e
 		return nil
 	})
 	return removed, err
+}
+
+type metaKey struct{}
+
+func withMeta(ctx context.Context, m IngestMeta) context.Context {
+	return context.WithValue(ctx, metaKey{}, m)
+}
+
+func metaFrom(ctx context.Context) IngestMeta {
+	m, _ := ctx.Value(metaKey{}).(IngestMeta)
+	if m.Quality == "" {
+		m.Quality = "unspecified"
+	}
+	return m
 }

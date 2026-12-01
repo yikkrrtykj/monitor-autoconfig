@@ -59,3 +59,15 @@ func TestReviewDecisionOverHTTP(t *testing.T) {
 		t.Fatalf("denials must be audited: %d %v", denied, err)
 	}
 }
+
+// B0-4 over HTTP: no PromQL or matcher parameter is accepted; without a
+// configured source the route reports unavailable, never empty data.
+func TestMetricsRouteRefusesPromQLAndReportsUnavailable(t *testing.T) {
+	e := setup(t)
+	viewer := e.login("viewer")
+	base := "/api/v2/workspaces/demo/metrics/device_scrape_up?device=x&start=2026-11-20T08:00:00Z&end=2026-11-20T09:00:00Z&step=60"
+	viewer.do("GET", base, nil, 503)
+	viewer.do("GET", base+"&query=up", nil, 400)
+	viewer.do("GET", base+"&match%5B%5D=up", nil, 400)
+	e.login("stranger").do("GET", base, nil, 404)
+}

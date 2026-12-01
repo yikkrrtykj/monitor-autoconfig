@@ -8,6 +8,7 @@ import (
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/auth"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
@@ -53,6 +54,7 @@ func (s *Server) routeTable() []Route {
 		{Method: "GET", Path: "/api/v2/workspaces/{ws}/projections/bigscreen", Scope: ScopeWorkspace, Action: auth.ActionProjectionRead, Handler: s.bigscreen},
 		{Method: "POST", Path: "/api/v2/workspaces/{ws}/kiosk-credentials", Scope: ScopeWorkspace, Action: auth.ActionKioskManage, Handler: s.issueKiosk},
 		{Method: "DELETE", Path: "/api/v2/workspaces/{ws}/kiosk-credentials/{id}", Scope: ScopeWorkspace, Action: auth.ActionKioskManage, Handler: s.revokeKiosk},
+		{Method: "GET", Path: "/api/v2/workspaces/{ws}/metrics/{template}", Scope: ScopeWorkspace, Action: auth.ActionMetricsRead, Handler: s.metrics},
 		{Method: "GET", Path: "/api/v2/system/audit", Scope: ScopeInstance, Action: auth.ActionAuditRead, Handler: s.audit},
 		{Method: "GET", Path: "/api/v2/system/storage", Scope: ScopeInstance, Action: auth.ActionAuditRead, Handler: s.storage},
 	}
@@ -439,6 +441,32 @@ func (s *Server) resolveReview(w http.ResponseWriter, r *http.Request, rc *reque
 		if apperr.As(err).Code == apperr.CodeForbidden {
 			s.deny(r, rc, Route{Method: r.Method, Path: "/api/v2/workspaces/{ws}/identity-reviews/{id}/decisions", Action: auth.ActionReviewResolve}, "rights changed before the decision")
 		}
+		return err
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: result})
+	return nil
+}
+
+// metrics runs a server-defined template query (B0-4). There is no way to
+// send PromQL or label matchers.
+func (s *Server) metrics(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
+	q := r.URL.Query()
+	for key := range q {
+		switch key {
+		case "device", "port", "start", "end", "step":
+		default:
+			return apperr.New(apperr.CodeBadRequest, "unknown query parameter "+key)
+		}
+	}
+	req, err := prom.ParseRequest(r.PathValue("template"), q.Get("device"), q.Get("port"), q.Get("start"), q.Get("end"), q.Get("step"))
+	if err != nil {
+		return err
+	}
+	if s.deps.Metrics == nil {
+		return apperr.New(apperr.CodeUnavailable, "metrics source not configured")
+	}
+	result, err := s.deps.Metrics.Query(r.Context(), rc.principal, rc.ws, req)
+	if err != nil {
 		return err
 	}
 	writeJSON(w, http.StatusOK, envelope{Data: result})

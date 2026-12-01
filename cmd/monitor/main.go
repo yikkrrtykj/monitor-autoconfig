@@ -21,6 +21,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/auth"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/config"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/intake"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/logging"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/v1import"
@@ -45,6 +46,7 @@ commands:
   review-show      show one review with its evidence and candidates
   review-resolve   decide a review as a named user (-actor; rights checked)
   wal-status       show WAL size and maintenance state of the database
+  observe          deliver one observation envelope through the intake contract
   backup-create    write an authenticated, verified SQLite backup
   backup-verify    verify a backup directory
   backup-restore   restore a backup to a new database path
@@ -175,6 +177,22 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 			return err
 		}
 		return json.NewEncoder(stdout).Encode(result)
+	case "observe":
+		raw, err := readBounded(*fixture)
+		if err != nil {
+			return err
+		}
+		var env intake.Envelope
+		dec := json.NewDecoder(strings.NewReader(string(raw)))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&env); err != nil {
+			return fmt.Errorf("observation envelope: %w", err)
+		}
+		result, err := intake.New(a.Inventory, intake.DefaultPolicy(), nil).Submit(ctx, env)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(stdout).Encode(result)
 	case "wal-status":
 		status, err := a.Store.WALStatus(ctx)
 		if err != nil {
@@ -247,6 +265,7 @@ var commandModes = map[string]app.Mode{
 	"review-show":      app.ModeOnline,
 	"review-resolve":   app.ModeOnline,
 	"wal-status":       app.ModeOnline,
+	"observe":          app.ModeOnline,
 	"workspace-create": app.ModeOnline,
 	"import-v1":        app.ModeOnline,
 	"load-fixture":     app.ModeOnline,

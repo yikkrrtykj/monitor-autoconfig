@@ -1,0 +1,12 @@
+# Monitor V2 recording rules (B0-4 naming contract, COLLECTION-CONTRACT).
+# Names: monitor_v2:<subject>_<quantity>:<operation><window>. Every rule
+# keeps the identity labels of its input (target and ifIndex); the Go core
+# reads these only through server-side templates.
+groups:
+  - name: monitor_v2_interface
+    interval: 60s
+    rules:
+      - record: monitor_v2:interface_in_bits:rate5m
+        expr: rate(ifHCInOctets[5m]) * 8
+      - record: monitor_v2:interface_out_bits:rate5m
+        expr: rate(ifHCOutOctets[5m]) * 8
