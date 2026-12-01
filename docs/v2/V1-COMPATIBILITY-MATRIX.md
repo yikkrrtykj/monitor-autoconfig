@@ -29,6 +29,21 @@
 | Platform 写入口 | POST auth/{login,change-password,logout}、config/{validate,save,apply,rollback}、incidents、test-alert、pre-check、network/iperf3[/stop]、network/retire/resolve、network/dhcp/{test,settings}；PATCH incidents/{id}；Custom Ping 的 GET/POST/PATCH/DELETE 位于 ping/targets，状态和历史子路径按目标协议验权、代次隔离。 |
 | Bridge/诊断 | Bridge 内部 health、LibreNMS webhook、飞书分发、retire 管理、巡检及卡片回调。Grafana、Loki/rsyslog/promtail、LibreNMS 为独立诊断链；V2.1 接管结构化被动事件前保留可用接收链。 |
 
+## V1 配置导入映射（F-06）
+
+`internal/v1import/mapping.go` 是唯一映射表（`mapping_version` 版本化）。导入计划为 V1 配置中出现的每个路径给出且只给出一个状态，列表项按通用路径合并并计数：
+
+| 状态 | 含义 |
+| --- | --- |
+| MIGRATED / TRANSFORMED | 已写入 V2 Workspace 设置或设备种子（种子只是弱证据，不建立身份） |
+| DEFERRED | 由后续批次（V2.0-B/C/D/E、V2.1）接收；非敏感值原样保存在导入记录的 `deferred_values` |
+| RETIRED | Owner 已批准退役 |
+| SENSITIVE_EXCLUDED | 凭据或通知标识；值从不进入计划、导入记录或报告，需在 V2 中重新录入 |
+| UNSUPPORTED | 不属于 V1 配置合同的键，需人工决定 |
+| INVALID | 校验未通过的具体条目，附原因 |
+
+解析器与 V1 `parse_simple_yaml` 保持一致（Python `splitlines` 的全部行分隔符、Unicode 空白与数字、无界整数），由 V1 自身生成的黄金结果校验。V1 `normalize_config` 的旧行为同样体现：缺少 `firewall_management_ranges` 时记录历史回退值；只有旧键 `switches` 时作为舞台交换机。
+
 ## 无线退役依赖审计
 
 | 依赖链与源码 | 处置与回归 |

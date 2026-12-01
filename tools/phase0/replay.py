@@ -10,9 +10,10 @@ from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[2]
-FIXTURES = ROOT / "fixtures/v1/v1.0.0"
+FIXTURES = ROOT / "fixtures/v1/v1.0.1"
 V1_TESTS = ROOT / "librenms+grafana/tests"
 MANIFEST = FIXTURES / "manifest.json"
+EXPECTED = Path(__file__).resolve().parent / "replay-expected.json"
 BASELINE = "3ec8ff1d8a50851431ae84414bbbf87c247c13a7"
 SELECTOR = re.compile(r"test_[a-z0-9_]+\.(?:py|js)(?:::[a-z0-9_]+)?\Z")
 ORIGINS = {"sanitized-real", "legacy-test", "synthetic"}
@@ -29,8 +30,8 @@ def first_path(directory, selector, extension):
 
 
 def verify_fixtures(doc):
-    if doc["schema"] != 1 or doc["baseline"] != BASELINE:
-        raise ValueError("unsupported fixture schema or baseline")
+    if doc["schema"] != 1 or doc["baseline"] != BASELINE or doc.get("version") != FIXTURES.name:
+        raise ValueError("unsupported fixture schema, baseline or version")
     groups = doc["groups"]
     ids = [row["id"] for row in groups]
     if not groups or len(ids) != len(set(ids)):
@@ -54,7 +55,27 @@ def verify_fixtures(doc):
         raise ValueError("fixture SHA-256 coverage is incomplete")
 
 
-def run_pytest(python_tests):
+def module_of(case):
+    """Return the test module name (test_x) of a junit testcase."""
+    for part in reversed(case.get("classname", "").split(".")):
+        if part.startswith("test_"):
+            return part
+    raise ValueError("cannot attribute test case to a module")
+
+
+def check_counts(executed, expected):
+    """Executed cases per module must equal the reviewed expectation exactly.
+
+    A drop is a coverage regression; a legitimate test change must update
+    replay-expected.json in the same reviewed change.
+    """
+    if executed != expected:
+        diff = {name: (expected.get(name), executed.get(name))
+                for name in sorted(set(expected) | set(executed)) if expected.get(name) != executed.get(name)}
+        raise ValueError(f"replayed test count differs from replay-expected.json (expected, executed): {diff}")
+
+
+def run_pytest(python_tests, expected):
     if not python_tests:
         return
     with TemporaryDirectory(prefix="phase0-replay-") as directory:
@@ -64,9 +85,16 @@ def run_pytest(python_tests):
         cases = ElementTree.parse(report).findall(".//testcase")
         if not cases or any(case.find("skipped") is not None for case in cases):
             raise ValueError("fixture qualification requires executed tests without skips")
+        executed = {}
+        for case in cases:
+            executed[module_of(case)] = executed.get(module_of(case), 0) + 1
+        if expected is not None:
+            check_counts(executed, expected)
+        return executed
 
 
 def replay(group_filter):
+    expected = json.loads(EXPECTED.read_text(encoding="utf-8"))
     doc = json.loads(MANIFEST.read_text(encoding="utf-8"))
     verify_fixtures(doc)
     groups = [row for row in doc["groups"] if not group_filter or row["id"] in group_filter]
@@ -81,10 +109,14 @@ def replay(group_filter):
         for selector in row.get("node", []):
             node_tests.append(first_path(V1_TESTS, selector, ".js"))
         print(f"{row['id']}: {row['kind']}", flush=True)
-    run_pytest(python_tests)
+    # Counts are only comparable for a full replay.
+    executed = run_pytest(python_tests, None if group_filter else expected["python"])
+    if not group_filter and len(node_tests) != expected["node_entries"]:
+        raise ValueError(f"expected {expected['node_entries']} Node entry points, found {len(node_tests)}")
     for test in node_tests:
         subprocess.run(["node", test], cwd=ROOT, check=True, timeout=30)
-    print(f"Replay passed: {len(groups)} groups, {len(node_tests)} Node entry points", flush=True)
+    total = sum((executed or {}).values())
+    print(f"Replay passed: {len(groups)} groups, {total} Python cases, {len(node_tests)} Node entry points", flush=True)
 
 
 if __name__ == "__main__":

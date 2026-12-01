@@ -1,0 +1,297 @@
+{
+  "fixtures/v2/v1-import/event-config-bc.yml": {
+    "alerts": {
+      "feishu_app_secret": "fixture-secret"
+    },
+    "devices": {
+      "access_switches": [],
+      "core": {
+        "ip": "192.0.2.1",
+        "name": "fixture-core"
+      },
+      "firewall": {
+        "ip": "192.0.2.2",
+        "name": "fixture-fw"
+      },
+      "servers": [],
+      "stage_switches": [
+        {
+          "ip": "192.0.2.45",
+          "name": "stage-a"
+        }
+      ]
+    },
+    "event": {
+      "default_layout": "tournament-64-233",
+      "name": "Synthetic B/C Event"
+    },
+    "networks": {
+      "player_vlan": 40,
+      "wireless_vlan": 41
+    },
+    "schema_version": 1,
+    "snmp": {
+      "community": "fixture-community"
+    },
+    "traffic": {
+      "business_vlans": [
+        {
+          "name": "Production",
+          "target_ip": "192.0.2.20",
+          "vlan": 20
+        },
+        {
+          "name": "Broken",
+          "target_ip": "not-an-ip",
+          "vlan": 21
+        }
+      ],
+      "tunnels": [
+        {
+          "egress_isp": "Configured ISP (not observed)",
+          "if_name": "tunnel1",
+          "instance": "192.0.2.10",
+          "name": "Shanghai OB"
+        }
+      ]
+    },
+    "unifi": {
+      "enabled": true,
+      "password": "fixture-password",
+      "sites": "all"
+    }
+  },
+  "fixtures/v2/v1-import/event-config-edge.yml": {
+    "custom_extension": {
+      "api_key": "should-not-appear",
+      "note": "kept-out"
+    },
+    "devices": {
+      "switches": [
+        {
+          "ip": "192.0.2.50",
+          "name": "legacy-stage"
+        }
+      ]
+    },
+    "event": {
+      "default_layout": "tournament-6",
+      "name": "Edge",
+      "team_orders": {}
+    },
+    "isp": {
+      "max_bandwidth_mbps": 123456789012345678901234567890,
+      "saturation_percent": -0.5,
+      "wan_if_filter": ""
+    },
+    "networks": {
+      "player_subnets": "10.0.0.0/24",
+      "player_vlan": 40,
+      "wireless_vlan": 41
+    },
+    "schema_version": 1,
+    "traffic": {
+      "tunnels": []
+    },
+    "unifi": {
+      "sites": "all",
+      "verify_ssl": false
+    }
+  },
+  "librenms+grafana/event-config.example.yml": {
+    "alerts": {
+      "cpu_alert_percent": 70,
+      "feishu_app_id": "",
+      "feishu_app_secret": "",
+      "feishu_chat_id": "",
+      "feishu_robot_token": "",
+      "gateway_macs": "",
+      "gateway_uplink_ports": "",
+      "mac_flap_threshold": 3,
+      "mac_flap_window_seconds": 60,
+      "memory_alert_percent": 80,
+      "syslog_alert_types": "native_vlan_mismatch,mac_flap,errdisable,bpduguard,loopback"
+    },
+    "devices": {
+      "access_switches": [],
+      "core": {
+        "ip": ""
+      },
+      "firewall": {
+        "ip": "",
+        "name": "",
+        "snmp": "",
+        "unit_snmp": ""
+      },
+      "servers": [],
+      "stage_switches": []
+    },
+    "event": {
+      "default_layout": "tournament-64-2layer",
+      "name": "",
+      "team_orders": {}
+    },
+    "isp": {
+      "auto_discovery": true,
+      "links": [],
+      "max_bandwidth_mbps": "",
+      "wan_if_filter": "telecom,telcom,unicom,isp,WAN"
+    },
+    "networks": {
+      "firewall_management_ranges": "",
+      "player_gateways": "",
+      "player_subnets": "",
+      "player_vlan": 40,
+      "switch_management_ranges": "",
+      "wireless_subnets": "",
+      "wireless_vlan": 41
+    },
+    "schema_version": 1,
+    "security": {
+      "grafana_anonymous": true
+    },
+    "snmp": {
+      "community": "global"
+    },
+    "topology": {
+      "data_source": "hybrid",
+      "discovery_max_age_seconds": 28800,
+      "poll_max_age_seconds": 600
+    },
+    "traffic": {
+      "business_vlans": [],
+      "tunnels": []
+    },
+    "unifi": {
+      "controller_url": "",
+      "enabled": false,
+      "password": "",
+      "sites": "all",
+      "user": "",
+      "verify_ssl": false
+    }
+  },
+  "librenms+grafana/tests/fixtures/config/event-config-extra-fields.yml": {
+    "alerts": {
+      "feishu_app_secret": "fixture-preserved-secret",
+      "fixture_delivery_channel": "preserve-alert-extra"
+    },
+    "devices": {
+      "access_switches": [],
+      "core": {
+        "fixture_asset_tag": "preserve-core-extra",
+        "ip": "192.0.2.1",
+        "name": "fixture-core"
+      },
+      "servers": [],
+      "stage_switches": []
+    },
+    "event": {
+      "default_layout": "tournament-64-2layer",
+      "fixture_banner": "preserve-event-extra",
+      "name": "Fixture Extra Fields Event"
+    },
+    "fixture_plugin": {
+      "nested": {
+        "keep": "untouched"
+      }
+    },
+    "schema_version": 1
+  },
+  "librenms+grafana/tests/fixtures/config/event-config-future-v2.yml": {
+    "event": {
+      "name": "Fixture Future Event"
+    },
+    "future_runtime": {
+      "preserve_me": true,
+      "scheduling_policy": "fixture-only"
+    },
+    "schema_version": 2
+  },
+  "librenms+grafana/tests/fixtures/config/event-config-v0.yml": {
+    "alerts": {
+      "feishu_app_id": "fixture-app",
+      "feishu_app_secret": "fixture-preserved-secret"
+    },
+    "devices": {
+      "access_switches": [],
+      "core": {
+        "ip": "192.0.2.1",
+        "name": "fixture-core"
+      },
+      "servers": [],
+      "stage_switches": [
+        {
+          "ip": "192.0.2.45",
+          "name": "stage-switch-a"
+        }
+      ]
+    },
+    "event": {
+      "default_layout": "tournament-64-2layer",
+      "name": "Fixture Legacy Event"
+    },
+    "fixture_extension": {
+      "enabled": true,
+      "owner": "test-suite"
+    },
+    "isp": {
+      "auto_discovery": false,
+      "links": [
+        {
+          "name": "fixture-isp",
+          "ping": "1.1.1.1"
+        }
+      ]
+    },
+    "networks": {
+      "player_gateways": "198.51.100.1",
+      "player_subnets": "198.51.100.0/24",
+      "player_vlan": 40
+    },
+    "snmp": {
+      "community": "fixture-community"
+    }
+  },
+  "librenms+grafana/tests/fixtures/config/event-config-v1.yml": {
+    "alerts": {
+      "feishu_app_id": "fixture-app",
+      "feishu_app_secret": "fixture-preserved-secret"
+    },
+    "devices": {
+      "access_switches": [],
+      "core": {
+        "ip": "192.0.2.1",
+        "name": "fixture-core"
+      },
+      "servers": [],
+      "stage_switches": [
+        {
+          "ip": "192.0.2.45",
+          "name": "stage-switch-a"
+        },
+        {
+          "ip": "192.0.2.46",
+          "name": "stage-switch-b"
+        }
+      ]
+    },
+    "event": {
+      "default_layout": "tournament-64-2layer",
+      "name": "Fixture Current Event"
+    },
+    "isp": {
+      "auto_discovery": true,
+      "links": []
+    },
+    "networks": {
+      "player_gateways": "198.51.100.1",
+      "player_subnets": "198.51.100.0/24",
+      "player_vlan": 40
+    },
+    "schema_version": 1,
+    "security": {
+      "grafana_anonymous": true
+    }
+  }
+}

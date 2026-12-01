@@ -140,3 +140,73 @@ def test_deadline_and_truncation_after_successful_headers():
         assert result == ("budget", None, None)
         assert elapsed < 1.5
         assert request(port, "/truncated", None, time.perf_counter() + 1) == ("incomplete-body", None, None)
+
+
+BENCHMARK = __import__("pathlib").Path(__file__).resolve().parent / "benchmark.py"
+
+
+def run_cli(*args):
+    import subprocess
+    import sys
+    return subprocess.run([sys.executable, str(BENCHMARK), *args], capture_output=True, text=True, timeout=60)
+
+
+def test_owner_site_limits_are_enforced_before_any_request():
+    hits = []
+
+    def respond(handler):
+        hits.append(handler.path)
+        handler.send_response(200)
+        handler.end_headers()
+
+    with serve(respond) as port:
+        for extra in (["--samples", "13"], ["--concurrency", "2"], ["--samples", "12", "--concurrency", "4"]):
+            result = run_cli("--port", str(port), "--scope", "owner-site", *extra)
+            assert result.returncode == 2 and "owner-site" in result.stderr, (extra, result.stderr)
+        for bad in (["--samples", "41"], ["--concurrency", "5"], ["--samples", "0"], ["--port", "70000"]):
+            args = ["--port", str(port), *bad] if bad[0] != "--port" else bad
+            assert run_cli(*args).returncode == 2, bad
+    assert hits == [], "argument validation must happen before any request"
+
+
+def test_body_limit_and_failure_exit_code():
+    import benchmark
+
+    def respond(handler):
+        if handler.path == "/platform-api/health":
+            body = b'{"ok":true}'
+            handler.send_response(200)
+            handler.send_header("X-Monitor-Phase0-Fixture", "v1")
+        elif handler.path == "/huge":
+            body = b"[" + b"0," * (benchmark.MAX_BODY // 2 + 10) + b"0]"
+            handler.send_response(200)
+        else:
+            body = b'{"status":"error"}'
+            handler.send_response(500)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    with serve(respond) as port:
+        assert request(port, "/huge", None, time.perf_counter() + 5) == ("body-limit", None, None)
+        result = run_cli("--port", str(port), "--samples", "1", "--concurrency", "1")
+    assert result.returncode == 1, result.stderr
+    report = json.loads(result.stdout)
+    assert report["requests"]["traffic_snapshot"]["failures"] == {"500": 1}
+    assert report["requests"]["traffic_snapshot"]["latency_ms"]["samples"] == 0
+
+
+def test_every_request_respects_the_shared_deadline():
+    release = Event()
+
+    def stalled(handler):
+        release.wait(timeout=5)
+
+    with serve(stalled) as port:
+        start = time.perf_counter()
+        try:
+            result = group(port, "traffic_snapshot", 4, 4)
+        finally:
+            release.set()
+    assert result["failures"] == {"budget": 4}
+    assert time.perf_counter() - start < 4.5

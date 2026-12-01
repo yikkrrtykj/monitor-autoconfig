@@ -1,0 +1,346 @@
+// Package httpapi exposes the V2.0-A read-only API. Every non-public route is
+// authorised on the server for each request (SECURITY-CONTRACT.md).
+package httpapi
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/auth"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
+)
+
+// SessionCookie is the session cookie name.
+const SessionCookie = "monitor_session"
+
+// CSRFHeader carries the per-session CSRF token on unsafe requests.
+const CSRFHeader = "X-CSRF-Token"
+
+const maxBodyBytes = 64 << 10
+
+// Scope decides authentication and authorisation for a route.
+type Scope int
+
+const (
+	ScopePublic    Scope = iota // no authentication
+	ScopeSession                // any authenticated principal
+	ScopeWorkspace              // action checked against {ws}
+	ScopeInstance               // instance action (Admin)
+)
+
+// Route is one API endpoint.
+type Route struct {
+	Method  string
+	Path    string
+	Scope   Scope
+	Action  auth.Action
+	Handler func(w http.ResponseWriter, r *http.Request, rc *requestContext) error
+}
+
+// Deps are the services the API uses.
+type Deps struct {
+	Store          *storage.Store
+	Auth           *auth.Service
+	Workspaces     *workspace.Service
+	Inventory      *inventory.Repository
+	Snapshots      *snapshot.Hub
+	Logger         *slog.Logger
+	AllowedOrigins []string
+	// AllowedHosts, when set, restricts the Host header (DNS rebinding
+	// protection). Empty allows any host.
+	AllowedHosts []string
+	// CursorKey signs pagination cursors; empty generates a per-process key.
+	CursorKey      []byte
+	SecureCookies  bool
+	Ready          func(ctx context.Context) map[string]string
+	RequestTimeout time.Duration
+}
+
+// Server is the HTTP API.
+type Server struct {
+	deps    Deps
+	routes  []Route
+	mux     *http.ServeMux
+	cursors cursorCodec
+}
+
+type requestContext struct {
+	id        string
+	principal auth.Principal
+	viaCookie bool
+	ws        string
+}
+
+// New builds the API router.
+func New(deps Deps) *Server {
+	if deps.RequestTimeout <= 0 {
+		deps.RequestTimeout = 10 * time.Second
+	}
+	s := &Server{deps: deps, mux: http.NewServeMux(), cursors: newCursorCodec(deps.CursorKey)}
+	s.routes = s.routeTable()
+	for _, route := range s.routes {
+		route := route
+		s.mux.HandleFunc(route.Method+" "+route.Path, func(w http.ResponseWriter, r *http.Request) { s.serve(w, r, route) })
+	}
+	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, requestID(r), apperr.New(apperr.CodeNotFound, "route not found"))
+	})
+	return s
+}
+
+// Routes returns the route table (used by the OpenAPI consistency test).
+func (s *Server) Routes() []Route { return s.routes }
+
+// Handler returns the root handler with security middleware.
+func (s *Server) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+		h.Set("Cache-Control", "no-store")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, newRequestID()))
+		if !s.hostAllowed(r.Host) {
+			writeError(w, requestID(r), apperr.New(apperr.CodeBadRequest, "host not allowed"))
+			return
+		}
+		s.mux.ServeHTTP(w, r)
+	})
+}
+
+type requestIDKey struct{}
+
+func newRequestID() string {
+	raw := make([]byte, 8)
+	rand.Read(raw)
+	return hex.EncodeToString(raw)
+}
+
+func requestID(r *http.Request) string {
+	id, _ := r.Context().Value(requestIDKey{}).(string)
+	return id
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(status int) {
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func clientAddress(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+var credentialQueryKeys = []string{"token", "access_token", "session", "kiosk", "password", "csrf"}
+
+func (s *Server) serve(w http.ResponseWriter, r *http.Request, route Route) {
+	started := time.Now()
+	sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+	rc := &requestContext{id: requestID(r)}
+	ctx, cancel := context.WithTimeout(r.Context(), s.deps.RequestTimeout)
+	defer cancel()
+	r = r.WithContext(ctx)
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			s.deps.Logger.Error("handler panic", "request_id", rc.id, "route", route.Path, "panic", recovered)
+			writeError(sw, rc.id, apperr.New(apperr.CodeInternal, "internal error"))
+		}
+		s.deps.Logger.Info("request", "request_id", rc.id, "method", r.Method, "route", route.Path,
+			"status", sw.status, "duration_ms", time.Since(started).Milliseconds(), "principal", rc.principal.ID)
+	}()
+	if err := s.handle(sw, r, route, rc); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			// A timed-out or abandoned request is never reported as success
+			// nor as an internal fault.
+			err = apperr.Wrap(apperr.CodeUnavailable, "request timed out", err)
+		}
+		appErr := apperr.As(err)
+		if appErr.Code == apperr.CodeInternal {
+			s.deps.Logger.Error("request failed", "request_id", rc.id, "route", route.Path, "error", err.Error())
+		}
+		writeError(sw, rc.id, appErr)
+	}
+}
+
+func (s *Server) handle(w http.ResponseWriter, r *http.Request, route Route, rc *requestContext) error {
+	query := r.URL.Query()
+	for _, key := range credentialQueryKeys {
+		if query.Has(key) {
+			return apperr.New(apperr.CodeBadRequest, "credentials must not be sent in URLs")
+		}
+	}
+	unsafe := r.Method != http.MethodGet && r.Method != http.MethodHead
+	if unsafe && !s.originAllowed(r) {
+		return apperr.New(apperr.CodeForbidden, "cross-origin request rejected")
+	}
+	if route.Scope == ScopePublic {
+		return route.Handler(w, r, rc)
+	}
+	principal, viaCookie, err := s.authenticate(r)
+	if err != nil {
+		return err
+	}
+	rc.principal, rc.viaCookie = principal, viaCookie
+	if unsafe && viaCookie && !s.deps.Auth.CheckCSRF(r.Context(), principal.SessionID, r.Header.Get(CSRFHeader)) {
+		return apperr.New(apperr.CodeForbidden, "missing or invalid CSRF token")
+	}
+	switch route.Scope {
+	case ScopeWorkspace:
+		rc.ws = r.PathValue("ws")
+		if !principal.HasWorkspace(rc.ws) {
+			s.deny(r, rc, route, "no binding")
+			return apperr.New(apperr.CodeNotFound, "workspace not found")
+		}
+		if !principal.Can(route.Action, rc.ws) {
+			s.deny(r, rc, route, "action not granted")
+			return apperr.New(apperr.CodeForbidden, "not allowed")
+		}
+		if _, err := s.deps.Workspaces.Get(r.Context(), rc.ws); err != nil {
+			return err
+		}
+	case ScopeInstance:
+		if !principal.Can(route.Action, "") {
+			s.deny(r, rc, route, "instance action not granted")
+			return apperr.New(apperr.CodeForbidden, "not allowed")
+		}
+	}
+	return route.Handler(w, r, rc)
+}
+
+// deny audits an authorisation denial within the per-principal budget
+// (F-03): individual rows up to the budget, then counted summaries.
+func (s *Server) deny(r *http.Request, rc *requestContext, route Route, reason string) {
+	if err := s.deps.Auth.AuditDenied(r.Context(), rc.principal.ID, rc.ws, string(route.Action), route.Method+" "+route.Path, reason); err != nil {
+		s.deps.Logger.Warn("denial audit failed", "request_id", rc.id, "error", err.Error())
+	}
+}
+
+func (s *Server) hostAllowed(host string) bool {
+	if len(s.deps.AllowedHosts) == 0 {
+		return true
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	for _, allowed := range s.deps.AllowedHosts {
+		if strings.EqualFold(host, allowed) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) originAllowed(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		// Non-browser clients send no Origin; cookie writes still need CSRF.
+		return r.Header.Get("Sec-Fetch-Site") == "" || r.Header.Get("Sec-Fetch-Site") == "same-origin"
+	}
+	if origin == "http://"+r.Host || origin == "https://"+r.Host {
+		return true
+	}
+	for _, allowed := range s.deps.AllowedOrigins {
+		if origin == allowed {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) authenticate(r *http.Request) (auth.Principal, bool, error) {
+	if header := r.Header.Get("Authorization"); header != "" {
+		token, ok := strings.CutPrefix(header, "Bearer ")
+		if !ok {
+			return auth.Principal{}, false, apperr.New(apperr.CodeUnauthenticated, "unsupported authorization scheme")
+		}
+		p, err := s.deps.Auth.Authenticate(r.Context(), strings.TrimSpace(token))
+		return p, false, err
+	}
+	cookie, err := r.Cookie(SessionCookie)
+	if err != nil {
+		return auth.Principal{}, false, apperr.New(apperr.CodeUnauthenticated, "authentication required")
+	}
+	p, err := s.deps.Auth.Authenticate(r.Context(), cookie.Value)
+	return p, true, err
+}
+
+type errorBody struct {
+	Error struct {
+		Code      apperr.Code `json:"code"`
+		Message   string      `json:"message"`
+		RequestID string      `json:"request_id"`
+	} `json:"error"`
+}
+
+func writeError(w http.ResponseWriter, id string, err *apperr.Error) {
+	var body errorBody
+	body.Error.Code, body.Error.Message, body.Error.RequestID = err.Code, err.Message, id
+	if err.Code == apperr.CodeUnauthenticated {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="monitor"`)
+	}
+	writeJSON(w, err.Status(), body)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(true)
+	_ = enc.Encode(v)
+}
+
+func decodeJSON(r *http.Request, w http.ResponseWriter, v any) error {
+	if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		return apperr.New(apperr.CodeBadRequest, "content type must be application/json")
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return apperr.Wrap(apperr.CodeBadRequest, "invalid JSON body", err)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return apperr.New(apperr.CodeBadRequest, "body must contain a single JSON object")
+	}
+	return nil
+}
+
+func intQuery(r *http.Request, key string, def, min, max int) (int, error) {
+	value := r.URL.Query().Get(key)
+	if value == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil || n < min || n > max {
+		return 0, apperr.New(apperr.CodeBadRequest, key+" is out of range")
+	}
+	return n, nil
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, token string, expires time.Time) {
+	http.SetCookie(w, &http.Cookie{Name: SessionCookie, Value: token, Path: "/", Expires: expires,
+		HttpOnly: true, Secure: s.deps.SecureCookies, SameSite: http.SameSiteStrictMode})
+}

@@ -1,0 +1,134 @@
+// Package auth implements authentication, sessions, kiosk credentials, the
+// RBAC matrix and the hash-chained audit log (SECURITY-CONTRACT.md).
+package auth
+
+// Role is a granted role. Admin is instance-wide; the others are bound to one
+// Workspace.
+type Role string
+
+const (
+	RoleAdmin    Role = "admin"
+	RoleOperator Role = "operator"
+	RoleViewer   Role = "viewer"
+	RoleKiosk    Role = "kiosk"
+)
+
+// Action is an authorisable operation.
+type Action string
+
+const (
+	ActionWorkspaceRead      Action = "workspace.read"
+	ActionInventoryRead      Action = "inventory.read"
+	ActionIdentityValuesRead Action = "inventory.identity_values"
+	ActionReviewRead         Action = "inventory.reviews.read"
+	ActionSnapshotRead       Action = "snapshot.read"
+	ActionProjectionRead     Action = "projection.bigscreen.read"
+	ActionConfigWrite        Action = "workspace.config.write"
+	ActionKioskManage        Action = "kiosk.manage"
+	ActionAuditRead          Action = "instance.audit.read"
+	ActionBackupCreate       Action = "instance.backup.create"
+	ActionBackupRestore      Action = "instance.backup.restore"
+	ActionUserManage         Action = "instance.users.manage"
+	ActionWorkspaceCreate    Action = "instance.workspace.create"
+)
+
+// instanceActions apply to the whole instance and are only granted to Admin.
+var instanceActions = map[Action]bool{
+	ActionAuditRead: true, ActionBackupCreate: true, ActionBackupRestore: true,
+	ActionUserManage: true, ActionWorkspaceCreate: true,
+}
+
+// Matrix is the role × action table for Workspace-scoped actions. Anything
+// not listed is denied.
+var Matrix = map[Role]map[Action]bool{
+	RoleOperator: {
+		ActionWorkspaceRead: true, ActionInventoryRead: true, ActionIdentityValuesRead: true,
+		ActionReviewRead: true, ActionSnapshotRead: true, ActionProjectionRead: true,
+		ActionConfigWrite: true, ActionKioskManage: true,
+	},
+	RoleViewer: {
+		ActionWorkspaceRead: true, ActionInventoryRead: true, ActionSnapshotRead: true,
+		ActionProjectionRead: true,
+	},
+	RoleKiosk: {
+		ActionProjectionRead: true,
+	},
+}
+
+// Binding grants Role on Workspace ("" for Admin).
+type Binding struct {
+	Role      Role   `json:"role"`
+	Workspace string `json:"workspace_id,omitempty"`
+}
+
+// Principal is an authenticated subject.
+type Principal struct {
+	ID        string    `json:"id"`
+	Kind      string    `json:"kind"` // user or kiosk
+	Username  string    `json:"username,omitempty"`
+	Bindings  []Binding `json:"bindings"`
+	SessionID string    `json:"-"`
+}
+
+// IsAdmin reports an instance Admin binding.
+func (p Principal) IsAdmin() bool {
+	for _, b := range p.Bindings {
+		if b.Role == RoleAdmin && b.Workspace == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// Can reports whether p may perform action on workspace ws ("" for instance
+// actions). Default deny. Kiosk principals never hold instance rights.
+func (p Principal) Can(action Action, ws string) bool {
+	if p.ID == "" {
+		return false
+	}
+	if p.Kind == "user" && p.IsAdmin() {
+		return true
+	}
+	if instanceActions[action] || ws == "" {
+		return false
+	}
+	for _, b := range p.Bindings {
+		if b.Workspace != ws {
+			continue
+		}
+		if p.Kind == "kiosk" && b.Role != RoleKiosk {
+			continue
+		}
+		if Matrix[b.Role][action] {
+			return true
+		}
+	}
+	return false
+}
+
+// HasWorkspace reports any binding on ws (used to hide unrelated Workspaces).
+func (p Principal) HasWorkspace(ws string) bool {
+	if p.Kind == "user" && p.IsAdmin() {
+		return true
+	}
+	for _, b := range p.Bindings {
+		if b.Workspace == ws {
+			return true
+		}
+	}
+	return false
+}
+
+// Workspaces returns the bound Workspace ids, or nil for an Admin (all).
+func (p Principal) Workspaces() map[string]bool {
+	if p.Kind == "user" && p.IsAdmin() {
+		return nil
+	}
+	out := map[string]bool{}
+	for _, b := range p.Bindings {
+		if b.Workspace != "" {
+			out[b.Workspace] = true
+		}
+	}
+	return out
+}

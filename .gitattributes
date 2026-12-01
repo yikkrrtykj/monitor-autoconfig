@@ -6,3 +6,6 @@
 *.md text eol=lf
 *.json text eol=lf
 *.py text eol=lf
+
+# Parser edge-case fixture: exact bytes (CR, CRLF and Unicode separators) matter.
+fixtures/v2/v1-import/event-config-edge.yml -text

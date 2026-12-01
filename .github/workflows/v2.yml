@@ -1,0 +1,182 @@
+name: Monitor V2
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'cmd/**'
+      - 'internal/**'
+      - 'api/**'
+      - 'fixtures/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'tools/v2/**'
+      - 'tools/phase0/**'
+      - 'docs/v2/**'
+      # `+` is a filter metacharacter; escape it to match the literal V1 directory.
+      - 'librenms\+grafana/**'
+      - '.github/workflows/v2.yml'
+      - '.github/workflows/phase0.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'cmd/**'
+      - 'internal/**'
+      - 'api/**'
+      - 'fixtures/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'tools/v2/**'
+      - 'tools/phase0/**'
+      - 'docs/v2/**'
+      - 'librenms\+grafana/**'
+      - '.github/workflows/v2.yml'
+      - '.github/workflows/phase0.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: V2 Go tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: go.sum
+      - run: go mod verify
+      - name: Formatting
+        run: test -z "$(gofmt -l cmd internal)" || { gofmt -l cmd internal; exit 1; }
+      - run: go vet ./...
+      - run: go test -mod=readonly -count=1 -timeout 5m ./...
+
+  race:
+    name: V2 Go race detector
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: go.sum
+      - run: go test -mod=readonly -race -count=1 -timeout 10m ./...
+
+  static:
+    name: V2 static build (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    env:
+      CGO_ENABLED: '0'
+      GOOS: linux
+      GOARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: go.sum
+      - name: Build and inspect the static executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          go build -mod=readonly -trimpath -ldflags "-X main.version=${GITHUB_SHA}" -o "$RUNNER_TEMP/monitor" ./cmd/monitor
+          file "$RUNNER_TEMP/monitor" | tee "$RUNNER_TEMP/monitor-elf.txt"
+          grep -F 'statically linked' "$RUNNER_TEMP/monitor-elf.txt"
+          if readelf -lW "$RUNNER_TEMP/monitor" | grep -q INTERP; then exit 1; fi
+          go test -mod=readonly -trimpath -c -o "$RUNNER_TEMP/storage.test" ./internal/storage
+      - name: Run the real binary on loopback (amd64)
+        if: matrix.arch == 'amd64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          bin="$RUNNER_TEMP/monitor"
+          printf '{"data_dir":"%s/data","listen":"127.0.0.1:18391"}\n' "$work" > "$work/config.json"
+          "$bin" version | grep -Fx "$GITHUB_SHA"
+          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=6'
+          printf 'ci-only-password-%s\n' "$RANDOM$RANDOM" > "$work/pw"
+          "$bin" user-create -config "$work/config.json" -username admin < "$work/pw" > /dev/null
+          "$bin" user-grant -config "$work/config.json" -username admin -role admin
+          "$bin" load-fixture -config "$work/config.json" -file fixtures/v2/demo/workspace.json | grep -Fx demo
+          "$bin" serve -config "$work/config.json" 2> "$work/serve.log" &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in $(seq 50); do curl -sf http://127.0.0.1:18391/healthz > /dev/null && break; sleep 0.1; done
+          curl -sf http://127.0.0.1:18391/readyz | grep -F '"status":"ready"'
+          # A second server on the same data directory is refused.
+          if "$bin" serve -config "$work/config.json" 2> "$work/second.log"; then exit 1; fi
+          grep -F 'another monitor server is serving this data directory' "$work/second.log"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18391/api/v2/workspaces/demo/snapshot)" = 401
+          password=$(tr -d '\n' < "$work/pw")
+          curl -sf -c "$work/jar" -H 'Content-Type: application/json' \
+            -d "{\"username\":\"admin\",\"password\":\"$password\"}" http://127.0.0.1:18391/api/v2/auth/login > /dev/null
+          curl -sf -b "$work/jar" http://127.0.0.1:18391/api/v2/workspaces/demo/snapshot | grep -F '"network_health":"degraded"'
+          kill -TERM "$pid"
+          wait "$pid"
+          trap - EXIT
+          grep -F '"msg":"shutting down"' "$work/serve.log"
+          if grep -F "$password" "$work/serve.log"; then echo 'password in log'; exit 1; fi
+          "$bin" backup-create -config "$work/config.json" | grep -F '"scope":"instance"'
+          # Disaster recovery without an active database (R-07).
+          rm -f "$work/data/monitor.db" "$work/data/monitor.db-wal" "$work/data/monitor.db-shm"
+          backup=$(ls "$work/data/backups" | head -1)
+          "$bin" backup-verify -config "$work/config.json" -dir "$work/data/backups/$backup" | grep -F '"verification":"deep_sqlite"'
+          "$bin" backup-restore -config "$work/config.json" -dir "$work/data/backups/$backup" -target "$work/restored.db" | grep -F '"target"'
+          test ! -e "$work/data/monitor.db"
+          test "$(grep -c '"outcome":"success"' "$work/data/recovery/recovery.log")" = 2
+          rm -rf "$work"
+      - name: Real ENOSPC on a private 4 MiB tmpfs (amd64)
+        if: matrix.arch == 'amd64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo unshare --mount --propagation private bash -s -- "$RUNNER_TEMP/storage.test" <<'SH'
+          set -euo pipefail
+          volume=$(mktemp -d)
+          log=$(mktemp)
+          trap 'umount "$volume" 2>/dev/null || true; rmdir "$volume"; rm -f "$log"' EXIT
+          mount -t tmpfs -o size=4m,mode=700,uid="$SUDO_UID",gid="$SUDO_GID",nosuid,nodev,noexec tmpfs "$volume"
+          runuser -u "$SUDO_USER" -- env MONITOR_V2_ENOSPC_DIR="$volume" "$1" -test.v \
+            -test.run '^(TestFilesystemFull|TestBackupFilesystemFull)$' -test.timeout=120s | tee "$log"
+          grep -qx -- '--- PASS: TestFilesystemFull ([0-9.]*s)' "$log"
+          grep -qx -- '--- PASS: TestBackupFilesystemFull ([0-9.]*s)' "$log"
+          SH
+
+  contracts:
+    name: V2 contracts, goldens and supply chain
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: go.sum
+      - run: python tools/phase0/check_contract.py
+      - run: python tools/v2/v1_golden.py --check
+      - run: python tools/v2/check_action_pins.py .github/workflows/phase0.yml .github/workflows/v2.yml
+      - name: Go dependency vulnerability scan
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          "$(go env GOPATH)/bin/govulncheck" -test ./...

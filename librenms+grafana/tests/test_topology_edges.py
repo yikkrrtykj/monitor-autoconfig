@@ -651,7 +651,7 @@ class TestServerAttachmentDiscovery:
         cached = [{
             "from_ip": "192.168.10.47", "from_ifindex": 10110,
             "from_port": "Gi1/0/10", "to_ip": "192.168.42.201",
-            "server_mac": "fc:9d:05:1a:b5:41", "server_vlan": 42,
+            "server_mac": "02:9d:05:1a:b5:41", "server_vlan": 42,
             "source": "fdb",
         }]
         calls = []
@@ -672,9 +672,9 @@ class TestServerAttachmentDiscovery:
 
         assert found[0]["from_ip"] == "192.168.10.47"
         assert found[0]["from_port"] == "Gi1/0/10"
-        assert found[0]["server_mac"] == "fc:9d:05:1a:b5:41"
+        assert found[0]["server_mac"] == "02:9d:05:1a:b5:41"
         assert found[0]["server_vlan"] == 42
-        assert calls == [("192.168.10.47", 42, "fc:9d:05:1a:b5:41")]
+        assert calls == [("192.168.10.47", 42, "02:9d:05:1a:b5:41")]
 
     def test_no_arp_and_no_cached_mac_stays_unresolved(self, monkeypatch):
         devices = {

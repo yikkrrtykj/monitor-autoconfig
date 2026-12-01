@@ -3,7 +3,7 @@
   "ports_fdb": [
     {
       "port_id": "101",
-      "mac_address": "fc9d051ab541",
+      "mac_address": "029d051ab541",
       "vlan_id": "42"
     },
     {
