@@ -18,6 +18,7 @@ import (
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
 )
 
@@ -407,7 +408,7 @@ func Apply(ctx context.Context, store *storage.Store, id, name, actor string, pl
 			}
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO import_runs (workspace_id, id, source, inputs, report, created_at) VALUES (?, ?, 'v1', ?, ?, ?)`,
-			id, runID, string(inputs), string(report), now.UTC().Format(time.RFC3339Nano))
+			id, runID, string(inputs), string(report), timefmt.Format(now))
 		return err
 	})
 	return runID, err

@@ -10,6 +10,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/auth"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
 )
 
 type listMeta struct {
@@ -26,7 +27,7 @@ type envelope struct {
 	Meta *listMeta `json:"meta,omitempty"`
 }
 
-func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+func now() string { return timefmt.Format(time.Now()) }
 
 func (s *Server) routeTable() []Route {
 	return []Route{

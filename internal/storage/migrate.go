@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
 )
 
 //go:embed migrations/*.sql
@@ -143,7 +144,7 @@ func applyOne(ctx context.Context, db *sql.DB, m Migration, now func() time.Time
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)",
-		m.Version, m.Name, m.Checksum, now().UTC().Format(time.RFC3339Nano)); err != nil {
+		m.Version, m.Name, m.Checksum, timefmt.Format(now())); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", m.Version)); err != nil {

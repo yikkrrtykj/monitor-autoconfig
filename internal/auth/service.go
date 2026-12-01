@@ -15,6 +15,7 @@ import (
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
 )
 
 // Options configures session and lockout policy.
@@ -69,10 +70,10 @@ func NewService(store *storage.Store, opts Options) (*Service, error) {
 
 func (s *Service) now() time.Time { return s.opts.Now().UTC() }
 
-func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+func stamp(t time.Time) string { return timefmt.Format(t) }
 
 func parse(v string) time.Time {
-	t, _ := time.Parse(time.RFC3339Nano, v)
+	t, _ := timefmt.Parse(v)
 	return t
 }
 

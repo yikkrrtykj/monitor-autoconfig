@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
 	sqlite "modernc.org/sqlite"
 )
 
@@ -389,7 +390,7 @@ func BumpState(ctx context.Context, tx *sql.Tx, ws string, now time.Time) (int64
 	var revision int64
 	err := tx.QueryRowContext(ctx, `INSERT INTO workspace_state (workspace_id, revision, updated_at) VALUES (?, 1, ?)
 		ON CONFLICT (workspace_id) DO UPDATE SET revision = revision + 1, updated_at = excluded.updated_at
-		RETURNING revision`, ws, now.UTC().Format(time.RFC3339Nano)).Scan(&revision)
+		RETURNING revision`, ws, timefmt.Format(now)).Scan(&revision)
 	return revision, err
 }
 

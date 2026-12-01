@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -142,5 +143,65 @@ func TestMigration0004MarksLegacyObservations(t *testing.T) {
 	}
 	if state != "legacy_count_only" || itfs != "[]" || count != 12 {
 		t.Fatalf("legacy observation after 0004: %s %s %d", state, itfs, count)
+	}
+}
+
+// R-08: migration 0005 rewrites stored times to the fixed-width form
+// without changing the instant, leaves non-time text and the append-only
+// audit tables untouched, and keeps resolved reviews final.
+func TestMigration0005NormalisesStoredTimes(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v4.db")
+	if err := CreateAtVersion(ctx, path, 4); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	raw.SetMaxOpenConns(1)
+	for _, q := range []string{
+		`INSERT INTO workspaces (id, name, mode, status, created_at) VALUES ('w', 'w', 'live', 'active', '2026-12-01T10:00:00Z')`,
+		`INSERT INTO devices (workspace_id, id, kind, role, identity_state, lifecycle, display_name, created_at, updated_at, last_seen_at)
+		 VALUES ('w', 'd', 'switch', 'access', 'verified', 'active', 'd', '2026-12-01T10:00:00.5Z', '2026-12-01T10:00:00.123456789Z', '2026-12-01T10:00:01Z')`,
+		`INSERT INTO identity_reviews (workspace_id, id, subject, reason, candidates, observation, state, created_at, conflict_type, evidence_key,
+		 first_seen, last_seen, resolution, resolved_by, resolved_at)
+		 VALUES ('w', 'r', 'device', 'x', '[]', '{}', 'resolved', '2026-12-01T10:00:00.25Z', 'legacy', 'k', '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z',
+		 'superseded', 'test', '2026-12-01T10:00:02Z')`,
+		`INSERT INTO audit_log (at, actor, action, object, result, detail, prev_hash, entry_hash) VALUES ('2026-12-01T10:00:00.5Z', 'a', 'x', 'o', 'success', '{}', 'genesis', 'h')`,
+	} {
+		if _, err := raw.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all, _ := Migrations()
+	if err := applyMigrations(ctx, raw, all, time.Now); err != nil {
+		t.Fatal(err)
+	}
+	check := func(q, want string) {
+		t.Helper()
+		var got string
+		if err := raw.QueryRowContext(ctx, q).Scan(&got); err != nil || got != want {
+			t.Fatalf("%s = %q (%v), want %q", q, got, err, want)
+		}
+	}
+	check(`SELECT created_at FROM workspaces`, "2026-12-01T10:00:00.000000000Z")
+	check(`SELECT created_at FROM devices`, "2026-12-01T10:00:00.500000000Z")
+	check(`SELECT updated_at FROM devices`, "2026-12-01T10:00:00.123456789Z")
+	check(`SELECT last_seen_at FROM devices`, "2026-12-01T10:00:01.000000000Z")
+	check(`SELECT resolved_at FROM identity_reviews`, "2026-12-01T10:00:02.000000000Z")
+	check(`SELECT display_name FROM devices`, "d")
+	check(`SELECT at FROM audit_log`, "2026-12-01T10:00:00.5Z") // hash-chained: untouched
+	// Resolved reviews are still final after the trigger was recreated.
+	if _, err := raw.ExecContext(ctx, `UPDATE identity_reviews SET reason='changed'`); err == nil || !strings.Contains(err.Error(), "final") {
+		t.Fatalf("resolved review must stay final: %v", err)
+	}
+	// Text order is now time order: the fractional value sorts after the
+	// whole second it follows.
+	var later string
+	raw.QueryRowContext(ctx, `SELECT max(v) FROM (SELECT created_at AS v FROM devices UNION ALL SELECT created_at FROM workspaces)`).Scan(&later)
+	if later != "2026-12-01T10:00:00.500000000Z" {
+		t.Fatalf("text max %s", later)
 	}
 }

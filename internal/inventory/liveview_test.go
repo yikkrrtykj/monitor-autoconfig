@@ -5,12 +5,12 @@ import (
 	"strconv"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/identity"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/testutil"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
 )
 
 // R-03 / F-09: weak evidence updates only the live view; stable ports,
@@ -99,7 +99,7 @@ func TestWeakObservationsUpdateLiveViewNeverStablePorts(t *testing.T) {
 			t.Fatalf("%s: weak refresh touched stable ports: %+v", step.name, res)
 		}
 		l, itfs := live(t, repo, id)
-		if !step.check(l, itfs) || l.Continuity != "weak_consistent" || l.ObservedAt != step.obs.ObservedAt.UTC().Format(time.RFC3339Nano) {
+		if !step.check(l, itfs) || l.Continuity != "weak_consistent" || l.ObservedAt != timefmt.Format(step.obs.ObservedAt) {
 			t.Fatalf("%s: live view not updated: %+v %+v", step.name, l, itfs)
 		}
 		if got := stableState(t, repo, id); got != stable {
@@ -203,7 +203,7 @@ func TestLiveViewConcurrencyRestartAndWorkspaceIsolation(t *testing.T) {
 	}
 	wg.Wait()
 	l, itfs := live(t, repo, first.Decision.DeviceID)
-	if l.ObservedAt != testutil.Clock(20).Format(time.RFC3339Nano) || itfs["Gi1/0/1"].IfIndex != 20 {
+	if l.ObservedAt != timefmt.Format(testutil.Clock(20)) || itfs["Gi1/0/1"].IfIndex != 20 {
 		t.Fatalf("concurrent observations regressed the live view: %+v %+v", l, itfs)
 	}
 	s.Close()
@@ -217,7 +217,7 @@ func TestLiveViewConcurrencyRestartAndWorkspaceIsolation(t *testing.T) {
 		t.Fatal("live view lost across restart")
 	}
 	d, err := repo2.Device(ctx, "ws-b", other.Decision.DeviceID)
-	if err != nil || d.Live == nil || d.Live.ObservedAt != testutil.Clock(0).Format(time.RFC3339Nano) {
+	if err != nil || d.Live == nil || d.Live.ObservedAt != timefmt.Format(testutil.Clock(0)) {
 		t.Fatalf("other workspace affected: %+v %v", d.Live, err)
 	}
 	if _, err := repo2.Device(ctx, "ws-b", first.Decision.DeviceID); err == nil {

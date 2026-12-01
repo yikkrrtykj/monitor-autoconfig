@@ -19,6 +19,7 @@ import (
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
 )
 
@@ -147,7 +148,7 @@ func NewBuilder(store *storage.Store, maxAge time.Duration, now func() time.Time
 	return &Builder{store: store, maxAge: maxAge, now: now}
 }
 
-func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+func stamp(t time.Time) string { return timefmt.Format(t) }
 
 // Compute builds the body from the current state without storing it.
 func (b *Builder) Compute(ctx context.Context, wsID string) (Body, error) {
@@ -200,7 +201,7 @@ func (b *Builder) compute(ctx context.Context, wsID string, now time.Time) (Body
 				if collected.Valid {
 					c := collected.String
 					st.CollectedAt = &c
-					at, _ := time.Parse(time.RFC3339Nano, c)
+					at, _ := timefmt.Parse(c)
 					switch {
 					case status != "ok":
 						st.Freshness = "stale"
@@ -226,7 +227,7 @@ func (b *Builder) compute(ctx context.Context, wsID string, now time.Time) (Body
 }
 
 func (b *Builder) sampleFresh(sampled string, now time.Time) bool {
-	at, err := time.Parse(time.RFC3339Nano, sampled)
+	at, err := timefmt.Parse(sampled)
 	return err == nil && now.Sub(at) <= b.maxAge && !at.After(now.Add(b.maxAge))
 }
 

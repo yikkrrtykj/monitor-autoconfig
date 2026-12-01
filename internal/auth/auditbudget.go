@@ -190,7 +190,7 @@ func (s *Service) PruneAudit(ctx context.Context, maxRows int64, maxAge time.Dur
 		}
 		if maxAge > 0 {
 			var byAge sql.NullInt64
-			if err := tx.QueryRowContext(ctx, `SELECT max(seq) FROM audit_log WHERE at < ?`, stamp(s.now().Add(-maxAge))).Scan(&byAge); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT max(seq) FROM audit_log WHERE julianday(at) < julianday(?)`, stamp(s.now().Add(-maxAge))).Scan(&byAge); err != nil {
 				return err
 			}
 			if byAge.Valid && byAge.Int64 > through {

@@ -21,6 +21,7 @@ import (
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/flock"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
 )
 
 // BackupFormat identifies an instance-level SQLite backup. It is not a
@@ -161,7 +162,7 @@ func (s *Store) Backup(ctx context.Context, root string, signer Signer, now time
 	err = s.Write(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO backups (id, path, created_at, schema_version, db_sha256, key_id, verified_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?)`, id, dir, manifest.CreatedAt, schema, manifest.DBSHA256, keyID,
-			time.Now().UTC().Format(time.RFC3339Nano))
+			timefmt.Format(time.Now()))
 		return err
 	})
 	if err != nil {
@@ -179,7 +180,7 @@ func writeBackupManifest(dir, id, plainSum string, plainBytes int64, schema int,
 		return BackupManifest{}, "", err
 	}
 	manifest := BackupManifest{Format: BackupFormat, FormatVersion: 1, Scope: "instance", ID: id,
-		CreatedAt: now.UTC().Format(time.RFC3339Nano), SchemaVersion: schema, DBFile: backupDBName,
+		CreatedAt: timefmt.Format(now), SchemaVersion: schema, DBFile: backupDBName,
 		DBSHA256: digest, DBBytes: size, PlainSHA256: plainSum, PlainBytes: plainBytes,
 		Encryption: encryptionScheme}
 	raw, keyID, mac, err := signManifest(&manifest, signer)

@@ -12,6 +12,7 @@ import (
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
 )
 
 // ConfigSchemaVersion is the Workspace configuration body version.
@@ -81,7 +82,7 @@ type Service struct{ store *storage.Store }
 // New returns a Workspace service.
 func New(store *storage.Store) *Service { return &Service{store: store} }
 
-func ts(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+func ts(t time.Time) string { return timefmt.Format(t) }
 
 // Create makes a Workspace with an initial configuration revision.
 func (s *Service) Create(ctx context.Context, id, name string, settings Settings, source, actor string, now time.Time) (Workspace, error) {

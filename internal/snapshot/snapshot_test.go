@@ -10,6 +10,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/testutil"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
 )
 
 var ctx = context.Background()
@@ -176,7 +177,7 @@ func TestFailedRunNeverOverwritesLastKnownStates(t *testing.T) {
 		f.devices["core"]).Scan(&state, &sampled); err != nil {
 		t.Fatal(err)
 	}
-	if state != "up" || sampled != at.UTC().Format(time.RFC3339Nano) {
+	if state != "up" || sampled != timefmt.Format(at) {
 		t.Fatalf("failed run overwrote the last known state: %s at %s", state, sampled)
 	}
 }

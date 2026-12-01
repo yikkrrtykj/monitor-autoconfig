@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
 )
 
 // DefaultRetention bounds persisted snapshot versions per Workspace.
@@ -108,7 +109,7 @@ func (h *Hub) Get(ws string) (*Snapshot, error) {
 		return nil, ErrNotReady
 	}
 	now := h.now()
-	expires, err := time.Parse(time.RFC3339Nano, snap.ExpiresAt)
+	expires, err := timefmt.Parse(snap.ExpiresAt)
 	expired := err != nil || !now.Before(expires)
 	since := s.failingSince.Load()
 	if !expired && since == nil {

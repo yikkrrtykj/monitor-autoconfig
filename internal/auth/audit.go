@@ -12,6 +12,7 @@ import (
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/logging"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
 )
 
 // GenesisHash anchors the audit hash chain.
@@ -74,7 +75,7 @@ func appendAudit(ctx context.Context, tx *sql.Tx, now time.Time, actor, ws, acti
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	e := AuditEntry{At: now.UTC().Format(time.RFC3339Nano), Actor: actor, Workspace: ws, Action: action, Object: object, Result: result}
+	e := AuditEntry{At: timefmt.Format(now), Actor: actor, Workspace: ws, Action: action, Object: object, Result: result}
 	hash := entryHash(prev, e, string(raw))
 	var wsValue any
 	if ws != "" {

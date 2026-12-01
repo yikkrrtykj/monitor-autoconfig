@@ -19,6 +19,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/identity"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
 )
 
 // Limits (DATA-MODEL "待确认身份", "观测记录").
@@ -53,10 +54,10 @@ func (r *Repository) WithClock(now func() time.Time) *Repository {
 	return &Repository{store: r.store, now: now}
 }
 
-func ts(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+func ts(t time.Time) string { return timefmt.Format(t) }
 
 func parseTS(v string) time.Time {
-	t, _ := time.Parse(time.RFC3339Nano, v)
+	t, _ := timefmt.Parse(v)
 	return t
 }
 

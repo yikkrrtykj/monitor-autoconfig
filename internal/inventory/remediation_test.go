@@ -12,6 +12,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/testutil"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
 )
 
 // Synthetic verification only: no real-device fixtures exist for these
@@ -236,7 +237,7 @@ func TestProvisionalContinuityRefreshesWithoutChangingIdentity(t *testing.T) {
 		t.Fatalf("identical weak evidence must refresh the live view only: %+v", second)
 	}
 	d := device(t, repo, "ws-a", id)
-	if d.IdentityState != "provisional" || d.LastSeenAt == nil || *d.LastSeenAt != testutil.Clock(5).Format(time.RFC3339Nano) {
+	if d.IdentityState != "provisional" || d.LastSeenAt == nil || *d.LastSeenAt != timefmt.Format(testutil.Clock(5)) {
 		t.Fatalf("refresh must advance last_seen and keep provisional: %+v", d)
 	}
 	// R-03: the new interface is visible in the live view, not in the
@@ -266,7 +267,7 @@ func TestProvisionalContinuityRefreshesWithoutChangingIdentity(t *testing.T) {
 	if ports, _ := allPorts(t, repo, "ws-a", id); len(ports) != 1 || ports[0].State != "present" {
 		t.Fatalf("late observation changed ports: %+v", ports)
 	}
-	if d := device(t, repo, "ws-a", id); d.Live.ObservedAt != testutil.Clock(5).Format(time.RFC3339Nano) {
+	if d := device(t, repo, "ws-a", id); d.Live.ObservedAt != timefmt.Format(testutil.Clock(5)) {
 		t.Fatalf("late observation rolled the live view back: %+v", d.Live)
 	}
 	// First strong evidence at the provisional address: review, no upgrade.
@@ -330,7 +331,7 @@ func TestConcurrentProvisionalObservationsDoNotRegress(t *testing.T) {
 	}
 	wg.Wait()
 	d := device(t, repo, "ws-a", first.Decision.DeviceID)
-	if d.LastSeenAt == nil || *d.LastSeenAt != testutil.Clock(30).Format(time.RFC3339Nano) || d.IdentityState != "provisional" {
+	if d.LastSeenAt == nil || *d.LastSeenAt != timefmt.Format(testutil.Clock(30)) || d.IdentityState != "provisional" {
 		t.Fatalf("last_seen regressed or identity changed: %+v", d)
 	}
 }

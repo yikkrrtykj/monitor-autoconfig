@@ -16,6 +16,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/testutil"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
 )
 
 var ctx = context.Background()
@@ -211,7 +212,7 @@ func TestReplacementAtReusedAddressDoesNotInheritHistory(t *testing.T) {
 	if oldPort.ID == newPort.ID {
 		t.Fatal("replacement inherited the old device's port identity")
 	}
-	if len(newView.Addresses) != 1 || newView.Addresses[0].From != testutil.Clock(30).Format(time.RFC3339Nano) {
+	if len(newView.Addresses) != 1 || newView.Addresses[0].From != timefmt.Format(testutil.Clock(30)) {
 		t.Fatalf("new device must not inherit address history: %+v", newView.Addresses)
 	}
 }
