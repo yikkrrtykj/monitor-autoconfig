@@ -49,7 +49,7 @@ func TestBackupResourceProfile(t *testing.T) {
 			}
 		}()
 		start := time.Now()
-		_, _, err := s.Backup(context.Background(), filepath.Join(dir, "backups"), keys, time.Now())
+		_, backupDir, err := s.Backup(context.Background(), filepath.Join(dir, "backups"), keys, time.Now())
 		elapsed := time.Since(start)
 		close(stop)
 		<-done
@@ -60,6 +60,18 @@ func TestBackupResourceProfile(t *testing.T) {
 		}
 		t.Logf("db=%.1f MiB limit=%d MiB peak_rss=%.1f MiB peak_heap=%.1f MiB rss/db=%.2f duration=%v result=%s",
 			float64(size)/(1<<20), limit>>20, float64(hwm)/(1<<20), float64(peakHeap)/(1<<20), float64(hwm)/float64(size), elapsed.Round(time.Millisecond), outcome)
+		modes := []string{"stream", "deep"}
+		if m := os.Getenv("MONITOR_V2_VERIFY_MODES"); m != "" {
+			modes = strings.Split(m, ",")
+		}
+		for _, mode := range modes {
+			runtime.GC()
+			resetPeakRSS(t)
+			start := time.Now()
+			_, how, verr := VerifyBackupMode(context.Background(), backupDir, keys, limit, "", mode)
+			t.Logf("  verify %-6s db=%.1f MiB peak_rss=%.1f MiB duration=%v verification=%s err=%v",
+				mode, float64(size)/(1<<20), float64(peakRSS(t))/(1<<20), time.Since(start).Round(time.Millisecond), how, verr)
+		}
 		s.Close()
 	}
 }

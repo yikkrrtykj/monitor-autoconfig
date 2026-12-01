@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -239,5 +240,147 @@ func TestBackupRefusesASnapshotThatFailsVerification(t *testing.T) {
 	}
 	if got := backupEntries(t, filepath.Join(dir, "backups")); len(got) != 0 {
 		t.Fatalf("refused backup left %v", got)
+	}
+}
+
+const restoreChildEnv = "MONITOR_V2_RESTORE_PAUSE_CHILD"
+
+// TestRestorePauseChild is a helper process: it restores a backup and
+// pauses after the plaintext temporary is written until a release file
+// appears.
+func TestRestorePauseChild(t *testing.T) {
+	spec := os.Getenv(restoreChildEnv)
+	if spec == "" {
+		t.Skip("helper process for TestRestoreResidueIsCleanedOnlyWhenAbandoned")
+	}
+	parts := strings.Split(spec, "|")
+	backupDir, target, keyDir, ready, release := parts[0], parts[1], parts[2], parts[3], parts[4]
+	keys := keyring(t, keyDir)
+	restoreTestHook = func(stage string) {
+		os.WriteFile(ready, nil, 0o600)
+		for {
+			if _, err := os.Stat(release); err == nil {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, ""); err != nil {
+		os.WriteFile(ready+".err", []byte(err.Error()), 0o600)
+		os.Exit(4)
+	}
+	os.Exit(0)
+}
+
+func residue(t *testing.T, target string) []string {
+	t.Helper()
+	matches, _ := filepath.Glob(target + restoringInfix + "*")
+	return matches
+}
+
+// A restore killed after writing its plaintext temporary leaves it next to
+// the target; it is removed by the next restore (or cleanup) only once no
+// process holds it. A running restore's temporary is never removed, and of
+// two concurrent restores to one target exactly one wins; the other fails
+// without overwriting.
+func TestRestoreResidueIsCleanedOnlyWhenAbandoned(t *testing.T) {
+	dir := t.TempDir()
+	keyDir := filepath.Join(dir, "keys")
+	keys := keyring(t, keyDir)
+	s := openStore(t, filepath.Join(dir, "live.db"), Options{})
+	seedMarker(t, s, 50)
+	_, backupDir, err := s.Backup(context.Background(), filepath.Join(dir, "backups"), keys, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "restore", "monitor.db")
+	start := func(tag string) (*exec.Cmd, string, string) {
+		ready, release := filepath.Join(dir, tag+".ready"), filepath.Join(dir, tag+".release")
+		cmd := exec.Command(os.Args[0], "-test.run", "^TestRestorePauseChild$", "-test.timeout", "2m")
+		cmd.Env = append(os.Environ(), restoreChildEnv+"="+strings.Join([]string{backupDir, target, keyDir, ready, release}, "|"))
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		waitFile(t, ready)
+		return cmd, ready, release
+	}
+	// 1. A running restore: its temporary is not touched by cleanup.
+	child, ready, release := start("live")
+	live := residue(t, target)
+	if len(live) != 1 {
+		t.Fatalf("expected one temporary, got %v", live)
+	}
+	if removed, err := CleanupRestoreResidue(target); err != nil || len(removed) != 0 || len(residue(t, target)) != 1 {
+		t.Fatalf("cleanup removed a running restore's temporary: %v %v", removed, err)
+	}
+	// 2. A concurrent restore to the same target wins; the paused one then
+	// fails at the link step without overwriting.
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, ""); err != nil {
+		t.Fatalf("concurrent restore: %v", err)
+	}
+	restored, _ := os.ReadFile(target)
+	os.WriteFile(release, nil, 0o600)
+	if err := child.Wait(); err == nil {
+		t.Fatal("the second restore to one target must fail")
+	}
+	if msg, _ := os.ReadFile(ready + ".err"); !strings.Contains(string(msg), "appeared") {
+		t.Fatalf("expected a target-appeared refusal, got %q", msg)
+	}
+	if now, _ := os.ReadFile(target); !bytes.Equal(now, restored) {
+		t.Fatal("the losing restore overwrote the target")
+	}
+	if left := residue(t, target); len(left) != 0 {
+		t.Fatalf("temporaries left after both finished: %v", left)
+	}
+	// 3. A killed restore leaves plaintext; cleanup removes it.
+	os.Remove(target)
+	child, _, _ = start("killed")
+	child.Process.Kill()
+	child.Wait()
+	if left := residue(t, target); len(left) != 1 {
+		t.Fatalf("killed restore should leave its temporary: %v", left)
+	}
+	if found := scanPlaintext(t, filepath.Dir(target)); len(found) == 0 {
+		t.Fatal("test precondition: the killed restore's temporary holds plaintext")
+	}
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, ""); err != nil {
+		t.Fatalf("restore after a killed one: %v", err)
+	}
+	if left := residue(t, target); len(left) != 0 {
+		t.Fatalf("abandoned temporary not cleaned: %v", left)
+	}
+}
+
+// Streaming and deep verification are distinct; auto picks deep only when
+// the backup fits backup_max_bytes.
+func TestVerifyModes(t *testing.T) {
+	dir := t.TempDir()
+	keys := keyring(t, filepath.Join(dir, "keys"))
+	s := openStore(t, filepath.Join(dir, "live.db"), Options{})
+	seedMarker(t, s, 300)
+	_, backupDir, err := s.Backup(context.Background(), filepath.Join(dir, "backups"), keys, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		mode string
+		max  int64
+		want string
+	}{{"auto", 256 << 20, VerifyDeep}, {"auto", 4 << 10, VerifyStreaming}, {"stream", 256 << 20, VerifyStreaming}, {"deep", 256 << 20, VerifyDeep}} {
+		_, how, err := VerifyBackupMode(context.Background(), backupDir, keys, c.max, "", c.mode)
+		if err != nil || how != c.want {
+			t.Fatalf("mode %s max %d: %s %v", c.mode, c.max, how, err)
+		}
+	}
+	if _, _, err := VerifyBackupMode(context.Background(), backupDir, keys, 4<<10, "", "deep"); !apperr.Is(err, apperr.CodeUnavailable) {
+		t.Fatalf("deep above the bound must be refused: %v", err)
+	}
+	// Streaming verification still detects tampering.
+	enc := filepath.Join(backupDir, backupDBName)
+	raw, _ := os.ReadFile(enc)
+	raw[len(raw)/2] ^= 1
+	os.WriteFile(enc, raw, 0o600)
+	if _, _, err := VerifyBackupMode(context.Background(), backupDir, keys, 4<<10, "", "stream"); !apperr.Is(err, apperr.CodeIntegrity) {
+		t.Fatalf("streaming verification must detect tampering: %v", err)
 	}
 }

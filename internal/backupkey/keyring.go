@@ -64,6 +64,23 @@ func Open(dir, active string, revoked []string) (*Keyring, error) {
 	return k, nil
 }
 
+// OpenExisting opens an existing key directory for verification only
+// (disaster recovery, R-07): it never creates the directory or a key, and
+// cannot sign. The same directory and key file checks as Open apply.
+func OpenExisting(dir string, revoked []string) (*Keyring, error) {
+	if !filepath.IsAbs(dir) {
+		return nil, errors.New("key directory must be absolute")
+	}
+	if err := checkPrivateDir(dir); err != nil {
+		return nil, fmt.Errorf("backup key directory unavailable: %w", err)
+	}
+	k := &Keyring{dir: dir, revoked: map[string]bool{}}
+	for _, kid := range revoked {
+		k.revoked[kid] = true
+	}
+	return k, nil
+}
+
 // ActiveID returns the signing key id.
 func (k *Keyring) ActiveID() string { return k.active }
 
@@ -116,6 +133,9 @@ func (k *Keyring) load(kid string) ([]byte, error) {
 
 // Sign returns the active key id and the hex HMAC of data.
 func (k *Keyring) Sign(data []byte) (string, string, error) {
+	if k.active == "" {
+		return "", "", errors.New("verification-only keyring cannot sign")
+	}
 	secret, err := k.load(k.active)
 	if err != nil {
 		return "", "", err

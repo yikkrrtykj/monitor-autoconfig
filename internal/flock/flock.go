@@ -66,3 +66,8 @@ func (l *Lock) Release() {
 	_ = l.file.Close()
 	l.file = nil
 }
+
+// TryLockFile takes an exclusive lock on an already open file without
+// waiting; ErrBusy means another process holds it. The lock lasts until
+// the file is closed or the process exits.
+func TryLockFile(f *os.File) error { return tryLock(f, true) }

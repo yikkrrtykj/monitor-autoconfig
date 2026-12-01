@@ -527,21 +527,33 @@ func RestoreIsolated(ctx context.Context, dir, target string, signer Signer, max
 	// hard-link it to the target: the link fails if the target appeared
 	// meanwhile, so a concurrent restore can never overwrite another one.
 	// Memory use is one chunk, whatever the database size.
+	// Plaintext left by a restore that was killed is removed first; a
+	// temporary still locked by a running restore is left alone.
+	if _, err := CleanupRestoreResidue(target); err != nil {
+		return BackupManifest{}, err
+	}
 	suffix := make([]byte, 8)
 	if _, err := rand.Read(suffix); err != nil {
 		return BackupManifest{}, err
 	}
-	temp := target + ".restoring-" + hex.EncodeToString(suffix)
+	temp := target + restoringInfix + hex.EncodeToString(suffix)
 	file, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return BackupManifest{}, err
 	}
 	defer os.Remove(temp)
+	// The temporary is locked while it exists, so a concurrent cleanup can
+	// tell a live restore from a killed one.
+	if err := flock.TryLockFile(file); err != nil {
+		file.Close()
+		return BackupManifest{}, fmt.Errorf("lock restore temporary: %w", err)
+	}
 	buffered := bufio.NewWriterSize(file, 1<<20)
 	if err := decryptTo(dir, m, key, func(p []byte) error { _, err := buffered.Write(p); return err }); err != nil {
 		file.Close()
 		return BackupManifest{}, err
 	}
+
 	if err := buffered.Flush(); err != nil {
 		file.Close()
 		return BackupManifest{}, err
@@ -550,9 +562,11 @@ func RestoreIsolated(ctx context.Context, dir, target string, signer Signer, max
 		file.Close()
 		return BackupManifest{}, err
 	}
-	if err := file.Close(); err != nil {
-		return BackupManifest{}, err
+	if restoreTestHook != nil {
+		restoreTestHook("written")
 	}
+	// Keep the locked descriptor open until the temporary is gone.
+	defer file.Close()
 	schema, err := checkDatabaseFile(ctx, temp)
 	if err != nil {
 		return BackupManifest{}, apperr.Wrap(apperr.CodeIntegrity, "restored database failed verification", err)
@@ -807,6 +821,100 @@ func syncDir(path string) error {
 	}
 	defer dir.Close()
 	return dir.Sync()
+}
+
+const restoringInfix = ".restoring-"
+
+// restoreTestHook, when set by tests, is called with "written" after the
+// plaintext temporary is complete and before it is checked and linked.
+var restoreTestHook func(stage string)
+
+// CleanupRestoreResidue removes plaintext temporaries of killed restores
+// next to target (<target>.restoring-*). A temporary is removed only if
+// its lock can be taken, i.e. no running restore holds it; symlinks and
+// non-regular files are never followed. It returns the removed paths.
+func CleanupRestoreResidue(target string) ([]string, error) {
+	dir, base := filepath.Dir(target), filepath.Base(target)+restoringInfix
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var removed []string
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), base) {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		if !entry.Type().IsRegular() {
+			if err := os.Remove(path); err != nil {
+				return removed, err
+			}
+			removed = append(removed, path)
+			continue
+		}
+		f, err := os.OpenFile(path, os.O_RDWR|syscallNoFollow, 0)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return removed, err
+		}
+		if err := flock.TryLockFile(f); err != nil {
+			f.Close()
+			if errors.Is(err, flock.ErrBusy) {
+				continue // a running restore
+			}
+			return removed, err
+		}
+		err = os.Remove(path)
+		f.Close()
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return removed, err
+		}
+		removed = append(removed, path)
+	}
+	return removed, nil
+}
+
+// Verification modes of backup-verify (R-07 / F-04).
+const (
+	VerifyStreaming = "streaming_authenticated" // every chunk authenticated, plaintext hash and length match the authenticated manifest; constant memory
+	VerifyDeep      = "deep_sqlite"             // additionally integrity, foreign key and schema checks on an in-memory copy; about 2x the database in memory
+)
+
+// VerifyBackupMode verifies dir. mode is "stream", "deep" or "auto" (deep
+// when the backup fits backup_max_bytes, otherwise streaming). It returns
+// the verification actually performed.
+func VerifyBackupMode(ctx context.Context, dir string, signer Signer, maxBytes int64, lockRoot, mode string) (BackupManifest, string, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxBackupBytes
+	}
+	if lockRoot != "" {
+		lock, err := lockBackupRoot(ctx, lockRoot, BackupLockWait)
+		if err != nil {
+			return BackupManifest{}, "", err
+		}
+		defer lock.Release()
+	}
+	switch mode {
+	case "stream":
+		m, err := verifyStreaming(dir, signer)
+		return m, VerifyStreaming, err
+	case "deep":
+		m, err := verifyLocked(ctx, dir, signer, maxBytes)
+		return m, VerifyDeep, err
+	case "auto", "":
+		m, err := verifyStreaming(dir, signer)
+		if err != nil || m.PlainBytes > maxBytes {
+			return m, VerifyStreaming, err
+		}
+		m, err = verifyLocked(ctx, dir, signer, maxBytes)
+		return m, VerifyDeep, err
+	}
+	return BackupManifest{}, "", apperr.New(apperr.CodeBadRequest, "verify mode must be auto, stream or deep")
 }
 
 // checkDatabaseFile runs integrity, foreign key and schema checks on a

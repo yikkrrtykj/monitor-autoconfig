@@ -237,6 +237,9 @@ func (c Config) DatabasePath() string { return filepath.Join(c.DataDir, "monitor
 // KeyDir holds backup authentication keys, separate from the database.
 func (c Config) KeyDir() string { return filepath.Join(c.DataDir, "keys") }
 
+// RecoveryDir holds the recovery log (independent of the database).
+func (c Config) RecoveryDir() string { return filepath.Join(c.DataDir, "recovery") }
+
 // BackupDir holds verified backups.
 func (c Config) BackupDir() string { return filepath.Join(c.DataDir, "backups") }
 

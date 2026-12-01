@@ -21,7 +21,6 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/auth"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/config"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/logging"
-	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/v1import"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
 )
@@ -74,6 +73,7 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 	fixture := fs.String("file", "", "fixture JSON")
 	dir := fs.String("dir", "", "backup directory")
 	target := fs.String("target", "", "restore target database path (must not exist)")
+	verifyMode := fs.String("mode", "auto", "backup-verify: auto, stream or deep")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -89,36 +89,9 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 		fmt.Fprintln(stderr, usage)
 		return fmt.Errorf("unknown command %q", command)
 	}
-	switch command {
-	case "backup-verify", "backup-restore":
-		a, err := app.Open(ctx, cfg, logger, mode)
-		if err != nil {
-			return err
-		}
-		defer a.Close()
-		if *dir == "" {
-			return errors.New("-dir is required")
-		}
-		var manifest storage.BackupManifest
-		if command == "backup-verify" {
-			manifest, err = storage.VerifyBackup(ctx, *dir, a.Keys, a.Store.MaxBackupBytes(), cfg.BackupDir())
-		} else {
-			if *target == "" {
-				return errors.New("-target is required")
-			}
-			manifest, err = storage.RestoreIsolated(ctx, *dir, *target, a.Keys, a.Store.MaxBackupBytes(), cfg.BackupDir())
-		}
-		outcome := "success"
-		if err != nil {
-			outcome = "failure"
-		}
-		_ = a.Auth.Audit(ctx, "cli", "", "instance."+strings.TrimPrefix(command, "backup-"), *dir, outcome, map[string]any{"target": *target})
-		if err != nil {
-			return err
-		}
-		return json.NewEncoder(stdout).Encode(manifest)
+	if command == "backup-verify" || command == "backup-restore" {
+		return recoverCommand(ctx, command, cfg, logger, *dir, *target, *verifyMode, stdout)
 	}
-
 	a, err := app.Open(ctx, cfg, logger, mode)
 	if err != nil {
 		return err
@@ -216,8 +189,10 @@ var commandModes = map[string]app.Mode{
 	"import-v1":        app.ModeOnline,
 	"load-fixture":     app.ModeOnline,
 	"backup-create":    app.ModeOnline,
-	"backup-verify":    app.ModeOnline,
-	"backup-restore":   app.ModeOnline,
+	// Recovery commands do not open the active database at all (R-07);
+	// they are listed only so that the command is known.
+	"backup-verify":  0,
+	"backup-restore": 0,
 }
 
 func readBounded(path string) ([]byte, error) {

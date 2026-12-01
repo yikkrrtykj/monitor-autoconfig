@@ -133,6 +133,13 @@ jobs:
           grep -F '"msg":"shutting down"' "$work/serve.log"
           if grep -F "$password" "$work/serve.log"; then echo 'password in log'; exit 1; fi
           "$bin" backup-create -config "$work/config.json" | grep -F '"scope":"instance"'
+          # Disaster recovery without an active database (R-07).
+          rm -f "$work/data/monitor.db" "$work/data/monitor.db-wal" "$work/data/monitor.db-shm"
+          backup=$(ls "$work/data/backups" | head -1)
+          "$bin" backup-verify -config "$work/config.json" -dir "$work/data/backups/$backup" | grep -F '"verification":"deep_sqlite"'
+          "$bin" backup-restore -config "$work/config.json" -dir "$work/data/backups/$backup" -target "$work/restored.db" | grep -F '"target"'
+          test ! -e "$work/data/monitor.db"
+          test "$(grep -c '"outcome":"success"' "$work/data/recovery/recovery.log")" = 2
           rm -rf "$work"
       - name: Real ENOSPC on a private 4 MiB tmpfs (amd64)
         if: matrix.arch == 'amd64'
