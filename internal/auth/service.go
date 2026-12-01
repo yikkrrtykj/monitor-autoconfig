@@ -298,6 +298,7 @@ func (s *Service) Authenticate(ctx context.Context, token string) (Principal, er
 		return Principal{}, apperr.New(apperr.CodeUnauthenticated, "authentication required")
 	}
 	hash := TokenHash(token)
+	s.store.Note("auth.session_read")
 	var principalID, lastSeen, idle, expires string
 	var revoked sql.NullString
 	var disabled int
@@ -319,6 +320,7 @@ func (s *Service) Authenticate(ctx context.Context, token string) (Principal, er
 		if nextIdle.After(parse(expires)) {
 			nextIdle = parse(expires)
 		}
+		s.store.Note("auth.session_touch_write")
 		if err := s.store.Write(ctx, func(tx *sql.Tx) error {
 			_, err := tx.ExecContext(ctx, `UPDATE sessions SET last_seen_at=?, idle_expires_at=? WHERE id_hash=? AND revoked_at IS NULL`,
 				stamp(now), stamp(nextIdle), hash)

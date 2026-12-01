@@ -255,3 +255,54 @@ func TestHostAllowlistAndSnapshotNotReady(t *testing.T) {
 		}
 	}
 }
+
+// R-04: the read path of snapshot and bigscreen, broken down by component.
+// Snapshot content comes from the hub's memory (no snapshot query, no
+// snapshot write, no new version); each request still authenticates
+// (session + principal, so revocation is immediate) and checks the
+// Workspace once; session activity is written at most once a minute;
+// nothing is audited for successful reads.
+func TestSnapshotReadPathQueriesAndWritesByComponent(t *testing.T) {
+	e := setup(t)
+	viewer := e.login("viewer")
+	op := e.login("oper")
+	cred := data(op.do("POST", "/api/v2/workspaces/demo/kiosk-credentials", map[string]int{"ttl_seconds": 600}, 201, "X-CSRF-Token", op.csrf))
+	tv := &client{env: e}
+	tv.do("POST", "/api/v2/auth/kiosk", map[string]string{"token": cred["token"].(string)}, 200)
+	viewer.do("GET", "/api/v2/workspaces/demo/snapshot", nil, 200) // first touch settles session activity
+
+	auditRows := func() (n int) {
+		e.store.Reader().QueryRow(`SELECT count(*) FROM audit_log`).Scan(&n)
+		return n
+	}
+	snapshotRows := func() (n int) {
+		e.store.Reader().QueryRow(`SELECT count(*) FROM snapshots`).Scan(&n)
+		return n
+	}
+	before, writesBefore := e.store.OpCounts(), func() int64 { c, _ := e.store.WriteCounts(); return c }()
+	audit0, snaps0 := auditRows(), snapshotRows()
+	const n = 50
+	for i := 0; i < n; i++ {
+		viewer.do("GET", "/api/v2/workspaces/demo/snapshot", nil, 200)
+		tv.do("GET", "/api/v2/workspaces/demo/projections/bigscreen", nil, 200)
+	}
+	after := e.store.OpCounts()
+	delta := func(k string) int64 { return after[k] - before[k] }
+	writesAfter, _ := e.store.WriteCounts()
+	report := map[string]int64{
+		"snapshot.compute_read": delta("snapshot.compute_read"), "snapshot.persist_write": delta("snapshot.persist_write"),
+		"auth.session_read": delta("auth.session_read"), "auth.session_touch_write": delta("auth.session_touch_write"),
+		"workspace.read": delta("workspace.read"), "write_tx": writesAfter - writesBefore,
+		"audit_rows": int64(auditRows() - audit0), "snapshot_rows": int64(snapshotRows() - snaps0),
+	}
+	t.Logf("%d snapshot + %d bigscreen GETs: %v", n, n, report)
+	if report["snapshot.compute_read"] != 0 || report["snapshot.persist_write"] != 0 || report["snapshot_rows"] != 0 {
+		t.Fatalf("GET must not compute or persist snapshots: %v", report)
+	}
+	if report["auth.session_read"] != 2*n || report["workspace.read"] != 2*n {
+		t.Fatalf("exactly one session read and one Workspace check per request expected: %v", report)
+	}
+	if report["auth.session_touch_write"] > 2 || report["write_tx"] != report["auth.session_touch_write"] || report["audit_rows"] != 0 {
+		t.Fatalf("the only writes allowed are bounded session activity updates: %v", report)
+	}
+}

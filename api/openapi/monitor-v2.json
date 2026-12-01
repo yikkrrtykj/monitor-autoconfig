@@ -2502,6 +2502,34 @@
           "restored": {
             "type": "boolean",
             "description": "True while serving the last persisted version after a restart, before the first refresh."
+          },
+          "workspace_name": {
+            "type": "string"
+          },
+          "freshness": {
+            "type": "string",
+            "enum": [
+              "fresh",
+              "stale"
+            ],
+            "description": "Publication freshness at read time: stale once expires_at has passed without a successful re-check."
+          },
+          "last_known_network_health": {
+            "type": "string",
+            "enum": [
+              "normal",
+              "degraded",
+              "critical",
+              "unknown"
+            ],
+            "description": "Present only when stale: the last computed network_health (network_health is then unknown)."
+          },
+          "refresh_failed": {
+            "type": "boolean",
+            "description": "The latest refresh attempt failed; the content is the last successful one."
+          },
+          "refresh_failing_since": {
+            "type": "string"
           }
         },
         "required": [
@@ -2519,7 +2547,9 @@
           "stage_layout",
           "stage_groups",
           "checked_at",
-          "state_revision"
+          "state_revision",
+          "freshness",
+          "workspace_name"
         ],
         "additionalProperties": false,
         "description": ""
@@ -2571,6 +2601,24 @@
                 "type": "integer"
               }
             }
+          },
+          "freshness": {
+            "type": "string",
+            "enum": [
+              "fresh",
+              "stale"
+            ],
+            "description": "Publication freshness at read time: stale once expires_at has passed without a successful re-check."
+          },
+          "last_known_network_health": {
+            "type": "string",
+            "enum": [
+              "normal",
+              "degraded",
+              "critical",
+              "unknown"
+            ],
+            "description": "Present only when stale: the last computed network_health (network_health is then unknown)."
           }
         },
         "required": [
@@ -2586,7 +2634,8 @@
           "infra_unknown",
           "players_online",
           "stage_layout",
-          "stage_groups"
+          "stage_groups",
+          "freshness"
         ],
         "additionalProperties": false
       },

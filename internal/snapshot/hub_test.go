@@ -254,8 +254,11 @@ func TestPersistFailureKeepsPreviousSnapshotPublished(t *testing.T) {
 		t.Fatal("persist failure must be reported")
 	}
 	current, _ := hub.Get("ws-a")
-	if current != good {
+	if current.Version != good.Version || current.NetworkHealth != good.NetworkHealth || current.GeneratedAt != good.GeneratedAt {
 		t.Fatal("an unpersisted version was published")
+	}
+	if !current.RefreshFailed || current.RefreshFailingSince == "" || current.Freshness != "fresh" {
+		t.Fatalf("a failing refresh must be visible while the last snapshot is still valid: %+v", current)
 	}
 	if st := hub.Statuses()["ws-a"]; st.LastError == "" || st.Version != good.Version {
 		t.Fatalf("status must expose the failure: %+v", st)
@@ -266,6 +269,9 @@ func TestPersistFailureKeepsPreviousSnapshotPublished(t *testing.T) {
 	}
 	if st := hub.Statuses()["ws-a"]; st.LastError != "" || st.Version != good.Version+1 {
 		t.Fatalf("after recovery: %+v", st)
+	}
+	if recovered, _ := hub.Get("ws-a"); recovered.RefreshFailed || recovered.RefreshFailingSince != "" {
+		t.Fatalf("failure flags must clear after recovery: %+v", recovered)
 	}
 }
 

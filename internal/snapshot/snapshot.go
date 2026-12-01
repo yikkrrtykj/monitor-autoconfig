@@ -87,6 +87,7 @@ type Modules struct {
 type Body struct {
 	Schema        int      `json:"schema"`
 	WorkspaceID   string   `json:"workspace_id"`
+	WorkspaceName string   `json:"workspace_name"`
 	NetworkHealth string   `json:"network_health"`
 	Coverage      Coverage `json:"coverage"`
 	Infra         Infra    `json:"infra"`
@@ -117,6 +118,16 @@ type Snapshot struct {
 	ExpiresAt     string `json:"expires_at"`
 	StateRevision int64  `json:"state_revision"`
 	Restored      bool   `json:"restored,omitempty"`
+	// Freshness of the publication itself (R-05): "fresh" until ExpiresAt,
+	// then "stale". A stale snapshot reports network_health "unknown" (a
+	// monitoring-system condition, not a network fault) and keeps the last
+	// computed value in last_known_network_health for diagnosis.
+	Freshness              string `json:"freshness"`
+	LastKnownNetworkHealth string `json:"last_known_network_health,omitempty"`
+	// RefreshFailed is set while the latest refresh attempt failed (the
+	// published content is the last successful one).
+	RefreshFailed       bool   `json:"refresh_failed,omitempty"`
+	RefreshFailingSince string `json:"refresh_failing_since,omitempty"`
 	Body
 	contentHash string
 }
@@ -148,6 +159,7 @@ func (b *Builder) Compute(ctx context.Context, wsID string) (Body, error) {
 // active configuration, in one read transaction so the body is a consistent
 // view of exactly that revision.
 func (b *Builder) compute(ctx context.Context, wsID string, now time.Time) (Body, int64, error) {
+	b.store.Note("snapshot.compute_read")
 	var body Body
 	var revision int64
 	err := b.store.Read(ctx, func(tx *sql.Tx) error {
@@ -155,9 +167,9 @@ func (b *Builder) compute(ctx context.Context, wsID string, now time.Time) (Body
 		if err != nil {
 			return err
 		}
-		var raw string
-		err = tx.QueryRowContext(ctx, `SELECT c.body FROM workspace_config c JOIN workspaces w
-			ON w.id=c.workspace_id AND w.config_revision=c.revision WHERE w.id=?`, wsID).Scan(&raw)
+		var raw, name string
+		err = tx.QueryRowContext(ctx, `SELECT c.body, w.name FROM workspace_config c JOIN workspaces w
+			ON w.id=c.workspace_id AND w.config_revision=c.revision WHERE w.id=?`, wsID).Scan(&raw, &name)
 		if errors.Is(err, sql.ErrNoRows) {
 			return apperr.New(apperr.CodeNotFound, "workspace not found")
 		}
@@ -168,7 +180,7 @@ func (b *Builder) compute(ctx context.Context, wsID string, now time.Time) (Body
 		if err := json.Unmarshal([]byte(raw), &settings); err != nil {
 			return apperr.Wrap(apperr.CodeIntegrity, "stored workspace configuration is invalid", err)
 		}
-		body = Body{Schema: Schema, WorkspaceID: wsID, StageLayout: settings.StageLayout, StageGroups: settings.StageGroups,
+		body = Body{Schema: Schema, WorkspaceID: wsID, WorkspaceName: name, StageLayout: settings.StageLayout, StageGroups: settings.StageGroups,
 			Modules: Modules{RemoteOB: settings.RemoteOB.Status(), BusinessVLAN: settings.BusinessVLAN.Status()}}
 		if body.StageGroups == nil {
 			body.StageGroups = [][]int{}

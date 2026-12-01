@@ -46,9 +46,23 @@ type Hub struct {
 }
 
 type slot struct {
-	gen     sync.Mutex
-	current atomic.Pointer[Snapshot]
-	lastErr atomic.Pointer[string]
+	gen          sync.Mutex
+	current      atomic.Pointer[Snapshot]
+	lastErr      atomic.Pointer[string]
+	failingSince atomic.Pointer[string]
+}
+
+func (s *slot) failed(msg string, now time.Time) {
+	s.lastErr.Store(&msg)
+	if s.failingSince.Load() == nil {
+		since := stamp(now)
+		s.failingSince.Store(&since)
+	}
+}
+
+func (s *slot) succeeded() {
+	s.lastErr.Store(nil)
+	s.failingSince.Store(nil)
 }
 
 // NewHub returns a hub. ttl bounds how long a published snapshot is valid
@@ -75,7 +89,13 @@ func (h *Hub) slot(ws string) *slot {
 // ErrNotReady is returned by Get before the first snapshot is published.
 var ErrNotReady = errors.New("snapshot not yet available")
 
-// Get returns the published snapshot. It never reads or writes the database.
+// Get returns the published snapshot, judged against the current time
+// (R-05). It never reads or writes the database. Past ExpiresAt the
+// snapshot is returned as stale: network_health becomes "unknown" and the
+// computed value moves to last_known_network_health, so an old "normal" is
+// never presented as current. While refreshes fail, refresh_failed and
+// refresh_failing_since are set. The published object itself is immutable;
+// a derived copy is returned only when one of these conditions applies.
 func (h *Hub) Get(ws string) (*Snapshot, error) {
 	h.mu.Lock()
 	s := h.slots[ws]
@@ -83,10 +103,27 @@ func (h *Hub) Get(ws string) (*Snapshot, error) {
 	if s == nil {
 		return nil, ErrNotReady
 	}
-	if snap := s.current.Load(); snap != nil {
+	snap := s.current.Load()
+	if snap == nil {
+		return nil, ErrNotReady
+	}
+	now := h.now()
+	expires, err := time.Parse(time.RFC3339Nano, snap.ExpiresAt)
+	expired := err != nil || !now.Before(expires)
+	since := s.failingSince.Load()
+	if !expired && since == nil {
 		return snap, nil
 	}
-	return nil, ErrNotReady
+	view := *snap
+	if since != nil {
+		view.RefreshFailed, view.RefreshFailingSince = true, *since
+	}
+	if expired {
+		view.Freshness = "stale"
+		view.LastKnownNetworkHealth = snap.NetworkHealth
+		view.NetworkHealth = "unknown"
+	}
+	return &view, nil
 }
 
 func hashBody(body Body) (string, []byte, error) {
@@ -107,8 +144,7 @@ func (h *Hub) Refresh(ctx context.Context, ws string) (bool, error) {
 	now := h.now().UTC()
 	body, revision, err := h.builder.compute(ctx, ws, now)
 	if err != nil {
-		msg := err.Error()
-		s.lastErr.Store(&msg)
+		s.failed(err.Error(), now)
 		return false, err
 	}
 	cur := s.current.Load()
@@ -123,12 +159,14 @@ func (h *Hub) Refresh(ctx context.Context, ws string) (bool, error) {
 	if cur != nil && hash == cur.contentHash {
 		recheck := *cur
 		recheck.CheckedAt, recheck.ExpiresAt, recheck.StateRevision, recheck.Restored = stamp(now), stamp(now.Add(h.ttl)), revision, false
+		recheck.Freshness = "fresh"
 		s.current.Store(&recheck)
-		s.lastErr.Store(nil)
+		s.succeeded()
 		return false, nil
 	}
 	snap := &Snapshot{GeneratedAt: stamp(now), CheckedAt: stamp(now), ExpiresAt: stamp(now.Add(h.ttl)),
-		StateRevision: revision, Body: body, contentHash: hash}
+		StateRevision: revision, Body: body, contentHash: hash, Freshness: "fresh"}
+	h.store.Note("snapshot.persist_write")
 	err = h.store.Write(ctx, func(tx *sql.Tx) error {
 		var last int
 		if err := tx.QueryRowContext(ctx, `SELECT ifnull(max(version), 0) FROM snapshots WHERE workspace_id=?`, ws).Scan(&last); err != nil {
@@ -147,12 +185,11 @@ func (h *Hub) Refresh(ctx context.Context, ws string) (bool, error) {
 		return err
 	})
 	if err != nil {
-		msg := "persist snapshot: " + err.Error()
-		s.lastErr.Store(&msg)
+		s.failed("persist snapshot: "+err.Error(), now)
 		return false, err
 	}
 	s.current.Store(snap)
-	s.lastErr.Store(nil)
+	s.succeeded()
 	return true, nil
 }
 
@@ -168,7 +205,7 @@ func (h *Hub) Restore(ctx context.Context) error {
 	}
 	defer rows.Close()
 	for rows.Next() {
-		snap := &Snapshot{Restored: true}
+		snap := &Snapshot{Restored: true, Freshness: "fresh"}
 		var ws, raw string
 		if err := rows.Scan(&ws, &snap.Version, &snap.GeneratedAt, &snap.ExpiresAt, &snap.contentHash, &raw, &snap.StateRevision); err != nil {
 			return err

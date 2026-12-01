@@ -128,6 +128,7 @@ func CreateTx(ctx context.Context, tx *sql.Tx, id, name string, settings Setting
 
 // Get returns one Workspace.
 func (s *Service) Get(ctx context.Context, id string) (Workspace, error) {
+	s.store.Note("workspace.read")
 	var w Workspace
 	err := s.store.Reader().QueryRowContext(ctx, `SELECT id, name, mode, status, config_revision, created_at FROM workspaces WHERE id=?`, id).
 		Scan(&w.ID, &w.Name, &w.Mode, &w.Status, &w.ConfigRevision, &w.CreatedAt)

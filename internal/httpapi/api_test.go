@@ -21,6 +21,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/httpapi"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/testutil"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
 )
@@ -226,6 +227,7 @@ type env struct {
 	routes []httpapi.Route
 	inv    *inventory.Repository
 	hub    *snapshot.Hub
+	store  *storage.Store
 }
 
 type client struct {
@@ -259,7 +261,7 @@ func setup(t *testing.T) *env {
 		Snapshots: a.Snapshots, Logger: logger, Ready: func(context.Context) map[string]string { return map[string]string{"storage": "ok"} }})
 	srv := httptest.NewServer(api.Handler())
 	t.Cleanup(srv.Close)
-	e := &env{t: t, spec: loadSpec(t), server: srv, auth: authService, routes: api.Routes(), inv: a.Inventory, hub: a.Snapshots}
+	e := &env{t: t, spec: loadSpec(t), server: srv, auth: authService, routes: api.Routes(), inv: a.Inventory, hub: a.Snapshots, store: store}
 	for _, u := range []struct {
 		name string
 		role auth.Role

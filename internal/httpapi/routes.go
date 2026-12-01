@@ -308,33 +308,35 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request, rc *requestCon
 // bigscreenProjection carries only fields safe for an audience-facing screen:
 // no addresses, device names, serials or per-target detail.
 type bigscreenProjection struct {
-	WorkspaceName string  `json:"workspace_name"`
-	Version       int     `json:"version"`
-	GeneratedAt   string  `json:"generated_at"`
-	ExpiresAt     string  `json:"expires_at"`
-	NetworkHealth string  `json:"network_health"`
-	Coverage      string  `json:"coverage"`
-	InfraTotal    int     `json:"infra_total"`
-	InfraUp       int     `json:"infra_up"`
-	InfraDown     int     `json:"infra_down"`
-	InfraUnknown  int     `json:"infra_unknown"`
-	PlayersOnline any     `json:"players_online"`
-	StageLayout   string  `json:"stage_layout"`
-	StageGroups   [][]int `json:"stage_groups"`
+	WorkspaceName          string  `json:"workspace_name"`
+	Version                int     `json:"version"`
+	GeneratedAt            string  `json:"generated_at"`
+	ExpiresAt              string  `json:"expires_at"`
+	Freshness              string  `json:"freshness"`
+	NetworkHealth          string  `json:"network_health"`
+	LastKnownNetworkHealth string  `json:"last_known_network_health,omitempty"`
+	Coverage               string  `json:"coverage"`
+	InfraTotal             int     `json:"infra_total"`
+	InfraUp                int     `json:"infra_up"`
+	InfraDown              int     `json:"infra_down"`
+	InfraUnknown           int     `json:"infra_unknown"`
+	PlayersOnline          any     `json:"players_online"`
+	StageLayout            string  `json:"stage_layout"`
+	StageGroups            [][]int `json:"stage_groups"`
 }
 
+// bigscreen serves the projection from the published snapshot only: the
+// Workspace name is part of the published body, so no extra query (R-04).
+// A stale snapshot reports network_health "unknown" (R-05).
 func (s *Server) bigscreen(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
 	snap, err := s.published(rc.ws)
 	if err != nil {
 		return err
 	}
-	ws, err := s.deps.Workspaces.Get(r.Context(), rc.ws)
-	if err != nil {
-		return err
-	}
 	writeJSON(w, http.StatusOK, envelope{Data: bigscreenProjection{
-		WorkspaceName: ws.Name, Version: snap.Version, GeneratedAt: snap.GeneratedAt, ExpiresAt: snap.ExpiresAt,
-		NetworkHealth: snap.NetworkHealth, Coverage: snap.Coverage.State, InfraTotal: snap.Infra.Total,
+		WorkspaceName: snap.WorkspaceName, Version: snap.Version, GeneratedAt: snap.GeneratedAt, ExpiresAt: snap.ExpiresAt,
+		Freshness: snap.Freshness, NetworkHealth: snap.NetworkHealth, LastKnownNetworkHealth: snap.LastKnownNetworkHealth,
+		Coverage: snap.Coverage.State, InfraTotal: snap.Infra.Total,
 		InfraUp: snap.Infra.Up, InfraDown: snap.Infra.Down, InfraUnknown: snap.Infra.Unknown,
 		PlayersOnline: snap.Players.Online, StageLayout: snap.StageLayout, StageGroups: snap.StageGroups,
 	}})

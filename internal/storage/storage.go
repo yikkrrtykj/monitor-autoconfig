@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -98,6 +99,32 @@ type Store struct {
 	// read paths never write).
 	writeCommits  atomic.Int64
 	writeFailures atomic.Int64
+	// Labelled operation counters (R-04): application-level evidence of which
+	// component touched the database (session reads, authorisation lookups,
+	// snapshot computation and persistence...).
+	opsMu sync.Mutex
+	ops   map[string]int64
+}
+
+// Note counts one database operation of the given label.
+func (s *Store) Note(label string) {
+	s.opsMu.Lock()
+	if s.ops == nil {
+		s.ops = map[string]int64{}
+	}
+	s.ops[label]++
+	s.opsMu.Unlock()
+}
+
+// OpCounts returns a copy of the labelled operation counters.
+func (s *Store) OpCounts() map[string]int64 {
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
+	out := make(map[string]int64, len(s.ops))
+	for k, v := range s.ops {
+		out[k] = v
+	}
+	return out
 }
 
 type role string
