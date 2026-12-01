@@ -354,3 +354,39 @@ func TestObservationLogSurvivesReopenAndIsBounded(t *testing.T) {
 		t.Fatalf("age-based pruning removed %d (%v)", removed, err)
 	}
 }
+
+// Reviewer mutant M11: only a complete interface walk may mark ports absent;
+// a partial walk (timeout, bulk truncation) must leave unseen ports present.
+func TestPartialInterfaceWalkNeverMarksPortsAbsent(t *testing.T) {
+	repo, _ := setup(t)
+	obs := vendorObs(0, "192.0.2.30", "cisco", "", "FOC3030C3CC")
+	obs.CompleteInterfaces = true
+	obs.Interfaces = []identity.Interface{{IfIndex: 1, Name: "Gi1/0/1", Type: 6}, {IfIndex: 2, Name: "Gi1/0/2", Type: 6}}
+	first := ingest(t, repo, "ws-a", obs)
+	partial := obs
+	partial.ObservedAt, partial.CompleteInterfaces = testutil.Clock(1), false
+	partial.Interfaces = []identity.Interface{{IfIndex: 1, Name: "Gi1/0/1", Type: 6}}
+	ingest(t, repo, "ws-a", partial)
+	ports, err := allPorts(t, repo, "ws-a", first.Decision.DeviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range ports {
+		if p.State != "present" {
+			t.Fatalf("partial walk changed %s to %s", p.DisplayName, p.State)
+		}
+	}
+	complete := partial
+	complete.ObservedAt, complete.CompleteInterfaces = testutil.Clock(2), true
+	ingest(t, repo, "ws-a", complete)
+	ports, _ = allPorts(t, repo, "ws-a", first.Decision.DeviceID)
+	absent := 0
+	for _, p := range ports {
+		if p.State == "absent" {
+			absent++
+		}
+	}
+	if absent != 1 {
+		t.Fatalf("complete walk must mark exactly the missing port absent, got %d", absent)
+	}
+}

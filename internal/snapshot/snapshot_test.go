@@ -142,3 +142,24 @@ func TestStaleAndFailedSourcesDegradeToUnknown(t *testing.T) {
 		}
 	}
 }
+
+// Reviewer mutant M20: with several fresh sources, any fresh "down" wins over
+// "up" from another source, whichever order the runs were recorded in.
+func TestFreshDownFromAnySourceWinsOverUp(t *testing.T) {
+	for _, order := range [][2]string{{"icmp", "snmp"}, {"snmp", "icmp"}} {
+		f := setup(t)
+		at := f.now.Add(-30 * time.Second)
+		f.run(t, order[0], at, "", f.infra("core", "up"), f.infra("stage-a", "up"), f.infra("stage-b", "up"))
+		f.run(t, order[1], at.Add(time.Second), "", f.infra("core", "up"), f.infra("stage-a", "down"), f.infra("stage-b", "up"))
+		b := compute(t, f)
+		if b.Infra.Down != 1 || b.Infra.Up != 2 || b.NetworkHealth != "degraded" {
+			t.Fatalf("order %v: down from one source must win: %+v", order, b.Infra)
+		}
+		f2 := setup(t)
+		f2.run(t, order[1], at, "", f2.infra("core", "up"), f2.infra("stage-a", "down"), f2.infra("stage-b", "up"))
+		f2.run(t, order[0], at.Add(time.Second), "", f2.infra("core", "up"), f2.infra("stage-a", "up"), f2.infra("stage-b", "up"))
+		if b := compute(t, f2); b.Infra.Down != 1 {
+			t.Fatalf("order %v: a later up from another source hid a fresh down: %+v", order, b.Infra)
+		}
+	}
+}
