@@ -495,6 +495,17 @@ func openBackup(ctx context.Context, dir string, signer Signer, maxBytes int64) 
 	return m, plain, nil
 }
 
+// hasDotDotComponent reports whether path, taken as given (not cleaned),
+// has a standalone ".." component.
+func hasDotDotComponent(path string) bool {
+	for _, part := range strings.Split(path, string(filepath.Separator)) {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 // RestoreIsolated restores a verified backup to target, a path that must not
 // exist. It never touches the active database; promoting the restored copy is
 // an explicit, separately authorised step. The plaintext is written only to
@@ -511,6 +522,12 @@ func RestoreIsolated(ctx context.Context, dir, target string, signer Signer, max
 	// with URI meaning would make that check open a different file.
 	if strings.ContainsAny(target, "?#%") {
 		return BackupManifest{}, apperr.New(apperr.CodeBadRequest, "restore target must not contain ?, # or %")
+	}
+	// A ".." component is resolved by the kernel after any symlink before
+	// it, whereas lexical cleaning drops it together with that symlink, so
+	// the checked path and the written path could differ.
+	if hasDotDotComponent(target) {
+		return BackupManifest{}, apperr.New(apperr.CodeBadRequest, "restore target must not contain .. path components")
 	}
 	if guard != nil {
 		if err := guard(target); err != nil {

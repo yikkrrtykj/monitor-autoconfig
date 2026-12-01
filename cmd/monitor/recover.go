@@ -138,6 +138,17 @@ func resolve(path string) (string, error) {
 	}
 }
 
+// hasDotDot reports whether the uncleaned path has a standalone ".."
+// component.
+func hasDotDot(path string) bool {
+	for _, part := range strings.Split(path, string(filepath.Separator)) {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 func within(path, dir string) bool {
 	return path == dir || strings.HasPrefix(path, dir+string(filepath.Separator))
 }
@@ -153,6 +164,11 @@ func refuseReservedTarget(cfg config.Config, backupDir, target string) error {
 	}
 	if strings.ContainsAny(target, "?#%") {
 		return errors.New("restore target must not contain ?, # or %")
+	}
+	// Checked on the raw target: resolve cleans lexically, which would drop
+	// "link/.." while the kernel follows link first and then "..".
+	if hasDotDot(target) {
+		return errors.New("restore target must not contain .. path components")
 	}
 	realTarget, err := resolve(target)
 	if err != nil {

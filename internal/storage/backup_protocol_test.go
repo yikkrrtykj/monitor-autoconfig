@@ -406,3 +406,42 @@ func TestRestoreRefusesURIMetacharacters(t *testing.T) {
 		}
 	}
 }
+
+// A standalone ".." component is refused on the raw target, before the
+// guard runs and before anything is written: lexical cleaning and the
+// kernel disagree once a symlink precedes it.
+func TestRestoreRefusesDotDotComponents(t *testing.T) {
+	dir := t.TempDir()
+	keys := keyring(t, filepath.Join(dir, "keys"))
+	s := openStore(t, filepath.Join(dir, "live.db"), Options{})
+	seedMarker(t, s, 5)
+	_, backupDir, err := s.Backup(context.Background(), filepath.Join(dir, "backups"), keys, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserved := t.TempDir()
+	out := t.TempDir()
+	if err := os.Symlink(filepath.Join(reserved, "sub"), filepath.Join(out, "link")); err != nil {
+		t.Fatal(err)
+	}
+	os.Mkdir(filepath.Join(reserved, "sub"), 0o700)
+	guardCalls := 0
+	allowAll := func(string) error { guardCalls++; return nil }
+	for _, target := range []string{out + "/link/../x.db", out + "/a/../x.db", out + "/.."} {
+		if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, "", allowAll); !apperr.Is(err, apperr.CodeBadRequest) {
+			t.Fatalf("%s: %v", target, err)
+		}
+	}
+	if guardCalls != 0 {
+		t.Fatalf("guard consulted for a .. target: %d", guardCalls)
+	}
+	if entries, _ := os.ReadDir(reserved); len(entries) != 1 {
+		t.Fatalf("files created through link/..: %d entries", len(entries))
+	}
+	// Dots inside a name and "." components are not "..".
+	for _, target := range []string{out + "/x..db", out + "/./y.db"} {
+		if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, "", nil); err != nil {
+			t.Fatalf("%s: %v", target, err)
+		}
+	}
+}

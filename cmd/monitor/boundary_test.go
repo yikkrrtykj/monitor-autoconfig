@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -10,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/config"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/recoverylog"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 )
 
 // R-07: no restore target may reach a reserved path, also through
@@ -61,6 +64,76 @@ func TestRestoreTargetsCannotReachReservedPaths(t *testing.T) {
 	if _, err := c.run("backup-restore", "-dir", backup, "-target", filepath.Join(outside, "ok.db")); err != nil {
 		t.Fatalf("isolated restore: %v", err)
 	}
+}
+
+// A symlink followed by "..": lexically out/link/../monitor.db is
+// out/monitor.db, but the kernel follows link (to the key directory) and
+// then "..", reaching the active database path. Refused before any write,
+// in the CLI and in the library; isolated targets keep working.
+func TestRestoreTargetWithSymlinkAndDotDotIsRefused(t *testing.T) {
+	c := newCLI(t)
+	backup := c.backup()
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		os.Remove(c.db() + suffix)
+	}
+	out := t.TempDir()
+	if err := os.Symlink(filepath.Join(c.data, "keys"), filepath.Join(out, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{
+		out + "/link/../monitor.db",
+		out + "/link/../monitor.db-wal",
+		out + "/link/../recovery/x.db",
+		out + "/plain/../x.db", // no symlink involved: still refused
+		out + "/..",
+	} {
+		_, err := c.run("backup-restore", "-dir", backup, "-target", target)
+		if err == nil || !strings.Contains(err.Error(), ".. path components") {
+			t.Errorf("target %s must be refused for its .. component: %v", target, err)
+		}
+	}
+	if _, err := os.Stat(c.db()); !os.IsNotExist(err) {
+		t.Fatal("the active database was created through link/..")
+	}
+	for _, name := range []string{"monitor.db-wal", "monitor.db-shm", "recovery/x.db"} {
+		if _, err := os.Lstat(filepath.Join(c.data, name)); err == nil {
+			t.Fatalf("%s was created", name)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(out, "x.db")); err == nil {
+		t.Fatal("refused target was created")
+	}
+	// Each layer refuses on its own: the CLI guard, and the library
+	// whatever the guard says.
+	if err := refuseReservedTarget(config.Config{DataDir: c.data}, backup, out+"/link/../monitor.db"); err == nil ||
+		!strings.Contains(err.Error(), ".. path components") {
+		t.Fatalf("CLI guard must refuse .. components: %v", err)
+	}
+	if _, err := storage.RestoreIsolated(context.Background(), backup, out+"/link/../monitor.db", nil, 0, "", nil); err == nil ||
+		!strings.Contains(err.Error(), ".. path components") {
+		t.Fatalf("library must refuse .. components: %v", err)
+	}
+	// Legitimate isolated restores still work, also through the symlink
+	// itself when it points outside the reserved paths, and with "."
+	// components or names that merely contain dots.
+	elsewhere := t.TempDir()
+	os.Symlink(elsewhere, filepath.Join(out, "good"))
+	for _, target := range []string{
+		filepath.Join(out, "ok.db"),
+		out + "/./dots..db",
+		out + "/good/via-link.db",
+	} {
+		if _, err := c.run("backup-restore", "-dir", backup, "-target", target); err != nil {
+			t.Fatalf("isolated restore to %s: %v", target, err)
+		}
+		if workspaces(t, target) != 1 {
+			t.Fatalf("%s: restored database incomplete", target)
+		}
+	}
+	if _, err := os.Stat(c.db()); !os.IsNotExist(err) {
+		t.Fatal("an isolated restore created the active database")
+	}
+	c.records()
 }
 
 // R-07: with the configured active key missing (rotation in progress, or
