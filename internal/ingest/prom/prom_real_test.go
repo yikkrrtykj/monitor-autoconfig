@@ -34,6 +34,10 @@ func TestRealPrometheus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The client sends the service's lookback on every request, as New
+	// wires it (B0-R09): Prometheus' own --query.lookback-delta is never
+	// relied on.
+	client.lookback = e.svc.opts.LookbackDelta
 	e.svc.client = client
 	reuse := T0.Add(2 * time.Hour)
 	portMove := reuse.Add(30 * time.Minute)
@@ -99,6 +103,30 @@ func TestRealPrometheus(t *testing.T) {
 	check("gauge later holder", r.Series[0].Points, reuse.Add(5*time.Minute), reuse.Add(31*time.Minute), 1)
 	r = query(oldViewer, "ws-old", "device_scrape_up", "g-old", "", T0, reuse.Add(30*time.Minute))
 	check("gauge earlier holder", r.Series[0].Points, T0.Add(5*time.Minute), reuse, 0)
+	// A service lookback different from Prometheus' default (2m, not 5m):
+	// the gauge is attributable from 10:02, and with the explicit
+	// lookback_delta the 10:02 instant finds nothing (the earlier holder's
+	// last sample is 09:59) instead of repeating its 0 for 5 minutes.
+	short := newTestEnv(t, limits)
+	short.svc.opts.LookbackDelta = 2 * time.Minute
+	shortClient, err := NewClient(base, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortClient.lookback = 2 * time.Minute
+	short.svc.client = shortClient
+	short.device(t, "ws-old", "g-old", "192.0.2.88", T0, ptr(reuse))
+	short.device(t, "ws-new", "g-new", "192.0.2.88", reuse, nil)
+	sv := short.user(t, "viewer-new", auth.RoleViewer, "ws-new")
+	sr, err := short.svc.Query(ctx, sv, "ws-new", Request{Template: "device_scrape_up", DeviceID: "g-new", Start: reuse, End: reuse.Add(30 * time.Minute), Step: time.Minute})
+	if err != nil || len(sr.Series[0].Points) == 0 {
+		t.Fatalf("gauge with a 2m lookback: %+v %v", sr, err)
+	}
+	if first := at(sr.Series[0].Points[0]); first != reuse.Add(3*time.Minute) {
+		violations++
+		t.Errorf("gauge with a 2m lookback: first point %s, want the later holder's first sample at %s", sr.Series[0].Points[0].T, timefmt.Format(reuse.Add(3*time.Minute)))
+	}
+	check("gauge later holder, 2m lookback", sr.Series[0].Points, reuse.Add(2*time.Minute), reuse.Add(31*time.Minute), 1)
 	// ifIndex reuse inside one device (separate database): ifIndex 5 moves
 	// from port A to port B at 10:30; port B is attributable from 10:35.
 	e2 := newTestEnv(t, limits)
@@ -126,6 +154,43 @@ func TestRealPrometheus(t *testing.T) {
 		if len(r.Series[0].Points) == 0 {
 			t.Fatal("recorded template returned nothing")
 		}
+	}
+	// B0-R09: A holds the address throughout while B (another Workspace)
+	// held it 09:58-10:01. Queries whose source windows reach B are refused
+	// even when the query range starts after B; later ones are exact.
+	e3 := newTestEnv(t, limits)
+	e3.svc.client = client
+	e3.device(t, "ws-new", "a", "192.0.2.80", T0, nil)
+	e3.port(t, "ws-new", "a", "a5", 5, T0, nil)
+	e3.device(t, "ws-x", "b", "192.0.2.80", reuse.Add(-2*time.Minute), ptr(reuse.Add(time.Minute)))
+	v3 := e3.user(t, "viewer-a", auth.RoleViewer, "ws-new")
+	for _, c := range []struct {
+		tpl, device, port string
+		start             time.Duration
+		refused           bool
+		want              float64
+	}{
+		{"interface_traffic", "", "a5", 2 * time.Minute, true, 0},
+		{"interface_traffic", "", "a5", 4 * time.Minute, true, 0},
+		{"interface_traffic", "", "a5", 6 * time.Minute, false, 24000},
+		{"device_scrape_up", "a", "", 2 * time.Minute, true, 0},
+		{"device_scrape_up", "a", "", 6 * time.Minute, false, 1},
+		{"interface_traffic_recorded", "", "a5", 6 * time.Minute, true, 0},
+		{"interface_traffic_recorded", "", "a5", 11 * time.Minute, false, 24000},
+	} {
+		res, err := e3.svc.Query(ctx, v3, "ws-new", Request{Template: c.tpl, DeviceID: c.device, PortID: c.port, Start: reuse.Add(c.start), End: gapStart, Step: time.Minute})
+		label := fmt.Sprintf("overlapping holder: %s from +%s", c.tpl, c.start)
+		if c.refused {
+			if err == nil {
+				violations++
+				t.Errorf("%s: returned %d points", label, len(res.Series[0].Points))
+			}
+			continue
+		}
+		if err != nil || len(res.Series[0].Points) == 0 {
+			t.Fatalf("%s: %+v %v", label, res, err)
+		}
+		check(label, res.Series[0].Points, reuse.Add(c.start), gapStart.Add(time.Second), c.want)
 	}
 	if violations != 0 {
 		t.Fatalf("%d attribution violations", violations)

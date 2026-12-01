@@ -50,6 +50,8 @@ type fakeProm struct {
 	peak     atomic.Int64
 	gate     chan struct{}
 	instants atomic.Int64
+	// lookbacks records the lookback_delta parameter of every request.
+	lookbacks []string
 }
 
 var selectorRe = regexp.MustCompile(`([a-zA-Z_:][a-zA-Z0-9_:]*)\{([^}]*)\}`)
@@ -69,6 +71,9 @@ func (f *fakeProm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	query := r.PostForm.Get("query")
+	f.mu.Lock()
+	f.lookbacks = append(f.lookbacks, r.PostForm.Get("lookback_delta"))
+	f.mu.Unlock()
 	if r.URL.Path == "/api/v1/query" {
 		f.instant(w, r, query)
 		return
@@ -146,6 +151,10 @@ func (f *fakeProm) instant(w http.ResponseWriter, r *http.Request, query string)
 		}
 	}
 	at, _ := strconv.ParseFloat(r.PostForm.Get("time"), 64)
+	lookback := 300.0
+	if lb, err := time.ParseDuration(r.PostForm.Get("lookback_delta")); err == nil {
+		lookback = lb.Seconds()
+	}
 	m := selectorRe.FindStringSubmatch(query)
 	want := map[string]string{"__name__": m[1]}
 	for _, mm := range matcherRe.FindAllStringSubmatch(m[2], -1) {
@@ -169,7 +178,7 @@ func (f *fakeProm) instant(w http.ResponseWriter, r *http.Request, query string)
 		}
 		newest := int64(-1)
 		for ts := range s.samples {
-			if float64(ts) <= at && float64(ts) > at-300 && ts > newest {
+			if float64(ts) <= at && float64(ts) > at-lookback && ts > newest {
 				newest = ts
 			}
 		}
@@ -904,5 +913,155 @@ func TestRecordingRuleNamingContract(t *testing.T) {
 	}
 	if len(recorded) == 0 {
 		t.Fatal("no rules parsed")
+	}
+}
+
+// B0-R09: another holder inside the full source window of any returned
+// point refuses the query, even when the query range itself does not
+// overlap that holder; exact boundaries are not overlaps.
+func TestSourceWindowAttribution(t *testing.T) {
+	e := newTestEnv(t, testLimits())
+	e.device(t, "ws-new", "a", "192.0.2.95", T0, nil) // A holds X throughout
+	e.port(t, "ws-new", "a", "pa", 5, T0, nil)
+	e.device(t, "ws-x", "b", "192.0.2.95", T0.Add(118*time.Minute), ptr(T0.Add(121*time.Minute))) // B: 09:58-10:01
+	e.fake.add(map[string]string{"__name__": "up", "instance": "192.0.2.95", "job": "snmp"}, T0, e.now, time.Minute, func(time.Time) string { return "1" })
+	for _, m := range []string{"ifHCInOctets", "ifHCOutOctets", "monitor_v2:interface_in_bits:rate5m", "monitor_v2:interface_out_bits:rate5m"} {
+		e.fake.add(map[string]string{"__name__": m, "instance": "192.0.2.95", "ifIndex": "5"}, T0, e.now, time.Minute, func(time.Time) string { return "1" })
+	}
+	v := e.user(t, "viewer-a", auth.RoleViewer, "ws-new")
+	q := func(tpl, device, port string, startMin int) (*Result, error) {
+		return e.svc.Query(ctx, v, "ws-new", Request{Template: tpl, DeviceID: device, PortID: port, Start: T0.Add(time.Duration(startMin) * time.Minute), End: T0.Add(150 * time.Minute), Step: time.Minute})
+	}
+	before := e.fake.queryCount()
+	for _, c := range []struct {
+		tpl, device, port string
+		start             int
+		refused           bool
+	}{
+		{"device_scrape_up", "a", "", 122, true},            // 10:02: (09:57, ...] reaches B
+		{"device_scrape_up", "a", "", 125, true},            // 10:05: (10:00, ...] reaches B
+		{"device_scrape_up", "a", "", 126, false},           // 10:06: (10:01, ...]; B ended at 10:01 (half-open)
+		{"interface_traffic", "", "pa", 124, true},          // raw rate, 5-minute window
+		{"interface_traffic", "", "pa", 126, false},         //
+		{"interface_traffic_recorded", "", "pa", 126, true}, // recorded: lookback + rule window = 10 minutes
+		{"interface_traffic_recorded", "", "pa", 131, false},
+		{"device_scrape_up", "a", "", 0, true}, // a range spanning B
+	} {
+		r, err := q(c.tpl, c.device, c.port, c.start)
+		if c.refused {
+			wantCode(t, err, apperr.CodeConflict)
+			continue
+		}
+		if err != nil || r.Status != "ok" || r.Series[0].Points[0].T != timefmt.Format(T0.Add(time.Duration(c.start)*time.Minute)) {
+			t.Fatalf("%s from +%dm: %+v %v", c.tpl, c.start, r, err)
+		}
+	}
+	if e.fake.queryCount()-before != 1+2+2 { // only the three allowed queries
+		t.Fatalf("refused queries reached Prometheus: %d range requests", e.fake.queryCount()-before)
+	}
+	// Freshness probe with a longer lookback reaches B although the points
+	// do not: freshness is unknown, not fresh.
+	e2 := newTestEnv(t, testLimits())
+	e2.svc.opts.LookbackDelta = 10 * time.Minute
+	e2.svc.client.lookback = 10 * time.Minute
+	e2.device(t, "ws-new", "a", "192.0.2.95", T0, nil)
+	e2.port(t, "ws-new", "a", "pa", 5, T0, nil)
+	e2.device(t, "ws-x", "b", "192.0.2.95", T0.Add(118*time.Minute), ptr(T0.Add(121*time.Minute)))
+	for _, m := range []string{"ifHCInOctets", "ifHCOutOctets"} {
+		e2.fake.add(map[string]string{"__name__": m, "instance": "192.0.2.95", "ifIndex": "5"}, T0, e2.now, time.Minute, func(time.Time) string { return "1" })
+	}
+	v2 := e2.user(t, "viewer-a", auth.RoleViewer, "ws-new")
+	r, err := e2.svc.Query(ctx, v2, "ws-new", Request{Template: "interface_traffic", PortID: "pa", Start: T0.Add(126 * time.Minute), End: T0.Add(128 * time.Minute), Step: time.Minute})
+	if err != nil || r.Series[0].Freshness != "unknown" || r.Series[0].Quality != "unknown" || len(r.Series[0].Points) == 0 {
+		t.Fatalf("freshness probe reaching another holder: %+v %v", r, err)
+	}
+	// Every request carried the lookback the attribution rules assume.
+	for _, lb := range append(append([]string{}, e.fake.lookbacks...), e2.fake.lookbacks...) {
+		if lb != "300000ms" && lb != "600000ms" {
+			t.Fatalf("request without the configured lookback_delta: %q", lb)
+		}
+	}
+	if len(e2.fake.lookbacks) == 0 || e2.fake.lookbacks[0] != "600000ms" {
+		t.Fatalf("lookbacks %v", e2.fake.lookbacks)
+	}
+}
+
+// B0-R10: an ended binding (released address, ended or frozen ifIndex
+// window) keeps its history but is never current health.
+func TestEndedBindingIsHistorical(t *testing.T) {
+	e := newTestEnv(t, testLimits())
+	e.device(t, "ws-new", "gone", "192.0.2.96", T0, ptr(T0.Add(60*time.Minute)))
+	e.device(t, "ws-new", "here", "192.0.2.98", T0, nil)
+	for _, ip := range []string{"192.0.2.96", "192.0.2.98"} {
+		e.fake.add(map[string]string{"__name__": "up", "instance": ip, "job": "snmp"}, T0, e.now, time.Minute, func(time.Time) string { return "1" })
+	}
+	v := e.user(t, "viewer-a", auth.RoleViewer, "ws-new")
+	r, err := e.svc.Query(ctx, v, "ws-new", Request{Template: "device_scrape_up", DeviceID: "gone", Start: T0, End: T0.Add(3 * time.Hour), Step: time.Minute})
+	if err != nil || r.BindingCurrent || r.Series[0].Quality != "historical" || r.Series[0].Freshness != "ended" || len(r.Series[0].Points) == 0 {
+		t.Fatalf("released address: %+v %v", r, err)
+	}
+	r, err = e.svc.Query(ctx, v, "ws-new", Request{Template: "device_scrape_up", DeviceID: "here", Start: T0, End: T0.Add(3 * time.Hour), Step: time.Minute})
+	if err != nil || !r.BindingCurrent || r.Series[0].Quality != "ok" || r.Series[0].Freshness != "fresh" {
+		t.Fatalf("held address: %+v %v", r, err)
+	}
+	// A query ending while the binding still held is current for its end.
+	r, err = e.svc.Query(ctx, v, "ws-new", Request{Template: "device_scrape_up", DeviceID: "gone", Start: T0, End: T0.Add(50 * time.Minute), Step: time.Minute})
+	if err != nil || !r.BindingCurrent || r.Series[0].Quality != "ok" {
+		t.Fatalf("range ending before the release: %+v %v", r, err)
+	}
+}
+
+// B0-R10: the entry budget is taken before any database read; refused
+// requests cost no binding resolution; cache hits and cancellation release
+// their slot.
+func TestEntryBudget(t *testing.T) {
+	limits := testLimits()
+	limits.Timeout = 5 * time.Second
+	limits.MaxRequests = 2
+	e := newTestEnv(t, limits)
+	e.device(t, "ws-new", "d", "192.0.2.99", T0, nil)
+	e.fake.add(map[string]string{"__name__": "up", "instance": "192.0.2.99", "job": "snmp"}, T0, e.now, time.Minute, func(time.Time) string { return "1" })
+	v := e.user(t, "viewer-a", auth.RoleViewer, "ws-new")
+	req := func(end int) Request {
+		return Request{Template: "device_scrape_up", DeviceID: "d", Start: T0, End: T0.Add(time.Duration(end) * time.Minute), Step: time.Minute}
+	}
+	if _, err := e.svc.Query(ctx, v, "ws-new", req(60)); err != nil { // warm the cache
+		t.Fatal(err)
+	}
+	e.fake.gate = make(chan struct{})
+	errs := make(chan error, 4)
+	cctx, cancel := context.WithCancel(ctx)
+	go func() { _, err := e.svc.Query(cctx, v, "ws-new", req(61)); errs <- err }()
+	go func() { _, err := e.svc.Query(ctx, v, "ws-new", req(62)); errs <- err }()
+	for len(e.svc.admit) < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	resolves := e.svc.Counters()["binding_resolves"]
+	// Refusal is immediate: a short deadline would turn waiting into a
+	// different error.
+	rctx, rcancel := context.WithTimeout(ctx, 2*time.Second)
+	defer rcancel()
+	for i := 0; i < 50; i++ {
+		_, err := e.svc.Query(rctx, v, "ws-new", req(70+i%5))
+		wantCode(t, err, apperr.CodeUnavailable)
+	}
+	_, err := e.svc.Query(rctx, v, "ws-new", req(60)) // even a cache hit waits for a slot
+	wantCode(t, err, apperr.CodeUnavailable)
+	if c := e.svc.Counters(); c["binding_resolves"] != resolves || c["admission_rejected"] != 51 || c["peak_admitted"] != 2 {
+		t.Fatalf("refused requests read the database or were not counted: %v", c)
+	}
+	cancel() // a cancelled caller releases its slot at once
+	if err := <-errs; err == nil {
+		t.Fatal("cancelled caller got a result")
+	}
+	if r, err := e.svc.Query(ctx, v, "ws-new", req(60)); err != nil || !r.Cached {
+		t.Fatalf("cache hit after a slot was released: %+v %v", r, err)
+	}
+	close(e.fake.gate)
+	if err := <-errs; err != nil {
+		t.Fatal(err)
+	}
+	for len(e.svc.admit) != 0 {
+		time.Sleep(time.Millisecond)
 	}
 }

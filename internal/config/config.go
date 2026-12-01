@@ -109,7 +109,7 @@ type Config struct {
 	MetricsCacheMaxBytes        int64    `json:"metrics_cache_max_bytes"`
 	PrometheusTargetLabel       string   `json:"prometheus_target_label"`
 	PrometheusInterfaceIdxLabel string   `json:"prometheus_ifindex_label"`
-	// PrometheusLookbackDelta must equal Prometheus' --query.lookback-delta.
+	// PrometheusLookbackDelta is sent as lookback_delta with every query.
 	PrometheusLookbackDelta Duration `json:"prometheus_lookback_delta"`
 	// MetricsSourceMaxAge bounds the age of the newest raw sample for fresh.
 	MetricsSourceMaxAge Duration `json:"metrics_source_max_age"`
@@ -117,6 +117,9 @@ type Config struct {
 	// queries and callers waiting on one.
 	MetricsMaxFlights int `json:"metrics_max_flights"`
 	MetricsMaxWaiters int `json:"metrics_max_waiters"`
+	// MetricsMaxRequests bounds metric requests admitted at once, before
+	// any database read (B0-R10).
+	MetricsMaxRequests int `json:"metrics_max_requests"`
 }
 
 // Default returns the defaults used for any field the file omits.
@@ -163,6 +166,7 @@ func Default() Config {
 		MetricsSourceMaxAge:         Duration(2 * time.Minute),
 		MetricsMaxFlights:           16,
 		MetricsMaxWaiters:           64,
+		MetricsMaxRequests:          128,
 	}
 }
 
@@ -294,8 +298,9 @@ func (c Config) Validate() error {
 		}
 	}
 	if c.PrometheusLookbackDelta.D() < time.Minute || c.PrometheusLookbackDelta.D() > time.Hour || c.MetricsSourceMaxAge <= 0 ||
-		c.MetricsMaxFlights < 1 || c.MetricsMaxFlights > 256 || c.MetricsMaxWaiters < 1 || c.MetricsMaxWaiters > 1024 {
-		problems = append(problems, "prometheus_lookback_delta must be 1m..1h, metrics_source_max_age positive, metrics_max_flights 1..256 and metrics_max_waiters 1..1024")
+		c.MetricsMaxFlights < 1 || c.MetricsMaxFlights > 256 || c.MetricsMaxWaiters < 1 || c.MetricsMaxWaiters > 1024 ||
+		c.MetricsMaxRequests < 1 || c.MetricsMaxRequests > 4096 {
+		problems = append(problems, "prometheus_lookback_delta must be 1m..1h, metrics_source_max_age positive, metrics_max_flights 1..256, metrics_max_waiters 1..1024 and metrics_max_requests 1..4096")
 	}
 	if c.PrometheusTimeout.D() > 30*time.Second || c.PrometheusMaxConcurrency < 1 || c.PrometheusMaxConcurrency > 64 {
 		problems = append(problems, "prometheus_timeout must be <= 30s and prometheus_max_concurrency 1..64")

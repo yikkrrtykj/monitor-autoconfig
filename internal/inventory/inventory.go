@@ -730,14 +730,23 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 	}
 
 	keyCount := map[string]int{}
+	indexCount := map[int]int{}
 	for _, itf := range obs.Interfaces {
 		keyCount[identity.NormalizePortName(itf.Name)]++
+		indexCount[itf.IfIndex]++
 	}
+	// B0-R11: interfaces are processed in a fixed order (by name key), so
+	// the walk order of the source never decides an outcome.
+	ordered := append([]identity.Interface{}, obs.Interfaces...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return identity.NormalizePortName(ordered[i].Name) < identity.NormalizePortName(ordered[j].Name)
+	})
 	seen := map[string]bool{}
 	byName := map[string]string{} // name key -> port id, for LAG membership
 	reviewedDuplicate := map[string]bool{}
+	reviewedIndex := map[int]bool{}
 	frozen := map[string]bool{} // ports whose hardware evidence is missing (B0-R04)
-	for _, itf := range obs.Interfaces {
+	for _, itf := range ordered {
 		key := identity.NormalizePortName(itf.Name)
 		if key == "" {
 			result.Unmapped++
@@ -768,6 +777,12 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 				return err
 			}
 			result.PortReviews++
+			// Entering conflict ends the mapping window and keeps the LAG
+			// membership (B0-R11).
+			if err := freezePort(ctx, tx, ws, existing.id, now, result, obs, key, itf, ""); err != nil {
+				return err
+			}
+			frozen[existing.id] = true
 			continue
 		}
 		var st componentState
@@ -841,7 +856,28 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 			}
 		}
 		if ok && existing.state == "conflict" {
-			continue // conflicted ports keep their mapping frozen until reviewed
+			// A port in conflict gives no trustworthy mapping (B0-R11): its
+			// mapping window ends, its LAG membership is kept.
+			if err := freezePort(ctx, tx, ws, portID, now, result, obs, key, itf, ""); err != nil {
+				return err
+			}
+			frozen[portID] = true
+			continue
+		}
+		if indexCount[itf.IfIndex] > 1 {
+			// One ifIndex reported by several interfaces of this walk:
+			// which one holds it is unknown. None is mapped, current
+			// windows end, the evidence is kept with a review.
+			reason := ""
+			if !reviewedIndex[itf.IfIndex] {
+				reviewedIndex[itf.IfIndex] = true
+				reason = "one ifIndex reported by several interfaces in one walk"
+			}
+			if err := freezeAmbiguousIndex(ctx, tx, ws, device, portID, now, result, obs, itf, reason); err != nil {
+				return err
+			}
+			frozen[portID] = true
+			continue
 		}
 		if ok && action == hardwareBind {
 			if err := bindPortComponent(ctx, tx, ws, portID, st, now); err != nil {

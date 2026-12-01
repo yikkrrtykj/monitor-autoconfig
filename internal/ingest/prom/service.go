@@ -41,6 +41,12 @@ type Service struct {
 	// afterExecute is a test hook between the Prometheus requests and the
 	// final binding and authorisation checks.
 	afterExecute func()
+	// admit is the entry budget (B0-R10): a request holds a slot from its
+	// first step (before the binding is read from SQLite) to its return.
+	admit         chan struct{}
+	admitRejected countingInt
+	admitPeak     countingInt
+	resolves      countingInt
 }
 
 // Options configure a Service.
@@ -49,8 +55,9 @@ type Options struct {
 	Labels     LabelContract
 	CacheTTL   time.Duration
 	CacheBytes int64
-	// LookbackDelta must equal Prometheus' --query.lookback-delta (default
-	// 5m): an instant selector may return a sample that old.
+	// LookbackDelta is how old a sample an instant selector may return. It
+	// is sent as lookback_delta on every request (B0-R09), so Prometheus
+	// applies this value whatever its own --query.lookback-delta is.
 	LookbackDelta time.Duration
 	// SourceMaxAge bounds the age of the newest raw sample (or recorded
 	// evaluation) for the series to count as fresh.
@@ -76,9 +83,14 @@ func New(client *Client, store *storage.Store, authz Authorizer, opts Options) (
 	if opts.Labels.Target == "" || opts.Labels.IfIndex == "" {
 		return nil, errors.New("label contract is required")
 	}
+	client.lookback = opts.LookbackDelta
+	if opts.Limits.MaxRequests <= 0 {
+		opts.Limits.MaxRequests = 128
+	}
 	return &Service{client: client, store: store, authz: authz, labels: opts.Labels, limits: opts.Limits, opts: opts,
 		cache:   newCache(opts.CacheTTL, opts.CacheBytes, opts.Now),
-		flights: &flights{maxFlights: opts.Limits.MaxFlights, maxWaiters: opts.Limits.MaxWaiters}, now: opts.Now}, nil
+		flights: &flights{maxFlights: opts.Limits.MaxFlights, maxWaiters: opts.Limits.MaxWaiters}, now: opts.Now,
+		admit: make(chan struct{}, opts.Limits.MaxRequests)}, nil
 }
 
 // Request is one template query.
@@ -102,7 +114,9 @@ type Point struct {
 type SeriesResult struct {
 	Name string `json:"name"`
 	Unit string `json:"unit"`
-	// Quality: ok (data and a fresh source sample), stale (the newest
+	// Quality: historical (the binding ended before the request end: an
+	// address released, a port's ifIndex window ended or frozen; the last
+	// values are kept but are never current health), ok (data and a fresh source sample), stale (the newest
 	// source sample of this holder is older than the bound, or none is
 	// within the lookback although points exist: Prometheus repeats old
 	// values for up to the lookback), unknown (the newest sample belongs to
@@ -122,7 +136,7 @@ type SeriesResult struct {
 	// RuleEvaluatedAt is the newest recording rule evaluation (recorded
 	// templates only).
 	RuleEvaluatedAt string `json:"rule_evaluated_at,omitempty"`
-	Freshness       string `json:"freshness"` // fresh, stale, unknown
+	Freshness       string `json:"freshness"` // fresh, stale, unknown, ended
 }
 
 // SegmentView shows which binding window produced data.
@@ -148,7 +162,10 @@ type Result struct {
 	End     string `json:"end"`
 	StepSec int64  `json:"step_seconds"`
 	// HorizonSeconds is how far before a point its source samples may lie.
-	HorizonSeconds int64          `json:"horizon_seconds"`
+	HorizonSeconds int64 `json:"horizon_seconds"`
+	// BindingCurrent reports whether the binding still holds at the end of
+	// the served range (B0-R10). When false the series are historical.
+	BindingCurrent bool           `json:"binding_current"`
 	FreshnessAt    string         `json:"freshness_at,omitempty"`
 	Series         []SeriesResult `json:"series"`
 	Segments       []SegmentView  `json:"segments"`
@@ -163,7 +180,8 @@ func (s *Service) Counters() map[string]int64 {
 	return map[string]int64{"prometheus_requests": s.client.requests.load(), "merged": s.flights.shared.load(),
 		"cache_hits": s.cache.hits.load(), "cache_misses": s.cache.misses.load(), "cache_entries": int64(entries), "cache_bytes": bytes,
 		"capacity_rejected": s.flights.rejected.load(), "peak_flights": s.flights.peakActive.load(), "peak_waiters": s.flights.peakWait.load(),
-		"active_flights": int64(s.flights.active())}
+		"active_flights": int64(s.flights.active()), "admission_rejected": s.admitRejected.load(), "peak_admitted": s.admitPeak.load(),
+		"binding_resolves": s.resolves.load()}
 }
 
 // PurgeWorkspace drops cached results of ws.
@@ -212,11 +230,18 @@ func (s *Service) validate(req *Request) (Template, error) {
 	return t, nil
 }
 
-func (s *Service) binding(ctx context.Context, ws string, req Request) (Binding, error) {
+func (s *Service) binding(ctx context.Context, ws string, req Request, t Template) (Binding, error) {
+	// The farthest back a source sample of this query can lie: the point
+	// horizon, or the freshness probe's lookback.
+	reach := t.Horizon(s.opts.LookbackDelta)
+	if s.opts.LookbackDelta > reach {
+		reach = s.opts.LookbackDelta
+	}
 	var b Binding
+	s.resolves.add()
 	err := s.store.Read(ctx, func(tx *sql.Tx) error {
 		var err error
-		b, err = resolveBinding(ctx, tx, ws, req.DeviceID, req.PortID, req.Start, req.End, s.limits.MaxSegments)
+		b, err = resolveBinding(ctx, tx, ws, req.DeviceID, req.PortID, req.Start, req.End, reach, s.limits.MaxSegments)
 		return err
 	})
 	return b, err
@@ -234,6 +259,16 @@ func (s *Service) binding(ctx context.Context, ws string, req Request) (Binding,
 // checked after that (B0-R03). Prometheus data itself is what Prometheus
 // returned at request time.
 func (s *Service) Query(ctx context.Context, p auth.Principal, ws string, req Request) (*Result, error) {
+	// B0-R10: the entry budget is taken before anything costly (binding
+	// reads, cache, flights); a full budget is refused at once.
+	select {
+	case s.admit <- struct{}{}:
+	default:
+		s.admitRejected.add()
+		return nil, apperr.New(apperr.CodeUnavailable, "metrics request capacity exhausted; retry later")
+	}
+	defer func() { <-s.admit }()
+	s.flights.setPeak(&s.admitPeak, len(s.admit))
 	t, err := s.validate(&req)
 	if err != nil {
 		return nil, err
@@ -241,8 +276,11 @@ func (s *Service) Query(ctx context.Context, p auth.Principal, ws string, req Re
 	if !p.Can(t.Action, ws) {
 		return nil, apperr.New(apperr.CodeForbidden, "not allowed")
 	}
-	binding, err := s.binding(ctx, ws, req)
+	binding, err := s.binding(ctx, ws, req, t)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.attributable(t, req, binding); err != nil {
 		return nil, err
 	}
 	// B0-R03: cache entries and flights are per principal and
@@ -260,7 +298,7 @@ func (s *Service) Query(ctx context.Context, p auth.Principal, ws string, req Re
 			// segments: a slow Prometheus cannot hold a flight indefinitely.
 			runCtx, cancel := context.WithTimeout(runCtx, 3*s.limits.Timeout)
 			defer cancel()
-			return s.execute(runCtx, t, req, binding), nil
+			return s.execute(runCtx, t, req, binding)
 		})
 		if errors.Is(err, errCapacity) {
 			return nil, apperr.New(apperr.CodeUnavailable, "metrics query capacity exhausted; retry later")
@@ -272,7 +310,7 @@ func (s *Service) Query(ctx context.Context, p auth.Principal, ws string, req Re
 	if s.afterExecute != nil {
 		s.afterExecute()
 	}
-	again, err := s.binding(ctx, ws, req)
+	again, err := s.binding(ctx, ws, req, t)
 	if err != nil {
 		return nil, err
 	}
@@ -337,7 +375,23 @@ func pointRange(req Request, seg Segment, horizon time.Duration) (time.Time, tim
 // execute runs every expression for every segment. One series per
 // expression and segment is expected: more means the selector is ambiguous
 // (another job or label set matches) and the segment fails closed.
-func (s *Service) execute(ctx context.Context, t Template, req Request, b Binding) *Result {
+// attributable refuses a query when another holder of a target lies inside
+// the full source window of any point it would return (B0-R09): the
+// source samples of a point at t lie in (t-horizon, t], so the points of a
+// segment draw on (first-horizon, last]. Checked before any cache lookup
+// or Prometheus request.
+func (s *Service) attributable(t Template, req Request, b Binding) error {
+	horizon := t.Horizon(s.opts.LookbackDelta)
+	for _, seg := range b.Segments {
+		first, last, ok := pointRange(req, seg, horizon)
+		if ok && seg.othersIn(first.Add(-horizon), last) {
+			return apperr.New(apperr.CodeConflict, "the target address was held by another device within the source window of this query; metrics cannot be attributed")
+		}
+	}
+	return nil
+}
+
+func (s *Service) execute(ctx context.Context, t Template, req Request, b Binding) (*Result, error) {
 	horizon := t.Horizon(s.opts.LookbackDelta)
 	r := &Result{Template: t.Name, Start: timefmt.Format(req.Start), End: timefmt.Format(req.End), StepSec: int64(req.Step / time.Second),
 		HorizonSeconds: int64(horizon / time.Second), Series: []SeriesResult{}, Segments: []SegmentView{}}
@@ -355,6 +409,7 @@ func (s *Service) execute(ctx context.Context, t Template, req Request, b Bindin
 			r.Segments = append(r.Segments, view)
 			continue
 		}
+
 		lastSeg = &b.Segments[si]
 		view.FirstPoint = timefmt.Format(first)
 		for i, e := range t.Expressions {
@@ -394,12 +449,22 @@ func (s *Service) execute(ctx context.Context, t Template, req Request, b Bindin
 	if lastSeg != nil {
 		s.freshness(ctx, t, req, *lastSeg, r, series)
 	}
+	if n := len(b.Segments); n > 0 {
+		end := b.Segments[n-1]
+		r.BindingCurrent = !end.Closed && !end.To.Before(req.End)
+	}
 	anyData := false
 	for i := range series {
 		switch {
 		case series[i].Quality == "error":
 		case len(series[i].Points) == 0:
 			series[i].Quality, series[i].Freshness = "no_data", "unknown"
+		case !r.BindingCurrent:
+			// The last window ended: its values stay readable as history,
+			// never as current health.
+			anyData = true
+			series[i].LatestPointAt = series[i].Points[len(series[i].Points)-1].T
+			series[i].Quality, series[i].Freshness = "historical", "ended"
 		default:
 			anyData = true
 			series[i].LatestPointAt = series[i].Points[len(series[i].Points)-1].T
@@ -429,7 +494,7 @@ func (s *Service) execute(ctx context.Context, t Template, req Request, b Bindin
 	default:
 		r.Status = "ok"
 	}
-	return r
+	return r, nil
 }
 
 // freshness establishes, per expression, the newest raw sample of the
@@ -467,6 +532,10 @@ func (s *Service) freshness(ctx context.Context, t Template, req Request, seg Se
 			// Nothing within the lookback at ref: scraping stopped longer
 			// ago than the lookback (or never happened for this holder).
 			series[i].Freshness = "stale"
+			continue
+		case seg.othersIn(ref.Add(-s.opts.LookbackDelta), ref):
+			// The probe's lookback reaches into another holder's window.
+			series[i].Freshness = "unknown"
 			continue
 		case at.Before(seg.BindingFrom):
 			// The newest sample belongs to a previous holder.
@@ -517,4 +586,14 @@ func ParseRequest(template, device, port, start, end, step string) (Request, err
 	}
 	req.Step = seconds
 	return req, nil
+}
+
+// othersIn reports whether another holder's window intersects (a, b].
+func (seg Segment) othersIn(a, b time.Time) bool {
+	for _, o := range seg.Others {
+		if o.overlaps(a, b) {
+			return true
+		}
+	}
+	return false
 }

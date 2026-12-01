@@ -3,7 +3,7 @@
   "info": {
     "title": "Monitor V2 API",
     "version": "2.0.0-b0",
-    "description": "V2.0 isolated API (A core runtime plus B0 collection-readiness endpoints). Every non-public operation is authorised on the server per request; x-monitor-action names the RBAC action (docs/v2/SECURITY-CONTRACT.md). Credentials are never accepted in URLs. Cookie sessions must send X-CSRF-Token on unsafe methods.\n\nAll timestamps are RFC 3339 UTC with exactly nine fractional digits (2006-01-02T15:04:05.000000000Z); values written before schema 5 may appear in the trimmed form in audit entries."
+    "description": "V2.0 isolated API (A core runtime plus B0 collection-readiness endpoints). Every non-public operation is authorised on the server per request; x-monitor-action names the RBAC action (docs/v2/SECURITY-CONTRACT.md). Credentials are never accepted in URLs. Cookie sessions must send X-CSRF-Token on unsafe methods.\n\nAll timestamps are RFC 3339 UTC with exactly nine fractional digits (2006-01-02T15:04:05.000000000Z); values written before schema 5 may appear in the trimmed form in audit entries.\n\nLanguage independence (Frontend Contract 4.4): error.code, event kinds, conflict types, decisions, template and series names and quality/freshness enums are stable, language-independent values that the zh-CN/en-US interface translates. error.message is an English diagnostic for logs and troubleshooting and must never be parsed or shown to decide business state."
   },
   "servers": [
     {
@@ -1589,7 +1589,7 @@
             "bearerSession": []
           }
         ],
-        "description": "Runs a server-defined template (interface_traffic, interface_errors, device_scrape_up, interface_traffic_recorded) for a device or port of the Workspace. No PromQL is accepted; selectors come from the trusted address/ifIndex history. Cache entries and merged flights are per principal and authorisation version; the binding is re-read after Prometheus answers and a changed binding returns 409; a changed or ended session returns 403. 503 when the flight or waiter budget is exhausted.",
+        "description": "Runs a server-defined template (interface_traffic, interface_errors, device_scrape_up, interface_traffic_recorded) for a device or port of the Workspace. No PromQL is accepted; selectors come from the trusted address/ifIndex history. Cache entries and merged flights are per principal and authorisation version; the binding is re-read after Prometheus answers and a changed binding returns 409; a changed or ended session returns 403. 503 when the flight or waiter budget is exhausted. A query is refused (409) when another holder of the target lies inside the full source window of any point (B0-R09); every Prometheus request carries an explicit lookback_delta. Requests beyond the entry budget are refused (503) before any database read (B0-R10).",
         "parameters": [
           {
             "name": "ws",
@@ -2489,7 +2489,8 @@
               "stack_member_conflict",
               "stack_continuity_unproven",
               "component_conflict",
-              "component_evidence_missing"
+              "component_evidence_missing",
+              "duplicate_if_index"
             ]
           },
           "resolution": {
@@ -3232,7 +3233,8 @@
               "stack_member_conflict",
               "stack_continuity_unproven",
               "component_conflict",
-              "component_evidence_missing"
+              "component_evidence_missing",
+              "duplicate_if_index"
             ]
           },
           "resolution": {
@@ -3686,6 +3688,7 @@
                     "ok",
                     "stale",
                     "unknown",
+                    "historical",
                     "no_data",
                     "error"
                   ]
@@ -3732,7 +3735,8 @@
                   "enum": [
                     "fresh",
                     "stale",
-                    "unknown"
+                    "unknown",
+                    "ended"
                   ]
                 }
               },
@@ -3803,9 +3807,14 @@
           "freshness_at": {
             "type": "string",
             "description": "Reference instant of the freshness check (end of the served range or of the last binding window)."
+          },
+          "binding_current": {
+            "type": "boolean",
+            "description": "Whether the binding still holds at the end of the served range; false makes every series historical (B0-R10)."
           }
         },
         "required": [
+          "binding_current",
           "cached",
           "end",
           "horizon_seconds",

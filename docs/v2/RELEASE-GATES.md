@@ -3,7 +3,7 @@
 | 门禁 | 本阶段验收证据 | 未满足处置 |
 | --- | --- | --- |
 | 固定 V1 | 远端 commit/tree、main CI、最新生产回执和缺口矩阵；#39 长期非阻塞 | 入口状态与 V1 阻断需先处置 |
-| 冻结合同 | 30 项主表、兼容审计、ADR、文档链接、无线依赖/退役和六视图规格 | 解决冲突后重新审阅 |
+| 冻结合同 | 31 项主表（30 项锁定 + Owner 新增双语前端）、兼容审计、ADR、文档链接、无线依赖/退役和六视图规格 | 解决冲突后重新审阅 |
 | fixture | 绑定版本、分类与哈希；确定性离线回放成功；现场缺口明确来源和等级 | 报告失败或现场待补 |
 | 性能基线 | 可重复 V1 工具、日志与样本窗口；已有现场缺证为 PENDING | 缺生产基准不能声称现场达标 |
 | SQLite 候选 | WAL/单写池、竞争、FULL/NORMAL、checkpoint、备份、崩溃、磁盘不足、双架构静态与独立 race | 任何失败保留候选，未验场景单独列证据；当前仅验证进程退出恢复，物理掉电/撕裂写与 arm64 原生运行为 UNVERIFIED，于目标硬件补证 |
@@ -18,7 +18,12 @@ Phase 0 现场证据缺失时默认保持 PENDING。真实赛事期间可提议�
 ## V2.0 及以后
 
 1. Phase 0 Owner 授权后，六视图 [Prototype Gate](FRONTEND-CONTRACT.md) 先做交互样板、固定夹具和多分辨率截图，由 Owner 签字后再批量实现页面。设备/存储适配、共享 FDB 和 AP 目标解耦按各自验收，保留任何无线采集、告警、历史数据和其他领域依赖。
-2. V2.0 上线前通过 V1 对等（仅批准退役项除外）、72h 影子比对、性能、旧数据导入与分级回滚、双架构和独立竞态任务、离线零外部请求、台前电视墙可读性及大屏服务端权限。生产切换须获单独授权。
+2. V2.0 上线前通过 V1 对等（仅批准退役项除外）、72h 影子比对、性能、旧数据导入与分级回滚、双架构和独立竞态任务、离线零外部请求、台前电视墙可读性及大屏服务端权限，以及**中英文双语验收**：
+   * Prototype Gate 提供中英文样板；
+   * Playwright 覆盖双语切换、语言持久化、大屏独立语言、翻译 Key 完整性与多分辨率布局；
+   * 1080p / 1440p / 4K 大屏及移动端双语验收；
+   * 离线零外部翻译与字体请求；
+   * 不存在遗漏的产品界面翻译（[Frontend Contract 4.4](FRONTEND-CONTRACT.md)）。生产切换须获单独授权。
 3. V2.1 完成现场排障闭环与发现延迟实测；V2.2 启动前 V2.1 至少稳定运行两场真实赛事；V2.3+ 以实际容量证据启动。
 
 ## 当前状态
@@ -27,4 +32,4 @@ Phase 0：Owner 已批准 **PHASE 0 EXIT APPROVED WITH DEFERRALS**，PR #161 已
 
 V2.0-A：**COMPLETE WITH DEFERRALS**，PR #163 已合并（`9393d43`），审查与整改记录见 [#162](https://github.com/yikkrrtykj/monitor-autoconfig/issues/162)。
 
-V2.0-B0（B 入口资格与底座加固，[#164](https://github.com/yikkrrtykj/monitor-autoconfig/issues/164)）已授权隔离开发：**V2.0-B0 MERGE HOLD / V2.0-B COLLECTION IMPLEMENTATION HOLD / PRODUCTION HOLD**。B0 关闭 [路线图](MASTER-ROADMAP.md) 所列 B 前置门禁；正式 B 采集迁移须另行授权。生产门禁（恢复目录安全约束、swap、core dump、备份容量预警）与 D1–D5 维持原状。开发代理的自审不算独立审查。
+V2.0-B0（B 入口资格与底座加固，[#164](https://github.com/yikkrrtykj/monitor-autoconfig/issues/164)）已授权隔离开发：**V2.0-B0 MERGE HOLD / V2.0-B COLLECTION IMPLEMENTATION HOLD / PRODUCTION HOLD**。B0 关闭 [路线图](MASTER-ROADMAP.md) 所列 B 前置门禁；正式 B 采集迁移须另行授权。生产门禁（恢复目录安全约束、swap、core dump、备份容量预警）与 D1–D5 维持原状。开发代理的自审不算独立审查。Owner 于 2026-12 将中英文双语前端（zh-CN / en-US）列为 V2.0 正式需求：B0 冻结国际化合同（[Frontend Contract 4.4](FRONTEND-CONTRACT.md)），C 建立基础，D 覆盖六视图与大屏，E 双语发布验收；B0 不开发 React 页面。

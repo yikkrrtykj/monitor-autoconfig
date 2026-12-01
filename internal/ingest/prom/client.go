@@ -35,12 +35,13 @@ type Limits struct {
 	MaxSegments      int // binding windows per query
 	MaxFlights       int // distinct queries in flight at once
 	MaxWaiters       int // callers waiting on one flight
+	MaxRequests      int // requests admitted at once, before any database read
 }
 
 // DefaultLimits are the B0 defaults.
 func DefaultLimits() Limits {
 	return Limits{Timeout: 2 * time.Second, MaxConcurrency: 4, MaxResponseBytes: 8 << 20, MaxRange: 7 * 24 * time.Hour,
-		MinStep: 15 * time.Second, MaxPoints: 1440, MaxSeries: 8, MaxSamples: 20_000, MaxSegments: 32, MaxFlights: 16, MaxWaiters: 64}
+		MinStep: 15 * time.Second, MaxPoints: 1440, MaxSeries: 8, MaxSamples: 20_000, MaxSegments: 32, MaxFlights: 16, MaxWaiters: 64, MaxRequests: 128}
 }
 
 // Client issues range queries to one Prometheus.
@@ -51,6 +52,17 @@ type Client struct {
 	slots  chan struct{}
 	// Requests counts HTTP requests sent (observability and tests).
 	requests countingInt
+	// lookback is sent with every query (B0-R09) so Prometheus uses the
+	// same lookback the attribution rules assume, whatever its own
+	// --query.lookback-delta.
+	lookback time.Duration
+}
+
+// setLookback adds the explicit lookback_delta parameter.
+func (c *Client) setLookback(form url.Values) {
+	if c.lookback > 0 {
+		form.Set("lookback_delta", strconv.FormatInt(c.lookback.Milliseconds(), 10)+"ms")
+	}
 }
 
 // NewClient returns a client for base (validated by config: loopback only).
@@ -132,6 +144,7 @@ func (c *Client) QueryRange(ctx context.Context, promql string, start, end time.
 	form.Set("start", promTime(start))
 	form.Set("end", promTime(end))
 	form.Set("step", strconv.FormatInt(int64(step/time.Second), 10))
+	c.setLookback(form)
 	// Prometheus' own per-query timeout, slightly below ours.
 	form.Set("timeout", strconv.FormatInt(max(c.limits.Timeout.Milliseconds()-100, 100), 10)+"ms")
 	return c.post(ctx, "query_range", form, "matrix")
@@ -149,6 +162,7 @@ func (c *Client) QueryInstant(ctx context.Context, promql string, at time.Time) 
 	form := url.Values{}
 	form.Set("query", promql)
 	form.Set("time", promTime(at))
+	c.setLookback(form)
 	form.Set("timeout", strconv.FormatInt(max(c.limits.Timeout.Milliseconds()-100, 100), 10)+"ms")
 	return c.post(ctx, "query", form, "vector")
 }

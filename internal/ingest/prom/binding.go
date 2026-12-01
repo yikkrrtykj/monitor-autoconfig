@@ -33,6 +33,24 @@ type Segment struct {
 	// window is then half-open [From, To) and a sample at To belongs to the
 	// next holder, never to this one.
 	Closed bool `json:"-"`
+	// Others are the windows in which another device (of any Workspace)
+	// held the same target address, within the reach of this segment's
+	// source samples (B0-R09): [From-reach, To].
+	Others []Interval `json:"-"`
+}
+
+// Interval is a half-open holding window [From, To); To is zero while open.
+type Interval struct {
+	From, To time.Time
+}
+
+// overlaps reports whether the holding window intersects the source
+// window (a, b] (Prometheus windows are left-open).
+func (iv Interval) overlaps(a, b time.Time) bool {
+	// A sample at x belongs to the holder when From <= x < To; the source
+	// window holds a < x <= b. They share an instant iff From <= b and
+	// To > a.
+	return !iv.From.After(b) && (iv.To.IsZero() || iv.To.After(a))
 }
 
 // Binding is the resolved, exclusive history of a query subject.
@@ -68,7 +86,7 @@ func parseWindow(from string, to sql.NullString, end time.Time) (time.Time, time
 // target address was held in an overlapping window by a device of another
 // Workspace or another device of this one (the metrics could belong to
 // either), or when the history is too fragmented.
-func resolveBinding(ctx context.Context, tx *sql.Tx, ws, deviceID, portID string, start, end time.Time, maxSegments int) (Binding, error) {
+func resolveBinding(ctx context.Context, tx *sql.Tx, ws, deviceID, portID string, start, end time.Time, reach time.Duration, maxSegments int) (Binding, error) {
 	if portID != "" {
 		var dev string
 		err := tx.QueryRowContext(ctx, `SELECT device_id FROM ports WHERE workspace_id=? AND id=?`, ws, portID).Scan(&dev)
@@ -149,24 +167,52 @@ func resolveBinding(ctx context.Context, tx *sql.Tx, ws, deviceID, portID string
 		}
 	}
 
-	// Exclusivity: nobody else may have held the same target address in an
-	// overlapping window, in any Workspace.
-	for _, seg := range clipped {
-		var other string
-		err := tx.QueryRowContext(ctx, `SELECT workspace_id FROM management_addresses
-			WHERE address=? AND NOT (workspace_id=? AND device_id=?) AND valid_from < ? AND (valid_to IS NULL OR valid_to > ?) LIMIT 1`,
-			seg.Target, ws, deviceID, timefmt.Format(seg.To), timefmt.Format(seg.From)).Scan(&other)
-		if err == nil {
-			return Binding{}, apperr.New(apperr.CodeConflict, "the target address was bound elsewhere in this time range; metrics cannot be attributed")
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
+	// Other holders of the same target address (any Workspace, or another
+	// device of this one) whose windows reach into this segment's source
+	// samples, [From-reach, To]: the service refuses points and freshness
+	// whose source windows intersect them (B0-R09). Bounded like the
+	// history reads.
+	for i, seg := range clipped {
+		rows, err := tx.QueryContext(ctx, `SELECT valid_from, valid_to FROM management_addresses
+			WHERE address=? AND NOT (workspace_id=? AND device_id=?) AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)
+			ORDER BY valid_from LIMIT ?`, seg.Target, ws, deviceID, timefmt.Format(seg.To), timefmt.Format(seg.From.Add(-reach)), maxSegments+1)
+		if err != nil {
 			return Binding{}, err
+		}
+		for rows.Next() {
+			windowRowsRead.add()
+			var from string
+			var to sql.NullString
+			if err := rows.Scan(&from, &to); err != nil {
+				rows.Close()
+				return Binding{}, err
+			}
+			iv := Interval{}
+			if iv.From, err = timefmt.Parse(from); err == nil && to.Valid {
+				iv.To, err = timefmt.Parse(to.String)
+			}
+			if err != nil {
+				rows.Close()
+				return Binding{}, errors.New("unparseable holding window")
+			}
+			clipped[i].Others = append(clipped[i].Others, iv)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return Binding{}, err
+		}
+		if len(clipped[i].Others) > maxSegments {
+			return Binding{}, apperr.New(apperr.CodeConflict, "the target address has too many other holders in this time range; metrics cannot be attributed")
 		}
 	}
 	sort.Slice(clipped, func(i, j int) bool { return clipped[i].From.Before(clipped[j].From) })
 	h := sha256.New()
+	fmt.Fprintf(h, "reach=%d\n", reach)
 	for _, seg := range clipped {
 		fmt.Fprintf(h, "%d|%d|%d|%t|%s|%d\n", seg.BindingFrom.UnixNano(), seg.From.UnixNano(), seg.To.UnixNano(), seg.Closed, seg.Target, seg.IfIndex)
+		for _, o := range seg.Others {
+			fmt.Fprintf(h, "  other %d|%d\n", o.From.UnixNano(), o.To.UnixNano())
+		}
 	}
 	return Binding{Segments: clipped, Fingerprint: hex.EncodeToString(h.Sum(nil))}, nil
 }

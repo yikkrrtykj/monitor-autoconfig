@@ -95,6 +95,7 @@ Network Health 为 Normal、Degraded、Critical 或 Unknown；Coverage 另存必
 - `0004_observation_detail`：观测接口明细、启动代际与完整遍历标志，`device_live_view`。
 - `0005_time_order`：把所有存储时间改写为统一的定宽形式（见下），时刻不变。只追加、带哈希链的 `audit_log`、`audit_anchors` 保持原样，其按时长保留时用 `julianday()` 比较。
 - `0006_history_watermarks`：地址与链路历史水位的索引。
+- `0009_duplicate_ifindex`（B0-R11）：按 0007 的方式重建 `identity_reviews`，增加冲突类型 `duplicate_if_index`，逐行原样复制并保留 revision。`identity_decisions` 先复制保存、删除，再以相同定义与触发器重建并复制回来，任何时刻都没有缺父行的子行。
 - `0008_binding_history`（B0-R05）：管理地址与 ifIndex 历史按时间的索引（有界读取），以及地址的时间索引（排他检查）。
 - `0007_b0_readiness`：
   - 重建 `identity_reviews`（逐行原样复制）：增加 `revision` 与 Stack/组件冲突类型，0003/0005 的索引和生命周期触发器原样重建；
@@ -140,6 +141,10 @@ Network Health 为 Normal、Degraded、Critical 或 Unknown；Coverage 另存必
   - 保留其 LAG 成员关系（完整遍历不会因无法解析冻结端口而结束成员关系）；
   - 设备的实时观测照常记录，端口进入 `component_evidence_missing` 待确认；
   - 同一硬件序列号重新出现时，端口以新的映射窗口恢复，历史中保留冻结间隙。
+- 同一次遍历中的 ifIndex 歧义（B0-R11）：
+  - 一个 ifIndex 被同一次观测中的多个接口报告时，不建立任何映射，相关端口当前的映射窗口结束，保留观测证据，并为每个 ifIndex 开出一条 `duplicate_if_index` 待确认。
+  - 接口按名称键的固定顺序处理，来源的遍历顺序不决定任何结果（映射、事件与待确认相同）。
+  - 处于 conflict 状态的端口与冻结端口相同：进入或保持 conflict 时结束其映射窗口，不提供指标归属，保留 LAG 成员关系；待确认处理后以新的映射窗口恢复。
 - 端口硬件：端口记录所在部件的序列号。同名接口出现在不同序列号上即为不同硬件：旧端口变为 absent、释放名称键（保留全部历史与名称）、结束 ifIndex 映射、LAG 成员与活动链路，再建立新端口身份；业务绑定留在旧端口上，迁移属于配置决定。没有旧证据的端口首次取得部件证据时直接绑定（缺少旧证据不等于发生变化）。成员编号变化导致接口改名时按名称规则建立新端口，不按序列号合并。
 - 夹具与能力边界见 `fixtures/v2/b0-stack/` 与[采集合同](COLLECTION-CONTRACT.md)。
 

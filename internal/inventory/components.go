@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/identity"
 )
@@ -412,6 +414,39 @@ func freezePort(ctx context.Context, tx *sql.Tx, ws, port, now string, result *I
 	}
 	if _, _, err := recordReview(ctx, tx, ws, "port", identity.ConflictComponentEvidence, reason, []string{port},
 		[]string{"name=" + key, "component=" + itf.Component}, map[string]any{"management_address": obs.ManagementAddress, "name": itf.Name, "component": itf.Component}, now); err != nil {
+		return err
+	}
+	result.PortReviews++
+	return nil
+}
+
+// freezeAmbiguousIndex handles a port whose interface shares its ifIndex
+// with another interface of the same walk (B0-R11): the port's current
+// mapping window ends and, once per ifIndex, a review records the walk.
+func freezeAmbiguousIndex(ctx context.Context, tx *sql.Tx, ws, device, port, now string, result *IngestResult, obs identity.Observation, itf identity.Interface, reason string) error {
+	res, err := tx.ExecContext(ctx, `UPDATE port_index_map SET valid_to=? WHERE workspace_id=? AND port_id=? AND valid_to IS NULL`, now, ws, port)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		if err := appendEvent(ctx, tx, ws, now, "ifindex_unverified", port, map[string]any{"if_index_reported": itf.IfIndex, "reason": "duplicate in walk"}); err != nil {
+			return err
+		}
+	}
+	result.PortsFrozen++
+	if reason == "" {
+		return nil
+	}
+	var names []string
+	for _, other := range obs.Interfaces {
+		if other.IfIndex == itf.IfIndex {
+			names = append(names, other.Name)
+		}
+	}
+	sort.Strings(names)
+	if _, _, err := recordReview(ctx, tx, ws, "port", identity.ConflictDuplicateIfIndex, reason, []string{device},
+		[]string{"if_index=" + strconv.Itoa(itf.IfIndex), "names=" + strings.Join(names, ",")},
+		map[string]any{"management_address": obs.ManagementAddress, "if_index": itf.IfIndex, "names": names}, now); err != nil {
 		return err
 	}
 	result.PortReviews++

@@ -24,6 +24,9 @@ const (
 	ConflictStackContinuity   = "stack_continuity_unproven"
 	ConflictComponent         = "component_conflict"
 	ConflictComponentEvidence = "component_evidence_missing"
+	// ConflictDuplicateIfIndex: one ifIndex reported by several interfaces
+	// of one walk (B0-R11).
+	ConflictDuplicateIfIndex = "duplicate_if_index"
 )
 
 // MaxComponents bounds the components of one observation.

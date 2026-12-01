@@ -103,7 +103,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 	if cfg.PrometheusURL != "" {
 		limits := prom.DefaultLimits()
 		limits.Timeout, limits.MaxConcurrency, limits.MaxResponseBytes = cfg.PrometheusTimeout.D(), cfg.PrometheusMaxConcurrency, cfg.PrometheusMaxResponseBytes
-		limits.MaxFlights, limits.MaxWaiters = cfg.MetricsMaxFlights, cfg.MetricsMaxWaiters
+		limits.MaxFlights, limits.MaxWaiters, limits.MaxRequests = cfg.MetricsMaxFlights, cfg.MetricsMaxWaiters, cfg.MetricsMaxRequests
 		client, err := prom.NewClient(cfg.PrometheusURL, limits)
 		if err != nil {
 			closeAll()
