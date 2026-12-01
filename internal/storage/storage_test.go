@@ -966,19 +966,32 @@ func TestBackupWritesNoPlaintextAndSurvivesConcurrentWrites(t *testing.T) {
 	}
 }
 
-func TestBackupRefusesDatabasesLargerThanTheMemoryBound(t *testing.T) {
+func TestDatabasesLargerThanTheDeepCheckBoundAreStillBackedUp(t *testing.T) {
 	dir := t.TempDir()
 	keys := keyring(t, filepath.Join(dir, "keys"))
 	s := openStore(t, filepath.Join(dir, "live.db"), Options{MaxBackupBytes: 64 << 10})
 	seedMarker(t, s, 1000)
-	_, _, err := s.Backup(context.Background(), filepath.Join(dir, "backups"), keys, time.Now())
-	// Refused by the size check before any copy is made (not only by the
-	// later verification bound).
-	if !apperr.Is(err, apperr.CodeUnavailable) || !strings.Contains(err.Error(), "exceeds backup_max_bytes") {
-		t.Fatalf("expected refusal before copying, got %v", err)
+	if dbSize(t, s) <= 64<<10 {
+		t.Fatal("database must exceed the bound for this test")
 	}
-	if got := backupEntries(t, filepath.Join(dir, "backups")); len(got) != 0 {
-		t.Fatalf("refused backup left %v", got)
+	// Creation streams: no memory proportional to the size, so a database
+	// above backup_max_bytes never loses the ability to be backed up.
+	_, backupDir, err := s.Backup(context.Background(), filepath.Join(dir, "backups"), keys, time.Now())
+	if err != nil {
+		t.Fatalf("backup of a database above the deep-check bound: %v", err)
+	}
+	// The in-memory deep check is bounded and refuses with an explanation.
+	if _, err := VerifyBackup(context.Background(), backupDir, keys, 64<<10, ""); !apperr.Is(err, apperr.CodeUnavailable) ||
+		!strings.Contains(err.Error(), "in-memory deep check") {
+		t.Fatalf("deep check above the bound must be refused: %v", err)
+	}
+	// Streaming verification and restore (checked as a database on disk)
+	// still work.
+	if _, err := verifyStreaming(backupDir, keys); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RestoreIsolated(context.Background(), backupDir, filepath.Join(dir, "restored.db"), keys, 64<<10, ""); err != nil {
+		t.Fatalf("restore above the deep-check bound: %v", err)
 	}
 }
 

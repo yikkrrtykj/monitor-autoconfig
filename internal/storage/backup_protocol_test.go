@@ -39,23 +39,22 @@ func growBy(t *testing.T, s *Store, start, rows int) {
 	}
 }
 
-// F-04: the size check and the copy share one pinned read snapshot. The
-// database grows far beyond the bound between the check and the copy (from
-// another connection); the copy still equals the checked size, so no
-// allocation beyond the bound happens, and the backup holds exactly the
-// snapshot (the growth is absent).
-func TestBackupCopyIsBoundedByThePinnedSnapshot(t *testing.T) {
+// F-04: page reading, integrity checks and the size all come from one
+// pinned read snapshot. The database grows by ~4 MB from another connection
+// after the snapshot is pinned; the backup holds exactly the snapshot (same
+// size, growth absent), and the backup never holds more than one chunk of
+// plaintext in memory (see TestBackupResourceProfile for measurements).
+func TestBackupIsExactlyThePinnedSnapshot(t *testing.T) {
 	dir := t.TempDir()
 	keys := keyring(t, filepath.Join(dir, "keys"))
 	s := openStore(t, filepath.Join(dir, "live.db"), Options{})
 	seedMarker(t, s, 200)
 	before := dbSize(t, s)
-	s.opts.MaxBackupBytes = before + 64<<10 // little headroom
 	grew := false
 	backupTestHook = func(stage string) {
 		if stage == "pinned" && !grew {
 			grew = true
-			growBy(t, s, 100000, 2000) // ~4 MB, far past the bound
+			growBy(t, s, 100000, 2000)
 		}
 	}
 	defer func() { backupTestHook = nil }()
@@ -63,28 +62,22 @@ func TestBackupCopyIsBoundedByThePinnedSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("backup of the pinned snapshot must succeed: %v", err)
 	}
-	if !grew || dbSize(t, s) <= s.opts.MaxBackupBytes {
-		t.Fatal("test did not grow the live database beyond the bound")
+	if !grew || dbSize(t, s) < before+2<<20 {
+		t.Fatal("test did not grow the live database")
 	}
-	if m.PlainBytes != before || m.PlainBytes > s.opts.MaxBackupBytes {
-		t.Fatalf("copied %d bytes; pinned snapshot was %d, bound %d", m.PlainBytes, before, s.opts.MaxBackupBytes)
+	if m.PlainBytes != before {
+		t.Fatalf("backup holds %d bytes; the pinned snapshot was %d", m.PlainBytes, before)
 	}
 	target := filepath.Join(dir, "restored.db")
 	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0, ""); err != nil {
 		t.Fatal(err)
 	}
 	restored := openStore(t, target, Options{})
-	var growth int
+	var growth, markers int
 	restored.Reader().QueryRow(`SELECT count(*) FROM inventory_events WHERE kind='growth'`).Scan(&growth)
-	if growth != 0 {
-		t.Fatalf("backup is not the pinned snapshot: %d rows written after the check", growth)
-	}
-	// A database already over the bound is refused before any copy.
-	s.opts.MaxBackupBytes = dbSize(t, s) - 1
-	copied := false
-	backupTestHook = func(stage string) { copied = copied || stage == "pinned" }
-	if _, _, err := s.Backup(context.Background(), filepath.Join(dir, "backups"), keys, time.Now()); !apperr.Is(err, apperr.CodeUnavailable) || copied {
-		t.Fatalf("over-bound database must be refused before copying: copied=%v err=%v", copied, err)
+	restored.Reader().QueryRow(`SELECT count(*) FROM inventory_events WHERE kind='marker'`).Scan(&markers)
+	if growth != 0 || markers != 200 {
+		t.Fatalf("backup is not the pinned snapshot: growth=%d markers=%d", growth, markers)
 	}
 }
 

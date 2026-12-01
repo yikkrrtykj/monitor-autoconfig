@@ -21,7 +21,6 @@ import (
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/flock"
-	sqlite "modernc.org/sqlite"
 )
 
 // BackupFormat identifies an instance-level SQLite backup. It is not a
@@ -115,18 +114,12 @@ func (s *Store) Backup(ctx context.Context, root string, signer Signer, now time
 	if _, err := cleanupLocked(root); err != nil {
 		return BackupManifest{}, "", fmt.Errorf("clean incomplete backups: %w", err)
 	}
-	plain, schema, err := s.copyToMemory(ctx)
-	if err != nil {
-		return BackupManifest{}, "", err
-	}
 	id, err := newBackupID(now)
 	if err != nil {
-		clear(plain)
 		return BackupManifest{}, "", err
 	}
 	staging := filepath.Join(root, stagingPrefix+id)
 	if err := os.Mkdir(staging, 0o700); err != nil {
-		clear(plain)
 		return BackupManifest{}, "", fmt.Errorf("create backup staging directory: %w", err)
 	}
 	committed := false
@@ -135,18 +128,26 @@ func (s *Store) Backup(ctx context.Context, root string, signer Signer, now time
 			_ = os.RemoveAll(staging)
 		}
 	}()
-	manifest, keyID, err := writeBackupFiles(staging, id, plain, schema, signer, now)
-	// The plaintext is released before verification decrypts its own copy,
-	// so two full plaintext copies never coexist across the two phases.
-	clear(plain)
-	plain = nil
+	key, err := signer.DeriveKey(signer.ActiveID(), []byte(id), encPurpose)
+	if err != nil {
+		return BackupManifest{}, "", fmt.Errorf("derive backup key: %w", err)
+	}
+	dbPath := filepath.Join(staging, backupDBName)
+	plainSum, plainBytes, schema, err := s.streamSnapshot(ctx, dbPath, id, key)
+	if err != nil {
+		return BackupManifest{}, "", err
+	}
+	manifest, keyID, err := writeBackupManifest(staging, id, plainSum, plainBytes, schema, signer, now)
 	if err != nil {
 		return BackupManifest{}, "", err
 	}
 	if backupTestHook != nil {
 		backupTestHook("staged")
 	}
-	if _, err := verifyLocked(ctx, staging, signer, s.opts.MaxBackupBytes); err != nil {
+	// Post-write verification streams: authenticated decryption of every
+	// chunk must reproduce exactly the bytes whose integrity was checked in
+	// the pinned snapshot (same SHA-256 and length).
+	if _, err := verifyStreaming(staging, signer); err != nil {
 		return BackupManifest{}, "", fmt.Errorf("post-write verification: %w", err)
 	}
 	dir := filepath.Join(root, id)
@@ -170,25 +171,16 @@ func (s *Store) Backup(ctx context.Context, root string, signer Signer, now time
 	return manifest, dir, nil
 }
 
-// writeBackupFiles encrypts plain into dir and writes the manifest, checksum
-// and (last) the authentication file.
-func writeBackupFiles(dir, id string, plain []byte, schema int, signer Signer, now time.Time) (BackupManifest, string, error) {
-	plainSum := sha256.Sum256(plain)
-	key, err := signer.DeriveKey(signer.ActiveID(), []byte(id), encPurpose)
-	if err != nil {
-		return BackupManifest{}, "", fmt.Errorf("derive backup key: %w", err)
-	}
-	dbPath := filepath.Join(dir, backupDBName)
-	if err := writeEncrypted(dbPath, plain, id, key); err != nil {
-		return BackupManifest{}, "", fmt.Errorf("encrypt backup: %w", err)
-	}
-	digest, size, err := fileSHA256(dbPath)
+// writeBackupManifest writes the manifest, checksum and (last) the
+// authentication file for the encrypted database already in dir.
+func writeBackupManifest(dir, id, plainSum string, plainBytes int64, schema int, signer Signer, now time.Time) (BackupManifest, string, error) {
+	digest, size, err := fileSHA256(filepath.Join(dir, backupDBName))
 	if err != nil {
 		return BackupManifest{}, "", err
 	}
 	manifest := BackupManifest{Format: BackupFormat, FormatVersion: 1, Scope: "instance", ID: id,
 		CreatedAt: now.UTC().Format(time.RFC3339Nano), SchemaVersion: schema, DBFile: backupDBName,
-		DBSHA256: digest, DBBytes: size, PlainSHA256: hex.EncodeToString(plainSum[:]), PlainBytes: int64(len(plain)),
+		DBSHA256: digest, DBBytes: size, PlainSHA256: plainSum, PlainBytes: plainBytes,
 		Encryption: encryptionScheme}
 	raw, keyID, mac, err := signManifest(&manifest, signer)
 	if err != nil {
@@ -207,119 +199,121 @@ func writeBackupFiles(dir, id string, plain []byte, schema int, signer Signer, n
 	return manifest, keyID, syncDir(dir)
 }
 
-type backupConn interface {
-	NewBackup(dstURI string) (*sqlite.Backup, error)
-}
-
-type serializer interface {
-	Serialize() ([]byte, error)
-}
-
 type deserializer interface {
 	Deserialize(buf []byte) error
 }
 
 // backupTestHook, when set by tests, is called at named points: "pinned"
-// inside the pinned read snapshot after the size check and before the copy;
-// "staged" after the staging directory is fully written, before it is
-// verified and committed.
+// inside the pinned read snapshot after the size check and before any page
+// is read; "staged" after the staging directory is fully written, before it
+// is verified and committed.
 var backupTestHook func(stage string)
 
-// copyToMemory copies the live database into an in-memory database through
-// the online backup API. One explicit read transaction on the source
-// connection pins the snapshot: the page count is read and checked against
-// MaxBackupBytes inside it, and the copy runs inside the same snapshot, so
-// the copied size can never exceed what was checked even while other
-// connections keep writing (F-04). Allocation therefore stays bounded by the
-// checked size; nothing is copied when the database is over the bound.
-//
-// Peak memory: the in-memory database and its serialised form coexist
-// briefly (about 2x the database size); the in-memory database is closed
-// before the caller encrypts.
-func (s *Store) copyToMemory(ctx context.Context) ([]byte, int, error) {
+// streamSnapshot writes the encrypted backup of the live database to path
+// (F-04). One explicit read transaction on a reader connection pins a
+// snapshot (committed WAL content included, the writer is not held). Inside
+// it integrity_check,
+// foreign_key_check and the schema version run on that very snapshot, and
+// its pages are read in order from sqlite_dbpage and streamed through the
+// chunked encryptor. No plaintext database is ever materialised: memory use
+// is one 64 KiB chunk plus SQLite's page cache, independent of the database
+// size. It returns the plaintext SHA-256, length and schema version.
+func (s *Store) streamSnapshot(ctx context.Context, path, id string, key []byte) (string, int64, int, error) {
 	conn, err := s.reader.Conn(ctx)
 	if err != nil {
-		return nil, 0, classify("backup source", err)
+		return "", 0, 0, classify("backup source", err)
 	}
 	defer conn.Close()
-	var plain []byte
+	var sum string
+	var size int64
 	var schema int
 	err = conn.Raw(func(dc any) error {
-		src, ok := dc.(backupConn)
-		if !ok {
-			return errors.New("sqlite driver does not support online backup")
-		}
 		exec, ok := dc.(driver.ExecerContext)
-		if !ok {
+		q, ok2 := dc.(driver.QueryerContext)
+		if !ok || !ok2 {
 			return errors.New("sqlite driver cannot execute statements")
 		}
 		if _, err := exec.ExecContext(ctx, "BEGIN", nil); err != nil {
 			return err
 		}
 		defer exec.ExecContext(context.WithoutCancel(ctx), "ROLLBACK", nil)
-		size, err := pinnedSize(ctx, dc)
+		pages, pageSize, err := pinnedPages(ctx, q)
 		if err != nil {
 			return err
 		}
-		if size > s.opts.MaxBackupBytes {
-			return apperr.New(apperr.CodeUnavailable, fmt.Sprintf(
-				"database (%d bytes) exceeds backup_max_bytes (%d); refusing rather than staging plaintext on disk",
-				size, s.opts.MaxBackupBytes))
-		}
+		size = pages * pageSize
 		if backupTestHook != nil {
 			backupTestHook("pinned")
 		}
-		bk, err := src.NewBackup(":memory:")
+		if schema, err = checkDriverConn(ctx, dc.(driver.Conn)); err != nil {
+			return fmt.Errorf("database failed verification before backup: %w", err)
+		}
+		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			return err
 		}
-		if _, err := bk.Step(-1); err != nil {
-			bk.Finish()
-			return err
-		}
-		dst, err := bk.Commit()
+		defer file.Close()
+		buffered := bufio.NewWriterSize(file, 1<<20)
+		enc, err := newEncryptWriter(buffered, id, key, size)
 		if err != nil {
 			return err
 		}
-		defer dst.Close()
-		if schema, err = checkDriverConn(ctx, dst); err != nil {
-			return fmt.Errorf("in-memory copy failed verification: %w", err)
-		}
-		ser, ok := dst.(serializer)
-		if !ok {
-			return errors.New("sqlite driver does not support serialisation")
-		}
-		plain, err = ser.Serialize()
+		hash := sha256.New()
+		rows, err := q.QueryContext(ctx, "SELECT pgno, data FROM sqlite_dbpage ORDER BY pgno", nil)
 		if err != nil {
+			return fmt.Errorf("read database pages: %w", err)
+		}
+		defer rows.Close()
+		values := make([]driver.Value, 2)
+		var next int64 = 1
+		for {
+			if err := rows.Next(values); err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				return err
+			}
+			pgno, _ := values[0].(int64)
+			page, _ := values[1].([]byte)
+			if pgno != next || int64(len(page)) != pageSize {
+				return apperr.New(apperr.CodeIntegrity, fmt.Sprintf("unexpected page %d (%d bytes) in pinned snapshot", pgno, len(page)))
+			}
+			if pgno == 1 && len(page) >= 100 {
+				// The header carries the WAL file format (bytes 18-19 = 2);
+				// the backup is a rollback-journal file so it opens anywhere.
+				// The store switches a restored file back to WAL on open.
+				page = append([]byte(nil), page...)
+				page[18], page[19] = 1, 1
+			}
+			hash.Write(page)
+			if _, err := enc.Write(page); err != nil {
+				return err
+			}
+			next++
+		}
+		if next-1 != pages {
+			return apperr.New(apperr.CodeIntegrity, fmt.Sprintf("pinned snapshot yielded %d of %d pages", next-1, pages))
+		}
+		if err := enc.Close(); err != nil {
 			return err
 		}
-		if got := int64(len(plain)); got != size {
-			// Cannot happen inside one snapshot; refuse rather than trust it.
-			clear(plain)
-			plain = nil
-			return apperr.New(apperr.CodeIntegrity, fmt.Sprintf("backup copy size %d differs from pinned snapshot size %d", got, size))
+		if err := buffered.Flush(); err != nil {
+			return err
 		}
-		if len(plain) >= 100 {
-			// The page header still carries the source's WAL file format
-			// (bytes 18-19 = 2). Mark the copy as a rollback-journal database
-			// so it can be deserialised in memory and opened anywhere; the
-			// store switches a restored file back to WAL when it opens it.
-			plain[18], plain[19] = 1, 1
+		if err := file.Sync(); err != nil {
+			return err
 		}
-		return nil
+		sum = hex.EncodeToString(hash.Sum(nil))
+		return file.Close()
 	})
 	if err != nil {
-		return nil, 0, classify("online backup", err)
+		return "", 0, 0, classify("online backup", err)
 	}
-	return plain, schema, nil
+	return sum, size, schema, nil
 }
 
-// pinnedSize reads page_count * page_size inside the open read transaction.
-func pinnedSize(ctx context.Context, dc any) (int64, error) {
-	q, ok := dc.(driver.QueryerContext)
-	if !ok {
-		return 0, errors.New("sqlite driver cannot query")
-	}
+// pinnedPages reads page_count and page_size inside the open transaction.
+func pinnedPages(ctx context.Context, q driver.QueryerContext) (int64, int64, error) {
 	read := func(stmt string) (int64, error) {
 		rows, err := q.QueryContext(ctx, stmt, nil)
 		if err != nil {
@@ -338,13 +332,10 @@ func pinnedSize(ctx context.Context, dc any) (int64, error) {
 	}
 	pages, err := read("PRAGMA page_count")
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	pageSize, err := read("PRAGMA page_size")
-	if err != nil {
-		return 0, err
-	}
-	return pages * pageSize, nil
+	return pages, pageSize, err
 }
 
 func signManifest(m *BackupManifest, signer Signer) ([]byte, string, string, error) {
@@ -388,10 +379,9 @@ func verifyLocked(ctx context.Context, dir string, signer Signer, maxBytes int64
 	return m, err
 }
 
-func openBackup(ctx context.Context, dir string, signer Signer, maxBytes int64) (BackupManifest, []byte, error) {
-	if maxBytes <= 0 {
-		maxBytes = DefaultMaxBackupBytes
-	}
+// loadManifest authenticates the manifest, checks the ciphertext hash and
+// size, and derives the decryption key. Nothing is decrypted.
+func loadManifest(dir string, signer Signer) (BackupManifest, []byte, error) {
 	raw, err := readBounded(filepath.Join(dir, backupManifestName), maxManifestBytes)
 	if err != nil {
 		return BackupManifest{}, nil, apperr.Wrap(apperr.CodeIntegrity, "backup manifest unreadable", err)
@@ -420,11 +410,7 @@ func openBackup(ctx context.Context, dir string, signer Signer, maxBytes int64) 
 	if m.SchemaVersion < 1 || m.SchemaVersion > LatestSchemaVersion() {
 		return BackupManifest{}, nil, apperr.New(apperr.CodeSchemaTooNew, "backup schema version is not supported by this binary")
 	}
-	if m.PlainBytes > maxBytes {
-		return BackupManifest{}, nil, apperr.New(apperr.CodeUnavailable, "backup is larger than backup_max_bytes")
-	}
-	dbPath := filepath.Join(dir, backupDBName)
-	digest, size, err := fileSHA256(dbPath)
+	digest, size, err := fileSHA256(filepath.Join(dir, backupDBName))
 	if err != nil {
 		return BackupManifest{}, nil, apperr.Wrap(apperr.CodeIntegrity, "backup database unreadable", err)
 	}
@@ -435,19 +421,66 @@ func openBackup(ctx context.Context, dir string, signer Signer, maxBytes int64) 
 	if err != nil {
 		return BackupManifest{}, nil, apperr.Wrap(apperr.CodeIntegrity, "backup key unavailable or revoked", err)
 	}
-	file, err := os.Open(dbPath)
+	return m, key, nil
+}
+
+// decryptTo streams the authenticated plaintext of the backup in dir to
+// sink and checks it against the manifest's SHA-256 and length.
+func decryptTo(dir string, m BackupManifest, key []byte, sink func([]byte) error) error {
+	file, err := os.Open(filepath.Join(dir, backupDBName))
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	total, err := decryptStream(bufio.NewReader(file), m.ID, key, m.PlainBytes, func(p []byte) error {
+		hash.Write(p)
+		return sink(p)
+	})
+	if err != nil {
+		return apperr.Wrap(apperr.CodeIntegrity, "backup decryption failed", err)
+	}
+	if hex.EncodeToString(hash.Sum(nil)) != m.PlainSHA256 || total != m.PlainBytes {
+		return apperr.New(apperr.CodeIntegrity, "decrypted backup does not match its manifest")
+	}
+	return nil
+}
+
+// verifyStreaming authenticates every chunk and checks the plaintext hash
+// and length against the authenticated manifest, holding one chunk at a
+// time. It is the post-write check of Backup: the plaintext hash was taken
+// from the pinned snapshot whose integrity was checked.
+func verifyStreaming(dir string, signer Signer) (BackupManifest, error) {
+	m, key, err := loadManifest(dir, signer)
+	if err != nil {
+		return BackupManifest{}, err
+	}
+	return m, decryptTo(dir, m, key, func([]byte) error { return nil })
+}
+
+// openBackup decrypts the backup into memory and checks integrity, foreign
+// keys and schema on an in-memory database (the deep check of
+// backup-verify). Peak memory is about twice the database size, so it is
+// refused above maxBytes (backup_max_bytes); larger backups are still
+// verified by streaming authentication and checked as a database on
+// restore. The backup directory lock serialises such checks.
+func openBackup(ctx context.Context, dir string, signer Signer, maxBytes int64) (BackupManifest, []byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxBackupBytes
+	}
+	m, key, err := loadManifest(dir, signer)
 	if err != nil {
 		return BackupManifest{}, nil, err
 	}
-	plain, err := decryptBytes(bufio.NewReader(file), m.ID, key, m.PlainBytes)
-	file.Close()
-	if err != nil {
-		return BackupManifest{}, nil, apperr.Wrap(apperr.CodeIntegrity, "backup decryption failed", err)
+	if m.PlainBytes > maxBytes {
+		return BackupManifest{}, nil, apperr.New(apperr.CodeUnavailable, fmt.Sprintf(
+			"backup (%d bytes) is larger than backup_max_bytes (%d) for an in-memory deep check; its authenticity was verified by streaming and backup-restore checks it as a database on disk",
+			m.PlainBytes, maxBytes))
 	}
-	sum := sha256.Sum256(plain)
-	if hex.EncodeToString(sum[:]) != m.PlainSHA256 || int64(len(plain)) != m.PlainBytes {
+	plain := make([]byte, 0, m.PlainBytes)
+	if err := decryptTo(dir, m, key, func(p []byte) error { plain = append(plain, p...); return nil }); err != nil {
 		clear(plain)
-		return BackupManifest{}, nil, apperr.New(apperr.CodeIntegrity, "decrypted backup does not match its manifest")
+		return BackupManifest{}, nil, err
 	}
 	schema, err := verifyInMemory(ctx, plain)
 	if err != nil {
@@ -481,27 +514,51 @@ func RestoreIsolated(ctx context.Context, dir, target string, signer Signer, max
 		}
 		defer lock.Release()
 	}
-	m, plain, err := openBackup(ctx, dir, signer, maxBytes)
-	defer clear(plain)
+	m, key, err := loadManifest(dir, signer)
 	if err != nil {
 		return BackupManifest{}, err
 	}
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return BackupManifest{}, err
 	}
-	// Unique temporary name (O_EXCL), then a hard link to the target: the
-	// link fails if the target appeared meanwhile, so a concurrent restore
-	// can never overwrite another one.
+	// Stream the authenticated plaintext into a unique temporary file
+	// (O_EXCL never follows a link), check that file as a database, then
+	// hard-link it to the target: the link fails if the target appeared
+	// meanwhile, so a concurrent restore can never overwrite another one.
+	// Memory use is one chunk, whatever the database size.
 	suffix := make([]byte, 8)
 	if _, err := rand.Read(suffix); err != nil {
 		return BackupManifest{}, err
 	}
 	temp := target + ".restoring-" + hex.EncodeToString(suffix)
-	if err := writeFileSync(temp, plain); err != nil {
-		_ = os.Remove(temp)
+	file, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
 		return BackupManifest{}, err
 	}
 	defer os.Remove(temp)
+	buffered := bufio.NewWriterSize(file, 1<<20)
+	if err := decryptTo(dir, m, key, func(p []byte) error { _, err := buffered.Write(p); return err }); err != nil {
+		file.Close()
+		return BackupManifest{}, err
+	}
+	if err := buffered.Flush(); err != nil {
+		file.Close()
+		return BackupManifest{}, err
+	}
+	if err := file.Sync(); err != nil {
+		file.Close()
+		return BackupManifest{}, err
+	}
+	if err := file.Close(); err != nil {
+		return BackupManifest{}, err
+	}
+	schema, err := checkDatabaseFile(ctx, temp)
+	if err != nil {
+		return BackupManifest{}, apperr.Wrap(apperr.CodeIntegrity, "restored database failed verification", err)
+	}
+	if schema != m.SchemaVersion {
+		return BackupManifest{}, apperr.New(apperr.CodeIntegrity, "backup schema version does not match manifest")
+	}
 	if err := os.Link(temp, target); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return BackupManifest{}, apperr.New(apperr.CodeConflict, "restore target appeared during restore")
@@ -749,4 +806,27 @@ func syncDir(path string) error {
 	}
 	defer dir.Close()
 	return dir.Sync()
+}
+
+// checkDatabaseFile runs integrity, foreign key and schema checks on a
+// database file opened read-only.
+func checkDatabaseFile(ctx context.Context, path string) (int, error) {
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	var schema int
+	err = conn.Raw(func(dc any) error {
+		var err error
+		schema, err = checkDriverConn(ctx, dc.(driver.Conn))
+		return err
+	})
+	return schema, err
 }
