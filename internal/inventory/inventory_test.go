@@ -28,6 +28,62 @@ func setup(t *testing.T) (*inventory.Repository, *storage.Store) {
 	return inventory.New(s), s
 }
 
+// Paging helpers: tests read every page through the bounded API.
+func allDevices(t *testing.T, repo *inventory.Repository, ws string) ([]inventory.DeviceView, error) {
+	t.Helper()
+	var out []inventory.DeviceView
+	page := inventory.Page{Limit: 7}
+	for {
+		items, next, err := repo.DevicesPage(ctx, ws, page)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, items...)
+		if next == "" {
+			return out, nil
+		}
+		page.After = next
+	}
+}
+
+func allPorts(t *testing.T, repo *inventory.Repository, ws, device string) ([]inventory.PortView, error) {
+	t.Helper()
+	var out []inventory.PortView
+	page := inventory.Page{Limit: 3}
+	for {
+		items, next, err := repo.PortsPage(ctx, ws, device, page)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, items...)
+		if next == "" {
+			return out, nil
+		}
+		page.After = next
+	}
+}
+
+func allLinks(t *testing.T, repo *inventory.Repository, ws string, expired bool) ([]inventory.LinkView, error) {
+	t.Helper()
+	items, next, err := repo.LinksPage(ctx, ws, expired, inventory.Page{Limit: inventory.MaxPageSize})
+	if next != "" {
+		t.Fatal("unexpected second page")
+	}
+	return items, err
+}
+
+func allReviews(t *testing.T, repo *inventory.Repository, ws string) ([]inventory.ReviewView, error) {
+	t.Helper()
+	items, _, err := repo.ReviewsPage(ctx, ws, "", inventory.Page{Limit: inventory.MaxPageSize})
+	return items, err
+}
+
+func allBindings(t *testing.T, repo *inventory.Repository, ws string) ([]inventory.BindingView, error) {
+	t.Helper()
+	items, _, err := repo.BindingsPage(ctx, ws, inventory.Page{Limit: inventory.MaxPageSize})
+	return items, err
+}
+
 func core(minute int, address, serial, host string, itfs ...identity.Interface) identity.Observation {
 	return identity.Observation{ObservedAt: testutil.Clock(minute), Source: "fixture", ManagementAddress: address,
 		Hostname: host, SysObjectID: "1.3.6.1.4.1.9.1.2066", Vendor: "cisco", Serial: serial, BootEpoch: "boot-1",
@@ -49,7 +105,7 @@ func ingest(t *testing.T, repo *inventory.Repository, ws string, obs identity.Ob
 
 func device(t *testing.T, repo *inventory.Repository, ws, id string) inventory.DeviceView {
 	t.Helper()
-	d, err := repo.Device(ctx, ws, id, true)
+	d, err := repo.Device(ctx, ws, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +123,7 @@ func activeAddress(d inventory.DeviceView) string {
 
 func portByKey(t *testing.T, repo *inventory.Repository, ws, dev, key string) inventory.PortView {
 	t.Helper()
-	ports, err := repo.Ports(ctx, ws, dev)
+	ports, err := allPorts(t, repo, ws, dev)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +138,7 @@ func portByKey(t *testing.T, repo *inventory.Repository, ws, dev, key string) in
 
 func eventKinds(t *testing.T, repo *inventory.Repository, ws string) []string {
 	t.Helper()
-	events, err := repo.Events(ctx, ws, 0, 500)
+	events, _, err := repo.EventsPage(ctx, ws, inventory.Page{Limit: 500})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +238,7 @@ func TestWeakEvidenceNeverMergesHistory(t *testing.T) {
 	if hostOnly.Decision.Action != identity.ActionReview {
 		t.Fatalf("hostname-only match attached: %+v", hostOnly.Decision)
 	}
-	devices, _ := repo.Devices(ctx, "ws-a", true)
+	devices, _ := allDevices(t, repo, "ws-a")
 	if len(devices) != 1 {
 		t.Fatalf("weak evidence created or merged devices: %d", len(devices))
 	}
@@ -206,33 +262,54 @@ func TestProvisionalDeviceCannotBeUpgradedByAddressAlone(t *testing.T) {
 
 func TestConflictingStrongEvidenceFailsClosed(t *testing.T) {
 	repo, _ := setup(t)
-	a := ingest(t, repo, "ws-a", identity.Observation{ObservedAt: testutil.Clock(0), Source: "fixture", ManagementAddress: "192.0.2.1",
-		Vendor: "cisco", Serial: "FOC1111A1AA", ChassisID: "02:00:00:00:00:01", ChassisVerified: true, BootEpoch: "b", Kind: "switch", Role: "core"})
-	b := ingest(t, repo, "ws-a", identity.Observation{ObservedAt: testutil.Clock(1), Source: "fixture", ManagementAddress: "192.0.2.2",
-		Vendor: "cisco", Serial: "FOC2222B2BB", ChassisID: "02:00:00:00:00:02", ChassisVerified: true, BootEpoch: "b", Kind: "switch", Role: "access"})
-	// Serial of A with chassis of B: two devices match.
-	mixed := ingest(t, repo, "ws-a", identity.Observation{ObservedAt: testutil.Clock(2), Source: "fixture", ManagementAddress: "192.0.2.3",
-		Vendor: "cisco", Serial: "FOC1111A1AA", ChassisID: "02:00:00:00:00:02", ChassisVerified: true, BootEpoch: "b", Kind: "switch", Role: "core"})
-	if mixed.Decision.Action != identity.ActionReview || len(mixed.Decision.Candidates) != 2 {
+	obs := func(minute int, address, serial, mac, role string) identity.Observation {
+		return identity.Observation{ObservedAt: testutil.Clock(minute), Source: "fixture", ManagementAddress: address,
+			Vendor: "cisco", Serial: serial, ChassisID: mac, ChassisVerified: true, ChassisIDSubtype: identity.ChassisSubtypeMAC,
+			BootEpoch: "b", Kind: "switch", Role: role}
+	}
+	a := ingest(t, repo, "ws-a", obs(0, "192.0.2.1", "FOC1111A1AA", "02:00:00:00:00:01", "core"))
+	b := ingest(t, repo, "ws-a", obs(1, "192.0.2.2", "FOC2222B2BB", "02:00:00:00:00:02", "access"))
+	// Policy 2: chassis of A unchanged, serial changed (supervisor swap,
+	// stack switchover, replacement or misreport): review, A becomes
+	// 'conflict', nothing of the new serial is recorded on A.
+	swap := ingest(t, repo, "ws-a", obs(2, "192.0.2.1", "FOC9999Z9ZZ", "02:00:00:00:00:01", "core"))
+	if swap.Decision.Action != identity.ActionReview || swap.Decision.ConflictType != identity.ConflictSameKind ||
+		swap.Disposition != inventory.DispositionIsolated {
+		t.Fatalf("same-kind conflict must be reviewed and isolated: %+v", swap)
+	}
+	if d := device(t, repo, "ws-a", a.Decision.DeviceID); d.IdentityState != "conflict" {
+		t.Fatalf("device A must be marked conflict, got %s", d.IdentityState)
+	}
+	// While A is in conflict even its own unchanged evidence is reviewed, not attached.
+	again := ingest(t, repo, "ws-a", obs(3, "192.0.2.1", "FOC1111A1AA", "02:00:00:00:00:01", "core"))
+	if again.Decision.ConflictType != identity.ConflictDeviceInConflict {
+		t.Fatalf("a device in conflict must not attach until resolved: %+v", again.Decision)
+	}
+	// Serial of B with chassis of a third device C: two devices match.
+	c := ingest(t, repo, "ws-a", obs(4, "192.0.2.3", "FOC3333C3CC", "02:00:00:00:00:03", "access"))
+	mixed := ingest(t, repo, "ws-a", obs(5, "192.0.2.4", "FOC2222B2BB", "02:00:00:00:00:03", "core"))
+	if mixed.Decision.ConflictType != identity.ConflictMultipleStrong || len(mixed.Decision.Candidates) != 2 {
 		t.Fatalf("multi-device strong match must be reviewed: %+v", mixed.Decision)
 	}
-	// Chassis of A with a different serial (e.g. supervisor swap): conflict.
-	swap := ingest(t, repo, "ws-a", identity.Observation{ObservedAt: testutil.Clock(3), Source: "fixture", ManagementAddress: "192.0.2.1",
-		Vendor: "cisco", Serial: "FOC9999Z9ZZ", ChassisID: "02:00:00:00:00:01", ChassisVerified: true, BootEpoch: "b", Kind: "switch", Role: "core"})
-	if swap.Decision.Action != identity.ActionReview || swap.Decision.Reason != "conflicting strong evidence of the same kind" {
-		t.Fatalf("same-kind conflict must be reviewed: %+v", swap.Decision)
+	for _, id := range []string{b.Decision.DeviceID, c.Decision.DeviceID} {
+		if d := device(t, repo, "ws-a", id); d.IdentityState != "conflict" {
+			t.Fatalf("%s must be in conflict after a multi-device match", id)
+		}
 	}
-	for _, id := range []string{a.Decision.DeviceID, b.Decision.DeviceID} {
+	for _, id := range []string{a.Decision.DeviceID, b.Decision.DeviceID, c.Decision.DeviceID} {
 		d := device(t, repo, "ws-a", id)
 		for _, e := range d.Evidence {
-			if e.Kind == "serial" && *e.Value == "FOC9999Z9ZZ" {
+			if e.Kind == "serial" && e.To == nil && *e.Value == "FOC9999Z9ZZ" {
 				t.Fatal("conflicting serial was recorded")
 			}
 		}
+		if len(d.Addresses) != 1 {
+			t.Fatalf("%s address history changed by a reviewed observation: %+v", id, d.Addresses)
+		}
 	}
-	reviews, _ := repo.Reviews(ctx, "ws-a")
-	if len(reviews) != 2 {
-		t.Fatalf("expected 2 pending reviews, got %d", len(reviews))
+	reviews, _ := allReviews(t, repo, "ws-a")
+	if len(reviews) != 3 {
+		t.Fatalf("expected 3 pending reviews, got %d", len(reviews))
 	}
 	if identity.RetirementEligible("conflict", "unreachable") || identity.RetirementEligible("provisional", "unreachable") ||
 		identity.RetirementEligible("verified", "unknown") {
@@ -263,7 +340,7 @@ func TestPlaceholderSerialAndUnverifiedMACAreNotIdentity(t *testing.T) {
 			t.Fatalf("serial %q produced %+v", serial, res.Decision)
 		}
 	}
-	devices, _ := repo.Devices(ctx, "ws-a", true)
+	devices, _ := allDevices(t, repo, "ws-a")
 	if len(devices) != 4 {
 		t.Fatalf("shared unverified MAC merged devices: %d", len(devices))
 	}
@@ -375,7 +452,7 @@ func TestLAGMembershipAndKinds(t *testing.T) {
 
 func chassisObs(minute int, address, mac string, ports ...string) identity.Observation {
 	o := identity.Observation{ObservedAt: testutil.Clock(minute), Source: "fixture", ManagementAddress: address,
-		ChassisID: mac, ChassisVerified: true, BootEpoch: "b", Kind: "switch", Role: "access", CompleteInterfaces: false}
+		ChassisID: mac, ChassisVerified: true, ChassisIDSubtype: identity.ChassisSubtypeMAC, BootEpoch: "b", Kind: "switch", Role: "access", CompleteInterfaces: false}
 	for i, p := range ports {
 		o.Interfaces = append(o.Interfaces, itf(100+i, p, 6))
 	}
@@ -407,7 +484,7 @@ func TestLinkRewireAndExpiryDoNotKeepGhostEdges(t *testing.T) {
 	if len(moved.Replaced) != 1 || moved.Replaced[0] != first.LinkID {
 		t.Fatalf("rewire did not expire the old link: %+v", moved)
 	}
-	active, _ := repo.Links(ctx, "ws-a", false)
+	active, _ := allLinks(t, repo, "ws-a", false)
 	if len(active) != 1 || active[0].ID != moved.LinkID {
 		t.Fatalf("active links: %+v", active)
 	}
@@ -420,11 +497,11 @@ func TestLinkRewireAndExpiryDoNotKeepGhostEdges(t *testing.T) {
 	if err != nil || n != 1 {
 		t.Fatalf("expire: %d %v", n, err)
 	}
-	all, _ := repo.Links(ctx, "ws-a", true)
+	all, _ := allLinks(t, repo, "ws-a", true)
 	if len(all) != 2 {
 		t.Fatalf("history must keep expired links: %+v", all)
 	}
-	if active, _ := repo.Links(ctx, "ws-a", false); len(active) != 0 {
+	if active, _ := allLinks(t, repo, "ws-a", false); len(active) != 0 {
 		t.Fatalf("ghost edge remained: %+v", active)
 	}
 }
@@ -444,7 +521,7 @@ func TestBindingsKeepHistoryAndWorkspacesAreIsolated(t *testing.T) {
 	if err := repo.BindPort(ctx, "ws-a", svc, p2.ID, "primary", "operator", testutil.Clock(2)); err != nil {
 		t.Fatal(err)
 	}
-	bindings, _ := repo.Bindings(ctx, "ws-a")
+	bindings, _ := allBindings(t, repo, "ws-a")
 	if len(bindings) != 2 || bindings[0].PortID != p1.ID || bindings[0].To == nil || bindings[1].To != nil {
 		t.Fatalf("binding history: %+v", bindings)
 	}
@@ -453,13 +530,13 @@ func TestBindingsKeepHistoryAndWorkspacesAreIsolated(t *testing.T) {
 	if other.Decision.Action != identity.ActionCreate || other.Decision.DeviceID == res.Decision.DeviceID {
 		t.Fatalf("workspaces leaked identity: %+v", other.Decision)
 	}
-	if _, err := repo.Device(ctx, "ws-b", res.Decision.DeviceID, true); err == nil {
+	if _, err := repo.Device(ctx, "ws-b", res.Decision.DeviceID); err == nil {
 		t.Fatal("ws-b could read a ws-a device by id")
 	}
 	if err := repo.BindPort(ctx, "ws-b", svc, p1.ID, "primary", "x", testutil.Clock(3)); err == nil {
 		t.Fatal("cross-workspace binding accepted")
 	}
-	b, _ := repo.Bindings(ctx, "ws-b")
+	b, _ := allBindings(t, repo, "ws-b")
 	if len(b) != 0 {
 		t.Fatal("ws-b sees ws-a bindings")
 	}
@@ -475,7 +552,7 @@ func TestPersistedIdentitySurvivesReopen(t *testing.T) {
 	testutil.Workspace(t, s, "ws-a")
 	repo := inventory.New(s)
 	first := ingest(t, repo, "ws-a", core(0, "192.0.2.1", "FOC1111A1AA", "core-1", itf(1, "Gi1/0/1", 6)))
-	before, _ := repo.Ports(ctx, "ws-a", first.Decision.DeviceID)
+	before, _ := allPorts(t, repo, "ws-a", first.Decision.DeviceID)
 	s.Close()
 	s2, err := storage.Open(ctx, path, storage.Options{})
 	if err != nil {
@@ -484,7 +561,7 @@ func TestPersistedIdentitySurvivesReopen(t *testing.T) {
 	defer s2.Close()
 	repo2 := inventory.New(s2)
 	again := ingest(t, repo2, "ws-a", core(5, "192.0.2.1", "FOC1111A1AA", "core-1", itf(1, "Gi1/0/1", 6)))
-	after, _ := repo2.Ports(ctx, "ws-a", first.Decision.DeviceID)
+	after, _ := allPorts(t, repo2, "ws-a", first.Decision.DeviceID)
 	if again.Decision.DeviceID != first.Decision.DeviceID || len(after) != 1 || after[0].ID != before[0].ID || again.PortsCreated != 0 {
 		t.Fatalf("identity not stable across restart: %+v", again)
 	}
@@ -555,7 +632,7 @@ func TestFrozenV1SNMPFixturesResolveStablePorts(t *testing.T) {
 		if res.Decision.IdentityState != "provisional" || res.PortsCreated != len(want) {
 			t.Fatalf("%s: %+v want %d ports", smp.name, res, len(want))
 		}
-		ports, _ := repo.Ports(ctx, "ws-a", res.Decision.DeviceID)
+		ports, _ := allPorts(t, repo, "ws-a", res.Decision.DeviceID)
 		var keys []string
 		for _, p := range ports {
 			keys = append(keys, p.NameKey)

@@ -61,6 +61,43 @@
       "sites": "all"
     }
   },
+  "fixtures/v2/v1-import/event-config-edge.yml": {
+    "custom_extension": {
+      "api_key": "should-not-appear",
+      "note": "kept-out"
+    },
+    "devices": {
+      "switches": [
+        {
+          "ip": "192.0.2.50",
+          "name": "legacy-stage"
+        }
+      ]
+    },
+    "event": {
+      "default_layout": "tournament-6",
+      "name": "Edge",
+      "team_orders": {}
+    },
+    "isp": {
+      "max_bandwidth_mbps": 123456789012345678901234567890,
+      "saturation_percent": -0.5,
+      "wan_if_filter": ""
+    },
+    "networks": {
+      "player_subnets": "10.0.0.0/24",
+      "player_vlan": 40,
+      "wireless_vlan": 41
+    },
+    "schema_version": 1,
+    "traffic": {
+      "tunnels": []
+    },
+    "unifi": {
+      "sites": "all",
+      "verify_ssl": false
+    }
+  },
   "librenms+grafana/event-config.example.yml": {
     "alerts": {
       "cpu_alert_percent": 70,

@@ -1,0 +1,21 @@
+schema_version: 1event:
+  name: Edge   default_layout: tournament-6  team_orders: {}
+networks:
+  player_vlan: ٤٠
+  wireless_vlan: ４１
+  player_subnets: 10.0.0.0/24  
+isp:
+  max_bandwidth_mbps: 123456789012345678901234567890
+  saturation_percent: -0.5
+  wan_if_filter: '
+unifi:
+  sites: "all"  verify_ssl: Off
+devices:
+  switches:
+    - name: legacy-stage
+      ip: 192.0.2.50
+traffic:
+  tunnels: []
+custom_extension:
+  api_key: should-not-appear
+  note: kept-out

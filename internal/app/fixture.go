@@ -101,5 +101,10 @@ func (a *App) LoadFixture(ctx context.Context, raw []byte, now time.Time) (strin
 			return "", err
 		}
 	}
+	if a.Snapshots != nil {
+		if _, err := a.Snapshots.Refresh(ctx, f.Workspace.ID); err != nil {
+			return "", fmt.Errorf("publish snapshot: %w", err)
+		}
+	}
 	return f.Workspace.ID, nil
 }

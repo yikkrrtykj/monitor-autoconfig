@@ -44,8 +44,15 @@ type Options struct {
 	// Synchronous is FULL (default, required for durable records) or NORMAL
 	// (isolated throughput comparison only).
 	Synchronous string
-	// ReadIdleConnections limits idle readers; tests set 0 to force reconnects.
+	// ReadIdleConnections limits idle readers; tests set -1 to force reconnects.
 	ReadIdleConnections int
+
+	// MaxBackupBytes bounds the in-memory backup copy (default 256 MiB).
+	MaxBackupBytes int64
+
+	// readOnlyDB is set internally when the schema is newer than this binary:
+	// the file is opened with mode=ro and never modified.
+	readOnlyDB bool
 }
 
 func (o Options) withDefaults() Options {
@@ -60,6 +67,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.Synchronous == "" {
 		o.Synchronous = "FULL"
+	}
+	if o.MaxBackupBytes <= 0 {
+		o.MaxBackupBytes = DefaultMaxBackupBytes
 	}
 	if o.ReadIdleConnections < 0 {
 		o.ReadIdleConnections = 0
@@ -79,6 +89,10 @@ type Store struct {
 	// Counters of connections created and verified, per role.
 	writerConnects atomic.Int64
 	readerConnects atomic.Int64
+	// Committed and failed write transactions (observable evidence that
+	// read paths never write).
+	writeCommits  atomic.Int64
+	writeFailures atomic.Int64
 }
 
 type role string
@@ -142,6 +156,11 @@ func verifyDriverConn(ctx context.Context, conn driver.Conn, r role, opts Option
 		"synchronous":  strconv.Itoa(synchronousValue[opts.Synchronous]),
 		"journal_mode": "wal",
 	}
+	if opts.readOnlyDB {
+		// A newer database is inspected as it is; its journal mode is not ours to change.
+		delete(expect, "journal_mode")
+		delete(expect, "synchronous")
+	}
 	if r == roleReader {
 		expect["query_only"] = "1"
 	} else {
@@ -170,7 +189,25 @@ func buildDSN(path string, r role, opts Options) string {
 	} else {
 		q.Add("_pragma", "query_only(1)")
 	}
+	if opts.readOnlyDB {
+		q.Set("mode", "ro")
+		return "file:" + path + "?" + q.Encode()
+	}
 	return path + "?" + q.Encode()
+}
+
+// probeSchemaVersion reads user_version through a read-only connection so a
+// database this binary must not modify is never touched by the writer DSN.
+func probeSchemaVersion(ctx context.Context, path string) (int, error) {
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	var version int
+	err = db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version)
+	return version, err
 }
 
 // Open opens (creating if needed) the database, applies pending migrations and
@@ -186,6 +223,17 @@ func Open(ctx context.Context, path string, opts Options) (*Store, error) {
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create database directory: %w", err)
+	}
+	if _, err := os.Stat(path); err == nil {
+		version, err := probeSchemaVersion(ctx, path)
+		if err != nil {
+			return nil, fmt.Errorf("inspect database schema: %w", err)
+		}
+		if version > LatestSchemaVersion() {
+			return openReadOnly(ctx, path, opts)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 	s := &Store{path: path, opts: opts}
 	s.writer = sql.OpenDB(&connector{dsn: buildDSN(path, roleWriter, opts), role: roleWriter, opts: opts,
@@ -220,6 +268,21 @@ func Open(ctx context.Context, path string, opts Options) (*Store, error) {
 	return s, nil
 }
 
+// openReadOnly serves a database whose schema is newer than this binary:
+// reads only, no writer connection, the file opened with mode=ro.
+func openReadOnly(ctx context.Context, path string, opts Options) (*Store, error) {
+	opts.readOnlyDB = true
+	s := &Store{path: path, opts: opts, readOnly: true}
+	s.reader = sql.OpenDB(&connector{dsn: buildDSN(path, roleReader, opts), role: roleReader, opts: opts,
+		driver: &sqlite.Driver{}, count: &s.readerConnects})
+	s.reader.SetMaxOpenConns(opts.ReadConnections)
+	if err := s.reader.PingContext(ctx); err != nil {
+		_ = s.reader.Close()
+		return nil, fmt.Errorf("open read-only connection: %w", err)
+	}
+	return s, apperr.New(apperr.CodeSchemaTooNew, "database schema is newer than this binary; opened read-only")
+}
+
 // Close releases every connection.
 func (s *Store) Close() error {
 	var errs []error
@@ -231,6 +294,9 @@ func (s *Store) Close() error {
 	}
 	return errors.Join(errs...)
 }
+
+// MaxBackupBytes is the configured in-memory backup bound.
+func (s *Store) MaxBackupBytes() int64 { return s.opts.MaxBackupBytes }
 
 // Path returns the database file path.
 func (s *Store) Path() string { return s.path }
@@ -257,16 +323,35 @@ func (s *Store) Write(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	defer cancel()
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
+		s.writeFailures.Add(1)
 		return classify("begin write", err)
 	}
 	if err := fn(tx); err != nil {
 		_ = tx.Rollback()
+		s.writeFailures.Add(1)
 		return err
 	}
 	if err := tx.Commit(); err != nil {
+		s.writeFailures.Add(1)
 		return classify("commit", err)
 	}
+	s.writeCommits.Add(1)
 	return nil
+}
+
+// WriteCounts returns committed and failed write transactions since open.
+func (s *Store) WriteCounts() (committed, failed int64) {
+	return s.writeCommits.Load(), s.writeFailures.Load()
+}
+
+// BumpState advances the Workspace state revision inside tx. Every change
+// that can alter a snapshot must call it in the same transaction.
+func BumpState(ctx context.Context, tx *sql.Tx, ws string, now time.Time) (int64, error) {
+	var revision int64
+	err := tx.QueryRowContext(ctx, `INSERT INTO workspace_state (workspace_id, revision, updated_at) VALUES (?, 1, ?)
+		ON CONFLICT (workspace_id) DO UPDATE SET revision = revision + 1, updated_at = excluded.updated_at
+		RETURNING revision`, ws, now.UTC().Format(time.RFC3339Nano)).Scan(&revision)
+	return revision, err
 }
 
 // Read runs fn in a read transaction (a consistent snapshot).
@@ -317,6 +402,9 @@ func (s *Store) Checkpoint(ctx context.Context, mode string) (CheckpointResult, 
 	case "PASSIVE", "FULL", "RESTART", "TRUNCATE":
 	default:
 		return CheckpointResult{}, fmt.Errorf("invalid checkpoint mode %q", mode)
+	}
+	if s.writer == nil {
+		return CheckpointResult{}, apperr.New(apperr.CodeSchemaTooNew, "checkpoint disabled on a read-only database")
 	}
 	var busy, log, done int
 	err := s.writer.QueryRowContext(ctx, "PRAGMA wal_checkpoint("+mode+")").Scan(&busy, &log, &done)

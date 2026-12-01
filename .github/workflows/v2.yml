@@ -142,9 +142,10 @@ jobs:
           log=$(mktemp)
           trap 'umount "$volume" 2>/dev/null || true; rmdir "$volume"; rm -f "$log"' EXIT
           mount -t tmpfs -o size=4m,mode=700,uid="$SUDO_UID",gid="$SUDO_GID",nosuid,nodev,noexec tmpfs "$volume"
-          runuser -u "$SUDO_USER" -- env MONITOR_V2_ENOSPC_DIR="$volume" "$1" -test.v -test.run '^TestFilesystemFull$' -test.timeout=60s \
-            | tee "$log"
+          runuser -u "$SUDO_USER" -- env MONITOR_V2_ENOSPC_DIR="$volume" "$1" -test.v \
+            -test.run '^(TestFilesystemFull|TestBackupFilesystemFull)$' -test.timeout=120s | tee "$log"
           grep -qx -- '--- PASS: TestFilesystemFull ([0-9.]*s)' "$log"
+          grep -qx -- '--- PASS: TestBackupFilesystemFull ([0-9.]*s)' "$log"
           SH
 
   contracts:

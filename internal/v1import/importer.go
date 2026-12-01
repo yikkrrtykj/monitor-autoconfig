@@ -1,6 +1,7 @@
 package v1import
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -76,14 +77,20 @@ type Wireless struct {
 	Retired []string       `json:"retired_not_imported"`
 }
 
-// Plan is the import result.
+// Plan is the import result. Mapping classifies every V1 configuration path
+// (F-06); Deferred keeps the non-sensitive values of deferred paths so a later
+// batch can import them without the original file. Sensitive values are never
+// part of the plan.
 type Plan struct {
-	Settings   workspace.Settings `json:"settings"`
-	Seeds      []Seed             `json:"device_seeds"`
-	DNSTargets []DNSTarget        `json:"dns_targets"`
-	Wireless   Wireless           `json:"wireless"`
-	Issues     []Issue            `json:"issues"`
-	Inputs     map[string]string  `json:"inputs"`
+	MappingVersion int                `json:"mapping_version"`
+	Mapping        []Entry            `json:"mapping"`
+	Deferred       map[string]any     `json:"deferred_values"`
+	Settings       workspace.Settings `json:"settings"`
+	Seeds          []Seed             `json:"device_seeds"`
+	DNSTargets     []DNSTarget        `json:"dns_targets"`
+	Wireless       Wireless           `json:"wireless"`
+	Issues         []Issue            `json:"issues"`
+	Inputs         map[string]string  `json:"inputs"`
 }
 
 var (
@@ -96,9 +103,6 @@ var RetiredWireless = []string{
 	"standalone /wireless page", "AP topology nodes", "AP FDB placement",
 	"four-level AP evidence model", "AP placement shadow",
 }
-
-// secretFields are recognised and never copied into V2 settings.
-var secretFields = []string{"snmp.community", "unifi.password", "alerts.feishu_app_secret", "alerts.feishu_robot_token"}
 
 func digest(b []byte) string {
 	sum := sha256.Sum256(b)
@@ -118,6 +122,8 @@ func str(v any) string {
 		return strings.TrimSpace(t)
 	case nil:
 		return ""
+	case json.Number:
+		return t.String()
 	case float64:
 		if t == math.Trunc(t) {
 			return fmt.Sprintf("%d", int64(t))
@@ -141,7 +147,9 @@ func BuildPlan(in Inputs) (Plan, error) {
 	// Normalise numbers through JSON so YAML ints and JSON floats agree.
 	raw, _ := json.Marshal(parsed)
 	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber() // V1 integers are unbounded; keep them exact
+	if err := dec.Decode(&doc); err != nil {
 		return Plan{}, apperr.New(apperr.CodeBadRequest, "V1 event config must be a mapping")
 	}
 	plan := Plan{Settings: workspace.DefaultSettings(), Seeds: []Seed{}, DNSTargets: []DNSTarget{}, Issues: []Issue{},
@@ -160,14 +168,33 @@ func BuildPlan(in Inputs) (Plan, error) {
 	}
 	plan.Settings.RemoteOB, plan.Settings.BusinessVLAN = importTraffic(section(doc, "traffic"), &plan.Issues)
 	plan.Seeds = importSeeds(section(doc, "devices"), &plan.Issues)
-	for _, field := range secretFields {
-		parts := strings.SplitN(field, ".", 2)
-		if str(section(doc, parts[0])[parts[1]]) != "" {
-			plan.Issues = append(plan.Issues, Issue{field, "credential present in V1 config", "not_imported"})
+	plan.MappingVersion = mappingVersion
+	plan.Mapping, plan.Deferred = classify(doc)
+	networks := section(doc, "networks")
+	if _, present := networks["firewall_management_ranges"]; !present {
+		// V1 normalize_config applies a historical fallback only when the key
+		// is absent; record it instead of silently changing behaviour.
+		plan.Deferred["networks.firewall_management_ranges"] = "192.168.9.0/24"
+		plan.Mapping = append(plan.Mapping, Entry{Path: "networks.firewall_management_ranges", Status: StatusDeferred, Phase: PhaseB,
+			Retained: true, Note: "absent in V1 file; V1 legacy fallback 192.168.9.0/24 recorded"})
+	}
+	for _, e := range plan.Mapping {
+		switch e.Status {
+		case StatusSensitiveExcluded:
+			plan.Issues = append(plan.Issues, Issue{e.Path, "credential or notification identifier present in V1 config; value not imported", "not_imported"})
+		case StatusUnsupported:
+			plan.Issues = append(plan.Issues, Issue{e.Path, "key is not part of the V1 configuration contract", "needs_decision"})
 		}
 	}
+	// Entries rejected by validation are INVALID at their concrete path.
+	for _, issue := range plan.Issues {
+		if issue.Action == "needs_decision" && (strings.HasPrefix(issue.Field, "traffic.") || strings.HasPrefix(issue.Field, "devices.") ||
+			issue.Field == "event.default_layout" || issue.Field == "schema_version") {
+			plan.Mapping = append(plan.Mapping, Entry{Path: issue.Field, Status: StatusInvalid, Count: 1, Note: issue.Problem})
+		}
+	}
+	sort.SliceStable(plan.Mapping, func(i, j int) bool { return plan.Mapping[i].Path < plan.Mapping[j].Path })
 	unifi := section(doc, "unifi")
-	networks := section(doc, "networks")
 	plan.Wireless = Wireless{
 		Kept: map[string]any{
 			"unifi_enabled":       unifi["enabled"] == true,
@@ -271,7 +298,12 @@ func importSeeds(devices map[string]any, issues *[]Issue) []Seed {
 	}
 	add("core", devices["core"], "devices.core")
 	add("firewall", devices["firewall"], "devices.firewall")
-	for _, group := range []struct{ key, role string }{{"stage_switches", "stage"}, {"access_switches", "access"}, {"servers", "server"}} {
+	stageKey := "stage_switches"
+	if _, present := devices["stage_switches"]; !present {
+		// V1 normalize_config: legacy "switches" stands in for stage_switches.
+		stageKey = "switches"
+	}
+	for _, group := range []struct{ key, role string }{{stageKey, "stage"}, {"access_switches", "access"}, {"servers", "server"}} {
 		items, _ := devices[group.key].([]any)
 		for i, item := range items {
 			add(group.role, item, fmt.Sprintf("devices.%s[%d]", group.key, i))

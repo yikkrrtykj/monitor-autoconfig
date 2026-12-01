@@ -57,9 +57,14 @@ type Deps struct {
 	Auth           *auth.Service
 	Workspaces     *workspace.Service
 	Inventory      *inventory.Repository
-	Snapshots      *snapshot.Builder
+	Snapshots      *snapshot.Hub
 	Logger         *slog.Logger
 	AllowedOrigins []string
+	// AllowedHosts, when set, restricts the Host header (DNS rebinding
+	// protection). Empty allows any host.
+	AllowedHosts []string
+	// CursorKey signs pagination cursors; empty generates a per-process key.
+	CursorKey      []byte
 	SecureCookies  bool
 	Ready          func(ctx context.Context) map[string]string
 	RequestTimeout time.Duration
@@ -67,9 +72,10 @@ type Deps struct {
 
 // Server is the HTTP API.
 type Server struct {
-	deps   Deps
-	routes []Route
-	mux    *http.ServeMux
+	deps    Deps
+	routes  []Route
+	mux     *http.ServeMux
+	cursors cursorCodec
 }
 
 type requestContext struct {
@@ -84,7 +90,7 @@ func New(deps Deps) *Server {
 	if deps.RequestTimeout <= 0 {
 		deps.RequestTimeout = 10 * time.Second
 	}
-	s := &Server{deps: deps, mux: http.NewServeMux()}
+	s := &Server{deps: deps, mux: http.NewServeMux(), cursors: newCursorCodec(deps.CursorKey)}
 	s.routes = s.routeTable()
 	for _, route := range s.routes {
 		route := route
@@ -110,6 +116,10 @@ func (s *Server) Handler() http.Handler {
 		h.Set("Cache-Control", "no-store")
 		h.Set("Cross-Origin-Resource-Policy", "same-origin")
 		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, newRequestID()))
+		if !s.hostAllowed(r.Host) {
+			writeError(w, requestID(r), apperr.New(apperr.CodeBadRequest, "host not allowed"))
+			return
+		}
 		s.mux.ServeHTTP(w, r)
 	})
 }
@@ -163,6 +173,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, route Route) {
 			"status", sw.status, "duration_ms", time.Since(started).Milliseconds(), "principal", rc.principal.ID)
 	}()
 	if err := s.handle(sw, r, route, rc); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			// A timed-out or abandoned request is never reported as success
+			// nor as an internal fault.
+			err = apperr.Wrap(apperr.CodeUnavailable, "request timed out", err)
+		}
 		appErr := apperr.As(err)
 		if appErr.Code == apperr.CodeInternal {
 			s.deps.Logger.Error("request failed", "request_id", rc.id, "route", route.Path, "error", err.Error())
@@ -216,9 +231,27 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request, route Route, rc 
 	return route.Handler(w, r, rc)
 }
 
+// deny audits an authorisation denial within the per-principal budget
+// (F-03): individual rows up to the budget, then counted summaries.
 func (s *Server) deny(r *http.Request, rc *requestContext, route Route, reason string) {
-	_ = s.deps.Auth.Audit(r.Context(), rc.principal.ID, rc.ws, string(route.Action), route.Method+" "+route.Path, "denied",
-		map[string]any{"reason": reason, "request_id": rc.id})
+	if err := s.deps.Auth.AuditDenied(r.Context(), rc.principal.ID, rc.ws, string(route.Action), route.Method+" "+route.Path, reason); err != nil {
+		s.deps.Logger.Warn("denial audit failed", "request_id", rc.id, "error", err.Error())
+	}
+}
+
+func (s *Server) hostAllowed(host string) bool {
+	if len(s.deps.AllowedHosts) == 0 {
+		return true
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	for _, allowed := range s.deps.AllowedHosts {
+		if strings.EqualFold(host, allowed) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) originAllowed(r *http.Request) bool {

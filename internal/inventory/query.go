@@ -5,9 +5,35 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strconv"
+	"strings"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 )
+
+// Paging bounds (F-07): every list is keyset-paginated on a unique, stable
+// key; no list endpoint can return an unbounded result.
+const (
+	DefaultPageSize = 100
+	MaxPageSize     = 500
+)
+
+// Page requests items strictly after After (the key of the last item of the
+// previous page, "" for the first page).
+type Page struct {
+	After string
+	Limit int
+}
+
+func (p Page) limit() (int, error) {
+	switch {
+	case p.Limit == 0:
+		return DefaultPageSize, nil
+	case p.Limit < 1 || p.Limit > MaxPageSize:
+		return 0, apperr.New(apperr.CodeBadRequest, "limit must be between 1 and 500")
+	}
+	return p.Limit, nil
+}
 
 // Window is a validity interval; To is nil while still valid.
 type Window struct {
@@ -15,8 +41,8 @@ type Window struct {
 	To   *string `json:"valid_to"`
 }
 
-// EvidenceView is one identity evidence row. Value is omitted unless the
-// caller is allowed to see identity values (field-level authorisation).
+// EvidenceView is one identity evidence row. Value is the raw evidence; the
+// API projection removes it for callers without inventory.identity_values.
 type EvidenceView struct {
 	Kind       string  `json:"kind"`
 	Scope      string  `json:"scope,omitempty"`
@@ -43,6 +69,7 @@ type DeviceView struct {
 	DisplayName   string         `json:"display_name"`
 	CreatedAt     string         `json:"created_at"`
 	UpdatedAt     string         `json:"updated_at"`
+	LastSeenAt    *string        `json:"last_seen_at"`
 	Addresses     []AddressView  `json:"management_addresses"`
 	Evidence      []EvidenceView `json:"evidence"`
 }
@@ -87,18 +114,25 @@ type LinkView struct {
 	Sources   []string `json:"sources"`
 }
 
-// ReviewView is a pending identity decision.
+// ReviewView is a pending-confirmation record. The stored observation (with
+// raw evidence) is not part of the view.
 type ReviewView struct {
-	ID         string   `json:"id"`
-	Subject    string   `json:"subject"`
-	Reason     string   `json:"reason"`
-	Candidates []string `json:"candidates"`
-	State      string   `json:"state"`
-	CreatedAt  string   `json:"created_at"`
+	ID           string   `json:"id"`
+	Subject      string   `json:"subject"`
+	ConflictType string   `json:"conflict_type"`
+	Reason       string   `json:"reason"`
+	Candidates   []string `json:"candidates"`
+	State        string   `json:"state"`
+	Resolution   *string  `json:"resolution"`
+	Occurrences  int      `json:"occurrences"`
+	FirstSeen    string   `json:"first_seen"`
+	LastSeen     string   `json:"last_seen"`
+	CreatedAt    string   `json:"created_at"`
 }
 
 // BindingView is a business binding window.
 type BindingView struct {
+	Key         string `json:"key"`
 	ServiceID   string `json:"service_id"`
 	ServiceName string `json:"service_name"`
 	ServiceKind string `json:"service_kind"`
@@ -122,197 +156,322 @@ func (r *Repository) read(ctx context.Context, fn func(tx *sql.Tx) error) error 
 	return r.store.Read(ctx, fn)
 }
 
-// Devices lists devices with history for ws.
-func (r *Repository) Devices(ctx context.Context, ws string, withValues bool) ([]DeviceView, error) {
-	var out []DeviceView
-	err := r.read(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT id, kind, role, identity_state, lifecycle, display_name, created_at, updated_at
-			FROM devices WHERE workspace_id=? ORDER BY display_name, id`, ws)
+func placeholders(n int) string {
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
+func idArgs(ws string, ids []string) []any {
+	args := make([]any, 0, len(ids)+1)
+	args = append(args, ws)
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	return args
+}
+
+// next returns the continuation key: present only when the page was full.
+func next(n, limit int, last string) string {
+	if n == limit {
+		return last
+	}
+	return ""
+}
+
+const deviceColumns = `id, kind, role, identity_state, lifecycle, display_name, created_at, updated_at, last_seen_at`
+
+func scanDevice(scan func(...any) error) (DeviceView, error) {
+	var d DeviceView
+	err := scan(&d.ID, &d.Kind, &d.Role, &d.IdentityState, &d.Lifecycle, &d.DisplayName, &d.CreatedAt, &d.UpdatedAt, &d.LastSeenAt)
+	return d, err
+}
+
+// DevicesPage lists devices of ws ordered by id, with history fetched in two
+// batched queries for the whole page.
+func (r *Repository) DevicesPage(ctx context.Context, ws string, page Page) ([]DeviceView, string, error) {
+	limit, err := page.limit()
+	if err != nil {
+		return nil, "", err
+	}
+	out := []DeviceView{}
+	err = r.read(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE workspace_id=? AND id > ? ORDER BY id LIMIT ?`, ws, page.After, limit)
 		if err != nil {
 			return err
 		}
 		for rows.Next() {
-			var d DeviceView
-			if err := rows.Scan(&d.ID, &d.Kind, &d.Role, &d.IdentityState, &d.Lifecycle, &d.DisplayName, &d.CreatedAt, &d.UpdatedAt); err != nil {
+			d, err := scanDevice(rows.Scan)
+			if err != nil {
 				rows.Close()
 				return err
 			}
 			out = append(out, d)
 		}
 		rows.Close()
-		for i := range out {
-			if err := fillDevice(ctx, tx, ws, &out[i], withValues); err != nil {
-				return err
-			}
+		if err := rows.Err(); err != nil {
+			return err
 		}
-		return nil
+		return fillDevices(ctx, tx, ws, out)
 	})
-	if out == nil {
-		out = []DeviceView{}
+	if err != nil {
+		return nil, "", err
 	}
-	return out, err
+	last := ""
+	if len(out) > 0 {
+		last = out[len(out)-1].ID
+	}
+	return out, next(len(out), limit, last), nil
 }
 
 // Device returns one device or NotFound (also for other workspaces' ids).
-func (r *Repository) Device(ctx context.Context, ws, id string, withValues bool) (DeviceView, error) {
+func (r *Repository) Device(ctx context.Context, ws, id string) (DeviceView, error) {
 	var d DeviceView
 	err := r.read(ctx, func(tx *sql.Tx) error {
-		err := tx.QueryRowContext(ctx, `SELECT id, kind, role, identity_state, lifecycle, display_name, created_at, updated_at
-			FROM devices WHERE workspace_id=? AND id=?`, ws, id).Scan(&d.ID, &d.Kind, &d.Role, &d.IdentityState, &d.Lifecycle, &d.DisplayName, &d.CreatedAt, &d.UpdatedAt)
+		var err error
+		d, err = scanDevice(tx.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE workspace_id=? AND id=?`, ws, id).Scan)
 		if errors.Is(err, sql.ErrNoRows) {
 			return apperr.New(apperr.CodeNotFound, "device not found")
 		}
 		if err != nil {
 			return err
 		}
-		return fillDevice(ctx, tx, ws, &d, withValues)
+		list := []DeviceView{d}
+		if err := fillDevices(ctx, tx, ws, list); err != nil {
+			return err
+		}
+		d = list[0]
+		return nil
 	})
 	return d, err
 }
 
-func fillDevice(ctx context.Context, tx *sql.Tx, ws string, d *DeviceView, withValues bool) error {
-	d.Addresses = []AddressView{}
-	d.Evidence = []EvidenceView{}
-	rows, err := tx.QueryContext(ctx, `SELECT address, source, valid_from, valid_to FROM management_addresses
-		WHERE workspace_id=? AND device_id=? ORDER BY valid_from, address`, ws, d.ID)
+func fillDevices(ctx context.Context, tx *sql.Tx, ws string, devices []DeviceView) error {
+	if len(devices) == 0 {
+		return nil
+	}
+	index := map[string]int{}
+	ids := make([]string, len(devices))
+	for i := range devices {
+		devices[i].Addresses, devices[i].Evidence = []AddressView{}, []EvidenceView{}
+		index[devices[i].ID] = i
+		ids[i] = devices[i].ID
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT device_id, address, source, valid_from, valid_to FROM management_addresses
+		WHERE workspace_id=? AND device_id IN (`+placeholders(len(ids))+`) ORDER BY device_id, valid_from, address`, idArgs(ws, ids)...)
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
+		var device string
 		var a AddressView
-		if err := rows.Scan(&a.Address, &a.Source, &a.From, &a.To); err != nil {
+		if err := rows.Scan(&device, &a.Address, &a.Source, &a.From, &a.To); err != nil {
 			rows.Close()
 			return err
 		}
-		d.Addresses = append(d.Addresses, a)
+		devices[index[device]].Addresses = append(devices[index[device]].Addresses, a)
 	}
 	rows.Close()
-	rows, err = tx.QueryContext(ctx, `SELECT kind, scope, value, confidence, source, valid_from, valid_to FROM device_evidence
-		WHERE workspace_id=? AND device_id=? ORDER BY valid_from, kind, scope`, ws, d.ID)
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows, err = tx.QueryContext(ctx, `SELECT device_id, kind, scope, value, confidence, source, valid_from, valid_to FROM device_evidence
+		WHERE workspace_id=? AND device_id IN (`+placeholders(len(ids))+`) ORDER BY device_id, valid_from, kind, scope`, idArgs(ws, ids)...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
+		var device, value string
 		var e EvidenceView
-		var value string
-		if err := rows.Scan(&e.Kind, &e.Scope, &value, &e.Confidence, &e.Source, &e.From, &e.To); err != nil {
+		if err := rows.Scan(&device, &e.Kind, &e.Scope, &value, &e.Confidence, &e.Source, &e.From, &e.To); err != nil {
 			return err
 		}
-		// Hostnames are display data; serials and chassis IDs are identity
-		// values shown only to roles that may see them.
-		if withValues || e.Kind == "hostname" {
-			v := value
-			e.Value = &v
-		}
-		d.Evidence = append(d.Evidence, e)
+		e.Value = &value
+		devices[index[device]].Evidence = append(devices[index[device]].Evidence, e)
 	}
 	return rows.Err()
 }
 
-// Ports lists ports of ws, optionally for one device.
-func (r *Repository) Ports(ctx context.Context, ws, deviceID string) ([]PortView, error) {
+// PortsPage lists ports of ws (optionally of one device) ordered by id, with
+// LAG parent, ifIndex and name history batched per page.
+func (r *Repository) PortsPage(ctx context.Context, ws, deviceID string, page Page) ([]PortView, string, error) {
+	limit, err := page.limit()
+	if err != nil {
+		return nil, "", err
+	}
 	out := []PortView{}
-	err := r.read(ctx, func(tx *sql.Tx) error {
-		query := `SELECT p.id, p.device_id, p.name_key, p.display_name, p.kind, p.state,
-			(SELECT lag_port_id FROM lag_members m WHERE m.workspace_id=p.workspace_id AND m.member_port_id=p.id AND m.valid_to IS NULL)
-			FROM ports p WHERE p.workspace_id=?`
-		args := []any{ws}
+	err = r.read(ctx, func(tx *sql.Tx) error {
+		query := `SELECT id, device_id, name_key, display_name, kind, state FROM ports WHERE workspace_id=? AND id > ?`
+		args := []any{ws, page.After}
 		if deviceID != "" {
-			query += ` AND p.device_id=?`
+			query += ` AND device_id=?`
 			args = append(args, deviceID)
 		}
-		rows, err := tx.QueryContext(ctx, query+` ORDER BY p.device_id, p.name_key`, args...)
+		rows, err := tx.QueryContext(ctx, query+` ORDER BY id LIMIT ?`, append(args, limit)...)
 		if err != nil {
 			return err
 		}
 		for rows.Next() {
 			var p PortView
-			if err := rows.Scan(&p.ID, &p.DeviceID, &p.NameKey, &p.DisplayName, &p.Kind, &p.State, &p.LagParentID); err != nil {
+			if err := rows.Scan(&p.ID, &p.DeviceID, &p.NameKey, &p.DisplayName, &p.Kind, &p.State); err != nil {
 				rows.Close()
 				return err
 			}
+			p.Indexes, p.Names = []IndexView{}, []NameView{}
 			out = append(out, p)
 		}
 		rows.Close()
-		for i := range out {
-			out[i].Indexes, out[i].Names = []IndexView{}, []NameView{}
-			idx, err := tx.QueryContext(ctx, `SELECT if_index, boot_epoch, valid_from, valid_to FROM port_index_map WHERE workspace_id=? AND port_id=? ORDER BY valid_from`, ws, out[i].ID)
-			if err != nil {
-				return err
-			}
-			for idx.Next() {
-				var v IndexView
-				if err := idx.Scan(&v.IfIndex, &v.BootEpoch, &v.From, &v.To); err != nil {
-					idx.Close()
-					return err
-				}
-				out[i].Indexes = append(out[i].Indexes, v)
-			}
-			idx.Close()
-			names, err := tx.QueryContext(ctx, `SELECT name, valid_from, valid_to FROM port_names WHERE workspace_id=? AND port_id=? ORDER BY valid_from`, ws, out[i].ID)
-			if err != nil {
-				return err
-			}
-			for names.Next() {
-				var v NameView
-				if err := names.Scan(&v.Name, &v.From, &v.To); err != nil {
-					names.Close()
-					return err
-				}
-				out[i].Names = append(out[i].Names, v)
-			}
-			names.Close()
+		if err := rows.Err(); err != nil {
+			return err
 		}
-		return nil
+		return fillPorts(ctx, tx, ws, out)
 	})
-	return out, err
+	if err != nil {
+		return nil, "", err
+	}
+	last := ""
+	if len(out) > 0 {
+		last = out[len(out)-1].ID
+	}
+	return out, next(len(out), limit, last), nil
 }
 
-// Links lists links; expired ones only when includeExpired.
-func (r *Repository) Links(ctx context.Context, ws string, includeExpired bool) ([]LinkView, error) {
+func fillPorts(ctx context.Context, tx *sql.Tx, ws string, ports []PortView) error {
+	if len(ports) == 0 {
+		return nil
+	}
+	index := map[string]int{}
+	ids := make([]string, len(ports))
+	for i := range ports {
+		index[ports[i].ID] = i
+		ids[i] = ports[i].ID
+	}
+	in := `(` + placeholders(len(ids)) + `)`
+	rows, err := tx.QueryContext(ctx, `SELECT member_port_id, lag_port_id FROM lag_members WHERE workspace_id=? AND valid_to IS NULL AND member_port_id IN `+in, idArgs(ws, ids)...)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var member, lag string
+		if err := rows.Scan(&member, &lag); err != nil {
+			rows.Close()
+			return err
+		}
+		l := lag
+		ports[index[member]].LagParentID = &l
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows, err = tx.QueryContext(ctx, `SELECT port_id, if_index, boot_epoch, valid_from, valid_to FROM port_index_map WHERE workspace_id=? AND port_id IN `+in+` ORDER BY port_id, valid_from`, idArgs(ws, ids)...)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var port string
+		var v IndexView
+		if err := rows.Scan(&port, &v.IfIndex, &v.BootEpoch, &v.From, &v.To); err != nil {
+			rows.Close()
+			return err
+		}
+		ports[index[port]].Indexes = append(ports[index[port]].Indexes, v)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows, err = tx.QueryContext(ctx, `SELECT port_id, name, valid_from, valid_to FROM port_names WHERE workspace_id=? AND port_id IN `+in+` ORDER BY port_id, valid_from`, idArgs(ws, ids)...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var port string
+		var v NameView
+		if err := rows.Scan(&port, &v.Name, &v.From, &v.To); err != nil {
+			return err
+		}
+		ports[index[port]].Names = append(ports[index[port]].Names, v)
+	}
+	return rows.Err()
+}
+
+// LinksPage lists links ordered by id; expired ones only when includeExpired.
+func (r *Repository) LinksPage(ctx context.Context, ws string, includeExpired bool, page Page) ([]LinkView, string, error) {
+	limit, err := page.limit()
+	if err != nil {
+		return nil, "", err
+	}
 	out := []LinkView{}
-	err := r.read(ctx, func(tx *sql.Tx) error {
-		query := `SELECT id, a_device_id, a_port_id, b_device_id, b_port_id, state, first_seen, last_seen, expires_at FROM links WHERE workspace_id=?`
+	err = r.read(ctx, func(tx *sql.Tx) error {
+		query := `SELECT id, a_device_id, a_port_id, b_device_id, b_port_id, state, first_seen, last_seen, expires_at FROM links WHERE workspace_id=? AND id > ?`
 		if !includeExpired {
 			query += ` AND state='active'`
 		}
-		rows, err := tx.QueryContext(ctx, query+` ORDER BY first_seen, id`, ws)
+		rows, err := tx.QueryContext(ctx, query+` ORDER BY id LIMIT ?`, ws, page.After, limit)
 		if err != nil {
 			return err
 		}
+		index := map[string]int{}
+		var ids []string
 		for rows.Next() {
 			var l LinkView
 			if err := rows.Scan(&l.ID, &l.ADeviceID, &l.APortID, &l.BDeviceID, &l.BPortID, &l.State, &l.FirstSeen, &l.LastSeen, &l.ExpiresAt); err != nil {
 				rows.Close()
 				return err
 			}
+			l.Sources = []string{}
+			index[l.ID] = len(out)
+			ids = append(ids, l.ID)
 			out = append(out, l)
 		}
 		rows.Close()
-		for i := range out {
-			out[i].Sources = []string{}
-			src, err := tx.QueryContext(ctx, `SELECT DISTINCT source FROM link_evidence WHERE workspace_id=? AND link_id=? ORDER BY source`, ws, out[i].ID)
-			if err != nil {
+		if err := rows.Err(); err != nil || len(ids) == 0 {
+			return err
+		}
+		src, err := tx.QueryContext(ctx, `SELECT DISTINCT link_id, source FROM link_evidence WHERE workspace_id=? AND link_id IN (`+placeholders(len(ids))+`) ORDER BY link_id, source`, idArgs(ws, ids)...)
+		if err != nil {
+			return err
+		}
+		defer src.Close()
+		for src.Next() {
+			var link, source string
+			if err := src.Scan(&link, &source); err != nil {
 				return err
 			}
-			for src.Next() {
-				var s string
-				src.Scan(&s)
-				out[i].Sources = append(out[i].Sources, s)
-			}
-			src.Close()
+			out[index[link]].Sources = append(out[index[link]].Sources, source)
 		}
-		return nil
+		return src.Err()
 	})
-	return out, err
+	if err != nil {
+		return nil, "", err
+	}
+	last := ""
+	if len(out) > 0 {
+		last = out[len(out)-1].ID
+	}
+	return out, next(len(out), limit, last), nil
 }
 
-// Reviews lists identity reviews in ws.
-func (r *Repository) Reviews(ctx context.Context, ws string) ([]ReviewView, error) {
+// ReviewsPage lists reviews ordered by id, optionally only one state.
+func (r *Repository) ReviewsPage(ctx context.Context, ws, state string, page Page) ([]ReviewView, string, error) {
+	limit, err := page.limit()
+	if err != nil {
+		return nil, "", err
+	}
+	if state != "" && state != "pending" && state != "resolved" {
+		return nil, "", apperr.New(apperr.CodeBadRequest, "state must be pending or resolved")
+	}
 	out := []ReviewView{}
-	err := r.read(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT id, subject, reason, candidates, state, created_at FROM identity_reviews WHERE workspace_id=? ORDER BY created_at, id`, ws)
+	err = r.read(ctx, func(tx *sql.Tx) error {
+		query := `SELECT id, subject, conflict_type, reason, candidates, state, resolution, occurrences, ifnull(first_seen, created_at),
+			ifnull(last_seen, created_at), created_at FROM identity_reviews WHERE workspace_id=? AND id > ?`
+		args := []any{ws, page.After}
+		if state != "" {
+			query += ` AND state=?`
+			args = append(args, state)
+		}
+		rows, err := tx.QueryContext(ctx, query+` ORDER BY id LIMIT ?`, append(args, limit)...)
 		if err != nil {
 			return err
 		}
@@ -320,7 +479,8 @@ func (r *Repository) Reviews(ctx context.Context, ws string) ([]ReviewView, erro
 		for rows.Next() {
 			var v ReviewView
 			var candidates string
-			if err := rows.Scan(&v.ID, &v.Subject, &v.Reason, &candidates, &v.State, &v.CreatedAt); err != nil {
+			if err := rows.Scan(&v.ID, &v.Subject, &v.ConflictType, &v.Reason, &candidates, &v.State, &v.Resolution, &v.Occurrences,
+				&v.FirstSeen, &v.LastSeen, &v.CreatedAt); err != nil {
 				return err
 			}
 			if err := json.Unmarshal([]byte(candidates), &v.Candidates); err != nil {
@@ -330,39 +490,68 @@ func (r *Repository) Reviews(ctx context.Context, ws string) ([]ReviewView, erro
 		}
 		return rows.Err()
 	})
-	return out, err
+	if err != nil {
+		return nil, "", err
+	}
+	last := ""
+	if len(out) > 0 {
+		last = out[len(out)-1].ID
+	}
+	return out, next(len(out), limit, last), nil
 }
 
-// Bindings lists business bindings, current and historical.
-func (r *Repository) Bindings(ctx context.Context, ws string) ([]BindingView, error) {
+// BindingsPage lists business bindings, current and historical, in insertion order.
+func (r *Repository) BindingsPage(ctx context.Context, ws string, page Page) ([]BindingView, string, error) {
+	limit, err := page.limit()
+	if err != nil {
+		return nil, "", err
+	}
+	after := int64(0)
+	if page.After != "" {
+		if after, err = strconv.ParseInt(page.After, 10, 64); err != nil || after < 0 {
+			return nil, "", apperr.New(apperr.CodeBadRequest, "invalid page position")
+		}
+	}
 	out := []BindingView{}
-	err := r.read(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT b.service_id, s.name, s.kind, b.device_id, b.port_id, b.role, b.source, b.valid_from, b.valid_to
+	var lastKey int64
+	err = r.read(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT b.rowid, b.service_id, s.name, s.kind, b.device_id, b.port_id, b.role, b.source, b.valid_from, b.valid_to
 			FROM port_bindings b JOIN business_services s ON s.workspace_id=b.workspace_id AND s.id=b.service_id
-			WHERE b.workspace_id=? ORDER BY b.valid_from, b.service_id`, ws)
+			WHERE b.workspace_id=? AND b.rowid > ? ORDER BY b.rowid LIMIT ?`, ws, after, limit)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var v BindingView
-			if err := rows.Scan(&v.ServiceID, &v.ServiceName, &v.ServiceKind, &v.DeviceID, &v.PortID, &v.Role, &v.Source, &v.From, &v.To); err != nil {
+			if err := rows.Scan(&lastKey, &v.ServiceID, &v.ServiceName, &v.ServiceKind, &v.DeviceID, &v.PortID, &v.Role, &v.Source, &v.From, &v.To); err != nil {
 				return err
 			}
+			v.Key = strconv.FormatInt(lastKey, 10)
 			out = append(out, v)
 		}
 		return rows.Err()
 	})
-	return out, err
+	if err != nil {
+		return nil, "", err
+	}
+	return out, next(len(out), limit, strconv.FormatInt(lastKey, 10)), nil
 }
 
-// Events returns change-log entries after seq (bounded).
-func (r *Repository) Events(ctx context.Context, ws string, after, limit int) ([]EventView, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 500
+// EventsPage returns change-log entries after a sequence number.
+func (r *Repository) EventsPage(ctx context.Context, ws string, page Page) ([]EventView, string, error) {
+	limit, err := page.limit()
+	if err != nil {
+		return nil, "", err
+	}
+	after := int64(0)
+	if page.After != "" {
+		if after, err = strconv.ParseInt(page.After, 10, 64); err != nil || after < 0 {
+			return nil, "", apperr.New(apperr.CodeBadRequest, "invalid page position")
+		}
 	}
 	out := []EventView{}
-	err := r.read(ctx, func(tx *sql.Tx) error {
+	err = r.read(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT seq, at, kind, subject_id, detail FROM inventory_events WHERE workspace_id=? AND seq>? ORDER BY seq LIMIT ?`, ws, after, limit)
 		if err != nil {
 			return err
@@ -379,5 +568,41 @@ func (r *Repository) Events(ctx context.Context, ws string, after, limit int) ([
 		}
 		return rows.Err()
 	})
-	return out, err
+	if err != nil {
+		return nil, "", err
+	}
+	last := ""
+	if len(out) > 0 {
+		last = strconv.Itoa(out[len(out)-1].Seq)
+	}
+	return out, next(len(out), limit, last), nil
+}
+
+// ObservationStats summarises the observation log (no raw evidence).
+type ObservationStats struct {
+	Total        int64            `json:"total"`
+	Dispositions map[string]int64 `json:"dispositions"`
+}
+
+// ObservationsFor counts observations of one device by disposition.
+func (r *Repository) ObservationsFor(ctx context.Context, ws, deviceID string) (ObservationStats, error) {
+	stats := ObservationStats{Dispositions: map[string]int64{}}
+	err := r.read(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT disposition, count(*) FROM device_observations WHERE workspace_id=? AND device_id=? GROUP BY disposition`, ws, deviceID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var disposition string
+			var n int64
+			if err := rows.Scan(&disposition, &n); err != nil {
+				return err
+			}
+			stats.Dispositions[disposition] = n
+			stats.Total += n
+		}
+		return rows.Err()
+	})
+	return stats, err
 }

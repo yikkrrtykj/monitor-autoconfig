@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -31,7 +32,7 @@ type App struct {
 	Auth       *auth.Service
 	Workspaces *workspace.Service
 	Inventory  *inventory.Repository
-	Snapshots  *snapshot.Builder
+	Snapshots  *snapshot.Hub
 	API        *httpapi.Server
 	draining   atomic.Bool
 }
@@ -39,8 +40,16 @@ type App struct {
 // Open builds every service. A schema newer than the binary is refused here:
 // the runtime does not serve a database it cannot write.
 func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, error) {
+	// Residue of an interrupted backup (in-memory design leaves at most
+	// encrypted, unauthenticated parts) is removed before anything else.
+	if removed, err := storage.CleanupIncompleteBackups(cfg.BackupDir()); err != nil {
+		return nil, fmt.Errorf("clean incomplete backups: %w", err)
+	} else if len(removed) > 0 {
+		logger.Warn("removed incomplete backups", "count", len(removed))
+	}
 	store, err := storage.Open(ctx, cfg.DatabasePath(), storage.Options{
 		BusyTimeout: cfg.BusyTimeout.D(), WriteTimeout: cfg.WriteTimeout.D(), ReadConnections: cfg.ReadConnections,
+		MaxBackupBytes: cfg.BackupMaxBytes,
 	})
 	if err != nil {
 		if store != nil {
@@ -57,6 +66,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 		IdleTimeout: cfg.SessionIdleTimeout.D(), AbsoluteTimeout: cfg.SessionAbsoluteTimeout.D(),
 		KioskMaxTTL: cfg.KioskMaxTTL.D(), KioskSessionTTL: cfg.KioskSessionTTL.D(),
 		MaxFailures: cfg.LoginMaxFailures, Lockout: cfg.LoginLockout.D(),
+		Guard: auth.GuardOptions{ClientBurst: cfg.LoginClientBurst, ClientRefill: cfg.LoginClientRefill.D()},
 	})
 	if err != nil {
 		store.Close()
@@ -64,10 +74,11 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 	}
 	a := &App{Config: cfg, Logger: logger, Store: store, Keys: keys, Auth: authService,
 		Workspaces: workspace.New(store), Inventory: inventory.New(store)}
-	a.Snapshots = snapshot.NewBuilder(store, a.Workspaces, cfg.SourceMaxAge.D(), cfg.SnapshotTTL.D(), nil)
+	a.Snapshots = snapshot.NewHub(snapshot.NewBuilder(store, cfg.SourceMaxAge.D(), nil), store, cfg.SnapshotTTL.D(), nil)
 	a.API = httpapi.New(httpapi.Deps{
 		Store: store, Auth: authService, Workspaces: a.Workspaces, Inventory: a.Inventory, Snapshots: a.Snapshots,
-		Logger: logger, AllowedOrigins: cfg.AllowedOrigins, SecureCookies: cfg.SecureCookies, Ready: a.ready,
+		Logger: logger, AllowedOrigins: cfg.AllowedOrigins, AllowedHosts: cfg.AllowedHosts, SecureCookies: cfg.SecureCookies,
+		Ready: a.ready,
 	})
 	return a, nil
 }
@@ -83,6 +94,14 @@ func (a *App) ready(ctx context.Context) map[string]string {
 	} else if stats.SchemaVersion != storage.LatestSchemaVersion() || stats.ReadOnly {
 		checks["schema"] = "mismatch"
 	}
+	checks["snapshots"] = "ok"
+	if a.Snapshots != nil {
+		for _, st := range a.Snapshots.Statuses() {
+			if st.Version == 0 || st.LastError != "" {
+				checks["snapshots"] = "degraded"
+			}
+		}
+	}
 	return checks
 }
 
@@ -92,6 +111,42 @@ func (a *App) Close() error { return a.Store.Close() }
 // Serve listens on cfg.Listen until ctx ends, then drains within the shutdown
 // timeout. ready is called with the bound address once listening.
 func (a *App) Serve(ctx context.Context, ready func(addr string)) error {
+	unlock, err := lockDataDir(a.Config.DataDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	// Publish snapshots before accepting requests: the last durable version
+	// first (restart), then a fresh computation.
+	if err := a.Snapshots.Restore(ctx); err != nil {
+		return fmt.Errorf("restore snapshots: %w", err)
+	}
+	if err := a.Snapshots.RefreshAll(ctx); err != nil {
+		a.Logger.Warn("initial snapshot refresh failed", "error", err.Error())
+	}
+	background, stopBackground := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	workers.Add(2)
+	go func() {
+		defer workers.Done()
+		a.Snapshots.Run(background, a.Config.SnapshotRefreshInterval.D(), func(err error) {
+			a.Logger.Warn("snapshot refresh failed", "error", err.Error())
+		})
+	}()
+	go func() {
+		defer workers.Done()
+		a.maintain(background)
+	}()
+	defer func() {
+		stopBackground()
+		workers.Wait()
+		// Counted audit summaries are written before exit.
+		flush, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := a.Auth.FlushAudit(flush); err != nil {
+			a.Logger.Warn("final audit flush failed", "error", err.Error())
+		}
+	}()
 	listener, err := net.Listen("tcp", a.Config.Listen)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
@@ -104,7 +159,9 @@ func (a *App) Serve(ctx context.Context, ready func(addr string)) error {
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    64 << 10,
 		ErrorLog:          slog.NewLogLogger(a.Logger.Handler(), slog.LevelWarn),
-		BaseContext:       func(net.Listener) context.Context { return ctx },
+		// Requests must not be cancelled the moment shutdown starts: they
+		// drain within shutdown_timeout instead.
+		BaseContext: func(net.Listener) context.Context { return context.WithoutCancel(ctx) },
 	}
 	errs := make(chan error, 1)
 	go func() { errs <- server.Serve(listener) }()
@@ -128,4 +185,43 @@ func (a *App) Serve(ctx context.Context, ready func(addr string)) error {
 		return err
 	}
 	return nil
+}
+
+// maintain runs bounded housekeeping: audit summaries every minute, audit and
+// observation retention every hour.
+func (a *App) maintain(ctx context.Context) {
+	flush := time.NewTicker(time.Minute)
+	prune := time.NewTicker(time.Hour)
+	defer flush.Stop()
+	defer prune.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-flush.C:
+			if err := a.Auth.FlushAudit(ctx); err != nil && ctx.Err() == nil {
+				a.Logger.Warn("audit flush failed; counts kept for the next flush", "error", err.Error())
+			}
+		case <-prune.C:
+			a.prune(ctx)
+		}
+	}
+}
+
+func (a *App) prune(ctx context.Context) {
+	if n, err := a.Auth.PruneAudit(ctx, a.Config.AuditMaxRows, a.Config.AuditMaxAge.D()); err != nil {
+		a.Logger.Warn("audit retention failed", "error", err.Error())
+	} else if n > 0 {
+		a.Logger.Info("audit retention", "pruned_rows", n)
+	}
+	list, err := a.Workspaces.List(ctx, nil)
+	if err != nil {
+		a.Logger.Warn("observation retention: list workspaces", "error", err.Error())
+		return
+	}
+	for _, ws := range list {
+		if _, err := a.Inventory.PruneObservations(ctx, ws.ID); err != nil {
+			a.Logger.Warn("observation retention failed", "workspace", ws.ID, "error", err.Error())
+		}
+	}
 }

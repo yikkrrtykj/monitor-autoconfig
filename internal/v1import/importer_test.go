@@ -215,3 +215,146 @@ func TestApplyIsAtomic(t *testing.T) {
 		t.Fatalf("failed import left a workspace: %v", err)
 	}
 }
+
+// leafPaths lists every generic path of a parsed V1 document.
+func leafPaths(prefix string, v any, out map[string]bool) {
+	switch t := v.(type) {
+	case map[string]any:
+		if len(t) == 0 && prefix != "" {
+			out[prefix] = true
+		}
+		for k, child := range t {
+			p := k
+			if prefix != "" {
+				p = prefix + "." + k
+			}
+			leafPaths(p, child, out)
+		}
+	case []any:
+		out[prefix] = true
+		for _, item := range t {
+			if m, ok := item.(map[string]any); ok {
+				for k, child := range m {
+					leafPaths(prefix+"[]."+k, child, out)
+				}
+			}
+		}
+	default:
+		out[prefix] = true
+	}
+}
+
+// F-06: every V1 path receives exactly one classification; sensitive values
+// never appear in the plan or the stored report.
+func TestEveryV1PathIsClassifiedAndSecretsNeverLeave(t *testing.T) {
+	sources := []string{
+		"librenms+grafana/event-config.example.yml",
+		"librenms+grafana/tests/fixtures/config/event-config-v0.yml",
+		"librenms+grafana/tests/fixtures/config/event-config-v1.yml",
+		"librenms+grafana/tests/fixtures/config/event-config-extra-fields.yml",
+		"librenms+grafana/tests/fixtures/config/event-config-future-v2.yml",
+		"fixtures/v2/v1-import/event-config-bc.yml",
+		"fixtures/v2/v1-import/event-config-edge.yml",
+	}
+	valid := map[v1import.Status]bool{v1import.StatusMigrated: true, v1import.StatusTransformed: true, v1import.StatusDeferred: true,
+		v1import.StatusRetired: true, v1import.StatusSensitiveExcluded: true, v1import.StatusUnsupported: true, v1import.StatusInvalid: true}
+	for _, src := range sources {
+		raw := read(t, src)
+		plan, err := v1import.BuildPlan(v1import.Inputs{EventConfig: raw})
+		if err != nil {
+			t.Fatalf("%s: %v", src, err)
+		}
+		parsed, _ := v1import.ParseSimpleYAML(string(raw))
+		paths := map[string]bool{}
+		leafPaths("", normalise(t, parsed), paths)
+		classified := map[string]bool{}
+		for _, e := range plan.Mapping {
+			if !valid[e.Status] {
+				t.Fatalf("%s: %s has invalid status %q", src, e.Path, e.Status)
+			}
+			classified[e.Path] = true
+		}
+		for p := range paths {
+			covered := classified[p]
+			// A path inside a retained opaque value is covered by it.
+			for c := range classified {
+				covered = covered || strings.HasPrefix(p, c+".")
+			}
+			if !covered {
+				t.Errorf("%s: path %s has no classification", src, p)
+			}
+		}
+		// Every value under a SENSITIVE_EXCLUDED path is absent from the plan.
+		report, _ := json.Marshal(plan)
+		doc := normalise(t, parsed).(map[string]any)
+		checkedSecrets := 0
+		for _, e := range plan.Mapping {
+			if e.Status != v1import.StatusSensitiveExcluded {
+				continue
+			}
+			parts := strings.Split(e.Path, ".")
+			var cur any = doc
+			for _, part := range parts {
+				m, _ := cur.(map[string]any)
+				cur = m[part]
+			}
+			if value, ok := cur.(string); ok && len(value) >= 3 {
+				checkedSecrets++
+				if strings.Contains(string(report), value) {
+					t.Errorf("%s: sensitive value of %s present in plan", src, e.Path)
+				}
+			}
+		}
+		if strings.HasSuffix(src, "edge.yml") && checkedSecrets == 0 {
+			t.Fatalf("%s: positive control found no sensitive values to check", src)
+		}
+	}
+}
+
+func TestEdgeCasesFollowV1Semantics(t *testing.T) {
+	plan, err := v1import.BuildPlan(v1import.Inputs{EventConfig: read(t, "fixtures/v2/v1-import/event-config-edge.yml")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := map[string]v1import.Status{}
+	for _, e := range plan.Mapping {
+		status[e.Path] = e.Status
+	}
+	want := map[string]v1import.Status{
+		"custom_extension.api_key":            v1import.StatusSensitiveExcluded,
+		"custom_extension.note":               v1import.StatusUnsupported,
+		"isp.max_bandwidth_mbps":              v1import.StatusDeferred,
+		"devices.switches[].ip":               v1import.StatusTransformed,
+		"networks.firewall_management_ranges": v1import.StatusDeferred,
+		"event.name":                          v1import.StatusMigrated,
+	}
+	for path, s := range want {
+		if status[path] != s {
+			t.Errorf("%s: %q want %q", path, status[path], s)
+		}
+	}
+	// Unbounded integers stay exact (Python int semantics).
+	if got := v1import.Number(plan.Deferred["isp.max_bandwidth_mbps"]); got != "123456789012345678901234567890" {
+		t.Fatalf("big integer: %v", plan.Deferred["isp.max_bandwidth_mbps"])
+	}
+	// Unicode digits are integers as in Python.
+	if got := v1import.Number(plan.Deferred["networks.player_vlan"]); got != "40" {
+		t.Fatalf("unicode digits: %v", plan.Deferred["networks.player_vlan"])
+	}
+	if plan.Deferred["networks.firewall_management_ranges"] != "192.168.9.0/24" {
+		t.Fatal("V1 legacy fallback must be recorded")
+	}
+	// Legacy "switches" seeds stage switches like V1 normalize_config.
+	if len(plan.Seeds) != 1 || plan.Seeds[0].Role != "stage" || plan.Seeds[0].Name != "legacy-stage" {
+		t.Fatalf("seeds: %+v", plan.Seeds)
+	}
+	// A single quote character is an empty string in V1.
+	parsed, err := v1import.ParseSimpleYAML("a: '\nb: 9" + strings.Repeat("9", 400) + ".5\n")
+	if err == nil {
+		t.Fatalf("float overflow must be rejected (V1 yields inf, which JSON cannot carry): %v", parsed)
+	}
+	parsed, err = v1import.ParseSimpleYAML("a: '\n")
+	if err != nil || parsed.(map[string]any)["a"] != "" {
+		t.Fatalf("single quote: %v %v", parsed, err)
+	}
+}

@@ -224,6 +224,8 @@ type env struct {
 	server *httptest.Server
 	auth   *auth.Service
 	routes []httpapi.Route
+	inv    *inventory.Repository
+	hub    *snapshot.Hub
 }
 
 type client struct {
@@ -244,7 +246,7 @@ func setup(t *testing.T) *env {
 	}
 	ws := workspace.New(store)
 	a := &app.App{Store: store, Auth: authService, Workspaces: ws, Inventory: inventory.New(store),
-		Snapshots: snapshot.NewBuilder(store, ws, 2*time.Minute, 30*time.Second, nil)}
+		Snapshots: snapshot.NewHub(snapshot.NewBuilder(store, 2*time.Minute, nil), store, 30*time.Second, nil)}
 	fixture, err := os.ReadFile(filepath.Join("..", "..", "fixtures", "v2", "demo", "workspace.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -257,7 +259,7 @@ func setup(t *testing.T) *env {
 		Snapshots: a.Snapshots, Logger: logger, Ready: func(context.Context) map[string]string { return map[string]string{"storage": "ok"} }})
 	srv := httptest.NewServer(api.Handler())
 	t.Cleanup(srv.Close)
-	e := &env{t: t, spec: loadSpec(t), server: srv, auth: authService, routes: api.Routes()}
+	e := &env{t: t, spec: loadSpec(t), server: srv, auth: authService, routes: api.Routes(), inv: a.Inventory, hub: a.Snapshots}
 	for _, u := range []struct {
 		name string
 		role auth.Role

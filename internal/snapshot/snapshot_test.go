@@ -10,7 +10,6 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/testutil"
-	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
 )
 
 var ctx = context.Background()
@@ -28,7 +27,7 @@ func setup(t *testing.T) *fixture {
 	s := testutil.Store(t)
 	testutil.Workspace(t, s, "ws-a")
 	f := &fixture{store: s, rec: snapshot.NewRecorder(s), now: testutil.Clock(100), devices: map[string]string{}}
-	f.builder = snapshot.NewBuilder(s, workspace.New(s), 2*time.Minute, 30*time.Second, func() time.Time { return f.now })
+	f.builder = snapshot.NewBuilder(s, 2*time.Minute, func() time.Time { return f.now })
 	repo := inventory.New(s)
 	for i, d := range []struct{ name, role string }{{"core", "core"}, {"stage-a", "stage"}, {"stage-b", "stage"}, {"ap-1", "ap"}} {
 		res, err := repo.Ingest(ctx, "ws-a", identity.Observation{ObservedAt: testutil.Clock(i), Source: "fixture",
@@ -141,32 +140,5 @@ func TestStaleAndFailedSourcesDegradeToUnknown(t *testing.T) {
 		if s.Source == "icmp" && (s.Freshness != "stale" || s.Status != "error" || s.MissingReason != "timeout") {
 			t.Fatalf("icmp source: %+v", s)
 		}
-	}
-}
-
-func TestSnapshotVersionsAreMonotonicAndContentAddressed(t *testing.T) {
-	f := setup(t)
-	f.run(t, "icmp", f.now, "", f.infra("core", "up"))
-	first, err := f.builder.Current(ctx, "ws-a")
-	if err != nil {
-		t.Fatal(err)
-	}
-	same, _ := f.builder.Current(ctx, "ws-a")
-	if same.Version != first.Version || same.GeneratedAt != first.GeneratedAt {
-		t.Fatal("unchanged content inside TTL must keep the version")
-	}
-	f.run(t, "icmp", f.now, "", f.infra("stage-a", "down"))
-	changed, _ := f.builder.Current(ctx, "ws-a")
-	if changed.Version != first.Version+1 || changed.NetworkHealth != "degraded" {
-		t.Fatalf("changed content must bump the version: %+v", changed)
-	}
-	f.now = f.now.Add(time.Minute)
-	f.run(t, "icmp", f.now, "", f.infra("stage-a", "down"), f.infra("core", "up"))
-	expired, _ := f.builder.Current(ctx, "ws-a")
-	if expired.Version != changed.Version+1 {
-		t.Fatal("expired snapshot must be regenerated")
-	}
-	if expired.WorkspaceID != "ws-a" || expired.Schema != snapshot.Schema || expired.ExpiresAt <= expired.GeneratedAt {
-		t.Fatalf("snapshot metadata: %+v", expired)
 	}
 }

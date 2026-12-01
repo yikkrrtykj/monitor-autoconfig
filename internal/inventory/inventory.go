@@ -1,11 +1,12 @@
-// Package inventory persists stable device, port and link identity and their
-// history. It applies identity.Resolve decisions inside one write
-// transaction and never deletes history.
+// Package inventory persists stable device, port and link identity, the
+// observation log and their history. It applies identity.Resolve decisions
+// inside one write transaction and never deletes identity history.
 package inventory
 
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -20,15 +21,39 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 )
 
+// Limits (DATA-MODEL "待确认身份", "观测记录").
+const (
+	// ObservationRetention bounds the observation log per Workspace.
+	ObservationRetention = 50_000
+	// ObservationMaxAge bounds observation age.
+	ObservationMaxAge = 7 * 24 * time.Hour
+)
+
+// MaxPendingReviews bounds pending reviews per Workspace; beyond it new
+// conflicts are counted in workspace_state.review_overflow (a variable only
+// so tests can exercise the bound).
+var MaxPendingReviews = 10_000
+
 // Repository is the inventory store.
 type Repository struct {
 	store *storage.Store
+	now   func() time.Time
 }
 
 // New returns a repository on store.
-func New(store *storage.Store) *Repository { return &Repository{store: store} }
+func New(store *storage.Store) *Repository { return &Repository{store: store, now: time.Now} }
+
+// WithClock returns a repository using now as the receive clock (tests).
+func (r *Repository) WithClock(now func() time.Time) *Repository {
+	return &Repository{store: r.store, now: now}
+}
 
 func ts(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+
+func parseTS(v string) time.Time {
+	t, _ := time.Parse(time.RFC3339Nano, v)
+	return t
+}
 
 // NewID returns a random identifier with prefix.
 func NewID(prefix string) string {
@@ -39,25 +64,45 @@ func NewID(prefix string) string {
 	return prefix + "_" + hex.EncodeToString(raw)
 }
 
+// Dispositions of an observation.
+const (
+	DispositionCreated     = "created"
+	DispositionAttached    = "attached"
+	DispositionRefreshed   = "provisional_refresh"
+	DispositionIsolated    = "isolated"
+	DispositionLate        = "late"
+	continuityNone         = "none"
+	continuityStrong       = "strong"
+	continuityWeakConstant = "weak_consistent"
+)
+
 // IngestResult summarises an applied observation.
 type IngestResult struct {
-	Decision      identity.Decision `json:"decision"`
-	ReviewID      string            `json:"review_id,omitempty"`
-	PortsCreated  int               `json:"ports_created"`
-	IndexChanges  int               `json:"index_changes"`
-	PortsAbsent   int               `json:"ports_absent"`
-	PortReviews   int               `json:"port_reviews"`
-	Unmapped      int               `json:"unmapped_interfaces"`
-	AddressClosed bool              `json:"address_closed"`
+	Decision       identity.Decision `json:"decision"`
+	Disposition    string            `json:"disposition"`
+	ObservationSeq int64             `json:"observation_seq"`
+	ReviewID       string            `json:"review_id,omitempty"`
+	ReviewOverflow bool              `json:"review_overflow,omitempty"`
+	PortsCreated   int               `json:"ports_created"`
+	IndexChanges   int               `json:"index_changes"`
+	PortsAbsent    int               `json:"ports_absent"`
+	PortReviews    int               `json:"port_reviews"`
+	Unmapped       int               `json:"unmapped_interfaces"`
+	AddressClosed  bool              `json:"address_closed"`
 }
 
-// Ingest resolves and applies one observation for workspace ws.
+// Ingest resolves and applies one observation for workspace ws. Every
+// observation is logged. Only strong evidence, or the weak continuity rule on
+// a provisional device, may update an existing device; anything else is
+// isolated with a review and never touches another device's history.
 func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observation) (IngestResult, error) {
 	if err := obs.Validate(); err != nil {
 		return IngestResult{}, apperr.Wrap(apperr.CodeBadRequest, "invalid observation", err)
 	}
 	var result IngestResult
+	received := r.now()
 	err := r.store.Write(ctx, func(tx *sql.Tx) error {
+		result = IngestResult{}
 		if err := requireWorkspace(ctx, tx, ws); err != nil {
 			return err
 		}
@@ -68,35 +113,76 @@ func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observa
 		decision := identity.Resolve(obs, view)
 		result.Decision = decision
 		now := ts(obs.ObservedAt)
+		deviceID := decision.DeviceID
 		switch decision.Action {
 		case identity.ActionReview:
-			id, err := recordReview(ctx, tx, ws, "device", decision.Reason, decision.Candidates, obs, now)
-			result.ReviewID = id
+			id, overflow, err := recordReview(ctx, tx, ws, "device", decision.ConflictType, decision.Reason, decision.Candidates,
+				reviewEvidenceKey(obs), obs, ts(received))
 			if err != nil {
 				return err
 			}
-			return appendEvent(ctx, tx, ws, now, "identity_review", id, map[string]any{"reason": decision.Reason, "candidates": decision.Candidates})
+			result.ReviewID, result.ReviewOverflow, result.Disposition = id, overflow, DispositionIsolated
+			for _, conflicted := range decision.MarkConflict {
+				if _, err := tx.ExecContext(ctx, `UPDATE devices SET identity_state='conflict', updated_at=? WHERE workspace_id=? AND id=? AND identity_state <> 'conflict'`,
+					ts(received), ws, conflicted); err != nil {
+					return err
+				}
+			}
+			if err := appendEvent(ctx, tx, ws, ts(received), "identity_review", id, map[string]any{
+				"reason": decision.Reason, "conflict_type": decision.ConflictType, "candidates": decision.Candidates,
+				"mark_conflict": decision.MarkConflict}); err != nil {
+				return err
+			}
+			seq, err := logObservation(ctx, tx, ws, obs, received, "", id, DispositionIsolated, continuityNone)
+			result.ObservationSeq = seq
+			if err != nil {
+				return err
+			}
+			_, err = storage.BumpState(ctx, tx, ws, received)
+			return err
 		case identity.ActionCreate:
-			id := NewID("dev")
-			result.Decision.DeviceID = id
+			deviceID = NewID("dev")
+			result.Decision.DeviceID = deviceID
 			display := obs.Hostname
 			if display == "" {
 				display = obs.ManagementAddress
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO devices (workspace_id, id, kind, role, identity_state, lifecycle, display_name, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)`, ws, id, obs.Kind, obs.Role, decision.IdentityState, display, now, now); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO devices (workspace_id, id, kind, role, identity_state, lifecycle, display_name, created_at, updated_at, last_seen_at)
+				VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`, ws, deviceID, obs.Kind, obs.Role, decision.IdentityState, display, now, now, now); err != nil {
 				return err
 			}
-			if err := appendEvent(ctx, tx, ws, now, "device_created", id, map[string]any{"identity_state": decision.IdentityState, "reason": decision.Reason}); err != nil {
+			if err := appendEvent(ctx, tx, ws, now, "device_created", deviceID, map[string]any{
+				"identity_state": decision.IdentityState, "reason": decision.Reason}); err != nil {
 				return err
 			}
-		case identity.ActionAttach:
-			if _, err := tx.ExecContext(ctx, `UPDATE devices SET identity_state='verified', lifecycle='active', updated_at=? WHERE workspace_id=? AND id=?`,
-				now, ws, decision.DeviceID); err != nil {
+			result.Disposition = DispositionCreated
+		case identity.ActionAttach, identity.ActionRefresh:
+			var lastSeen sql.NullString
+			if err := tx.QueryRowContext(ctx, `SELECT last_seen_at FROM devices WHERE workspace_id=? AND id=?`, ws, deviceID).Scan(&lastSeen); err != nil {
 				return err
 			}
+			if lastSeen.Valid && obs.ObservedAt.Before(parseTS(lastSeen.String)) {
+				// A late observation is kept but never rolls state back.
+				seq, err := logObservation(ctx, tx, ws, obs, received, deviceID, "", DispositionLate, decision.Continuity)
+				result.ObservationSeq, result.Disposition = seq, DispositionLate
+				return err
+			}
+			if decision.Action == identity.ActionAttach {
+				if _, err := tx.ExecContext(ctx, `UPDATE devices SET identity_state='verified', lifecycle='active', updated_at=?, last_seen_at=? WHERE workspace_id=? AND id=?`,
+					now, now, ws, deviceID); err != nil {
+					return err
+				}
+				result.Disposition = DispositionAttached
+			} else {
+				if _, err := tx.ExecContext(ctx, `UPDATE devices SET lifecycle='active', updated_at=?, last_seen_at=? WHERE workspace_id=? AND id=? AND identity_state='provisional'`,
+					now, now, ws, deviceID); err != nil {
+					return err
+				}
+				result.Disposition = DispositionRefreshed
+			}
+		default:
+			return fmt.Errorf("unknown identity action %q", decision.Action)
 		}
-		deviceID := result.Decision.DeviceID
 		if decision.ReleaseFrom != "" {
 			closed, err := closeAddress(ctx, tx, ws, decision.ReleaseFrom, obs.ManagementAddress, now)
 			if err != nil {
@@ -108,15 +194,64 @@ func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observa
 				return err
 			}
 		}
-		if err := recordEvidence(ctx, tx, ws, deviceID, obs, now); err != nil {
+		if decision.Action != identity.ActionRefresh {
+			// Under the weak continuity rule evidence and address are by
+			// definition unchanged; nothing identity-bearing is written.
+			if err := recordEvidence(ctx, tx, ws, deviceID, obs, now); err != nil {
+				return err
+			}
+			if err := recordAddress(ctx, tx, ws, deviceID, obs, now); err != nil {
+				return err
+			}
+		}
+		if err := applyPorts(ctx, tx, ws, deviceID, obs, now, &result); err != nil {
 			return err
 		}
-		if err := recordAddress(ctx, tx, ws, deviceID, obs, now); err != nil {
+		continuity := decision.Continuity
+		if continuity == "" {
+			continuity = continuityNone
+		}
+		seq, err := logObservation(ctx, tx, ws, obs, received, deviceID, "", result.Disposition, continuity)
+		result.ObservationSeq = seq
+		if err != nil {
 			return err
 		}
-		return applyPorts(ctx, tx, ws, deviceID, obs, now, &result)
+		_, err = storage.BumpState(ctx, tx, ws, received)
+		return err
 	})
 	return result, err
+}
+
+// observationEvidence is what the observation log keeps about identity. It is
+// stored, never served by the API (field-level authorisation).
+func observationEvidence(obs identity.Observation) string {
+	vendor := obs.ResolveVendor()
+	raw, _ := json.Marshal(map[string]any{
+		"vendor_raw": obs.Vendor, "vendor_canonical": vendor.Canonical, "vendor_conflict": vendor.Conflict,
+		"vendor_registry": identity.VendorRegistryVersion,
+		"hostname":        obs.Hostname, "sys_object_id": obs.SysObjectID, "serial": obs.Serial,
+		"chassis_id": obs.ChassisID, "chassis_id_subtype": obs.ChassisIDSubtype, "chassis_verified": obs.ChassisVerified,
+		"boot_epoch": obs.BootEpoch, "kind": obs.Kind, "role": obs.Role, "complete_interfaces": obs.CompleteInterfaces,
+	})
+	return string(raw)
+}
+
+func logObservation(ctx context.Context, tx *sql.Tx, ws string, obs identity.Observation, received time.Time,
+	deviceID, reviewID, disposition, continuity string) (int64, error) {
+	var device, review any
+	if deviceID != "" {
+		device = deviceID
+	}
+	if reviewID != "" {
+		review = reviewID
+	}
+	var seq int64
+	err := tx.QueryRowContext(ctx, `INSERT INTO device_observations (workspace_id, seq, observed_at, received_at, source, management_address,
+		device_id, review_id, disposition, continuity, evidence, interface_count)
+		VALUES (?, (SELECT ifnull(max(seq), 0) + 1 FROM device_observations WHERE workspace_id=?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq`,
+		ws, ws, ts(obs.ObservedAt), ts(received), obs.Source, obs.ManagementAddress, device, review, disposition, continuity,
+		observationEvidence(obs), len(obs.Interfaces)).Scan(&seq)
+	return seq, err
 }
 
 func requireWorkspace(ctx context.Context, tx *sql.Tx, ws string) error {
@@ -126,6 +261,19 @@ func requireWorkspace(ctx context.Context, tx *sql.Tx, ws string) error {
 		return apperr.New(apperr.CodeNotFound, "workspace not found")
 	}
 	return err
+}
+
+func scanStrings(rows *sql.Rows) ([]string, error) {
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
 }
 
 func buildView(ctx context.Context, tx *sql.Tx, ws string, obs identity.Observation) (identity.View, error) {
@@ -138,16 +286,14 @@ func buildView(ctx context.Context, tx *sql.Tx, ws string, obs identity.Observat
 		if err != nil {
 			return view, err
 		}
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				return view, err
-			}
-			view.ByStrongKey[key] = append(view.ByStrongKey[key], id)
+		found, err := scanStrings(rows)
+		if err != nil {
+			return view, err
+		}
+		view.ByStrongKey[key] = found
+		for _, id := range found {
 			ids[id] = true
 		}
-		rows.Close()
 	}
 	err := tx.QueryRowContext(ctx, `SELECT device_id FROM management_addresses WHERE workspace_id=? AND address=? AND valid_to IS NULL`,
 		ws, obs.ManagementAddress).Scan(&view.AddressHolder)
@@ -159,20 +305,16 @@ func buildView(ctx context.Context, tx *sql.Tx, ws string, obs identity.Observat
 	}
 	if obs.Hostname != "" {
 		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT device_id FROM device_evidence
-			WHERE workspace_id=? AND kind='hostname' AND value=? AND valid_to IS NULL`, ws, obs.Hostname)
+			WHERE workspace_id=? AND kind='hostname' AND value=? AND valid_to IS NULL ORDER BY device_id`, ws, obs.Hostname)
 		if err != nil {
 			return view, err
 		}
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				return view, err
-			}
-			view.HostnameMatch = append(view.HostnameMatch, id)
+		if view.HostnameMatch, err = scanStrings(rows); err != nil {
+			return view, err
+		}
+		for _, id := range view.HostnameMatch {
 			ids[id] = true
 		}
-		rows.Close()
 	}
 	for id := range ids {
 		candidate := identity.Candidate{DeviceID: id}
@@ -180,7 +322,7 @@ func buildView(ctx context.Context, tx *sql.Tx, ws string, obs identity.Observat
 			return view, err
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT kind, scope, value, confidence FROM device_evidence
-			WHERE workspace_id=? AND device_id=? AND valid_to IS NULL AND kind IN ('serial', 'chassis_id', 'sys_object_id')`, ws, id)
+			WHERE workspace_id=? AND device_id=? AND valid_to IS NULL AND kind IN ('serial', 'chassis_id', 'sys_object_id', 'hostname')`, ws, id)
 		if err != nil {
 			return view, err
 		}
@@ -190,42 +332,83 @@ func buildView(ctx context.Context, tx *sql.Tx, ws string, obs identity.Observat
 				rows.Close()
 				return view, err
 			}
-			if kind == identity.KindSysObjectID {
+			switch {
+			case kind == identity.KindSysObjectID:
 				candidate.SysObjectID = value
-			} else if confidence == "strong" {
+			case kind == identity.KindHostname:
+				candidate.Hostname = value
+			case confidence == "strong":
 				candidate.StrongKeys = append(candidate.StrongKeys, identity.Key{Kind: kind, Scope: scope, Value: value})
 			}
 		}
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			return view, err
+		}
 		view.Devices[id] = candidate
 	}
 	return view, nil
 }
 
-func recordReview(ctx context.Context, tx *sql.Tx, ws, subject, reason string, candidates []string, observation any, now string) (string, error) {
+// reviewEvidenceKey identifies "the same conflict" for deduplication: the
+// observed address and every strong key (so two different serials at one
+// address are two reviews, not one).
+func reviewEvidenceKey(obs identity.Observation) []string {
+	parts := []string{"address=" + obs.ManagementAddress, "vendor=" + obs.ResolveVendor().Canonical}
+	for _, key := range obs.StrongKeys() {
+		parts = append(parts, key.Kind+":"+key.Scope+":"+key.Value)
+	}
+	if !obs.ChassisVerified || obs.ChassisIDSubtype != identity.ChassisSubtypeMAC {
+		if mac := identity.NormalizeMAC(obs.ChassisID); mac != "" {
+			parts = append(parts, "weak_chassis:"+mac)
+		}
+	}
+	return parts
+}
+
+// recordReview inserts a pending review, or merges into the identical pending
+// one (occurrences, last_seen, latest observation). It returns "" with
+// overflow=true when the Workspace already holds MaxPendingReviews.
+func recordReview(ctx context.Context, tx *sql.Tx, ws, subject, conflictType, reason string, candidates, evidence []string,
+	observation any, now string) (string, bool, error) {
 	if candidates == nil {
 		candidates = []string{}
 	}
-	candidateJSON, _ := json.Marshal(candidates)
+	sorted := append([]string{}, candidates...)
+	sort.Strings(sorted)
+	keyParts := append([]string{subject, conflictType, strings.Join(sorted, ",")}, evidence...)
+	sum := sha256.Sum256([]byte(strings.Join(keyParts, "\x1f")))
+	evidenceKey := hex.EncodeToString(sum[:])
+	candidateJSON, _ := json.Marshal(sorted)
 	observationJSON, err := json.Marshal(observation)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	// Deduplicate identical pending reviews so repeated polls do not flood.
 	var existing string
-	err = tx.QueryRowContext(ctx, `SELECT id FROM identity_reviews WHERE workspace_id=? AND subject=? AND reason=? AND candidates=? AND state='pending'
-		AND json_extract(observation, '$.management_address') IS json_extract(?, '$.management_address')`,
-		ws, subject, reason, string(candidateJSON), string(observationJSON)).Scan(&existing)
+	err = tx.QueryRowContext(ctx, `SELECT id FROM identity_reviews WHERE workspace_id=? AND subject=? AND evidence_key=? AND state='pending'`,
+		ws, subject, evidenceKey).Scan(&existing)
 	if err == nil {
-		return existing, nil
+		_, err = tx.ExecContext(ctx, `UPDATE identity_reviews SET occurrences = occurrences + 1, last_seen=?, observation=? WHERE workspace_id=? AND id=?`,
+			now, string(observationJSON), ws, existing)
+		return existing, false, err
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return "", err
+		return "", false, err
+	}
+	var pending int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM identity_reviews WHERE workspace_id=? AND state='pending'`, ws).Scan(&pending); err != nil {
+		return "", false, err
+	}
+	if pending >= MaxPendingReviews {
+		_, err := tx.ExecContext(ctx, `UPDATE workspace_state SET review_overflow = review_overflow + 1 WHERE workspace_id=?`, ws)
+		return "", true, err
 	}
 	id := NewID("rev")
-	_, err = tx.ExecContext(ctx, `INSERT INTO identity_reviews (workspace_id, id, subject, reason, candidates, observation, state, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`, ws, id, subject, reason, string(candidateJSON), string(observationJSON), now)
-	return id, err
+	_, err = tx.ExecContext(ctx, `INSERT INTO identity_reviews (workspace_id, id, subject, reason, candidates, observation, state, created_at,
+		conflict_type, evidence_key, first_seen, last_seen, occurrences)
+		VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, 1)`, ws, id, subject, reason, string(candidateJSON), string(observationJSON), now,
+		conflictType, evidenceKey, now, now)
+	return id, false, err
 }
 
 func appendEvent(ctx context.Context, tx *sql.Tx, ws, at, kind, subject string, detail map[string]any) error {
@@ -238,6 +421,10 @@ func appendEvent(ctx context.Context, tx *sql.Tx, ws, at, kind, subject string, 
 		ws, ws, at, kind, subject, string(raw))
 	return err
 }
+
+// IdentityDetailKey holds identity values inside an event detail. Projections
+// remove it for callers without inventory.identity_values.
+const IdentityDetailKey = "identity"
 
 func closeAddress(ctx context.Context, tx *sql.Tx, ws, device, address, now string) (bool, error) {
 	res, err := tx.ExecContext(ctx, `UPDATE management_addresses SET valid_to=? WHERE workspace_id=? AND device_id=? AND address=? AND valid_to IS NULL`,
@@ -263,9 +450,14 @@ func recordEvidence(ctx context.Context, tx *sql.Tx, ws, device string, obs iden
 	if obs.Hostname != "" {
 		items = append(items, item{identity.KindHostname, "", obs.Hostname, "weak"})
 	}
-	if !obs.ChassisVerified && identity.UsableChassisMAC(obs.ChassisID) {
-		// An unverified chassis MAC is history only, never identity.
+	strongChassis := obs.ChassisVerified && obs.ChassisIDSubtype == identity.ChassisSubtypeMAC
+	if !strongChassis && identity.UsableChassisMAC(obs.ChassisID) {
+		// An unverified (or non-MAC subtype) chassis ID is history only.
 		items = append(items, item{identity.KindChassisID, "unverified", identity.NormalizeMAC(obs.ChassisID), "weak"})
+	}
+	if obs.ResolveVendor().Canonical == "" && identity.UsableSerial(obs.Serial) {
+		// A serial without a canonical vendor scope is kept as weak history.
+		items = append(items, item{identity.KindSerial, "unscoped", strings.ToUpper(strings.TrimSpace(obs.Serial)), "weak"})
 	}
 	for _, it := range items {
 		var current string
@@ -282,7 +474,13 @@ func recordEvidence(ctx context.Context, tx *sql.Tx, ws, device string, obs iden
 				now, ws, device, it.kind, it.scope); err != nil {
 				return err
 			}
-			if err := appendEvent(ctx, tx, ws, now, it.kind+"_changed", device, map[string]any{"from": current, "to": it.value}); err != nil {
+			detail := map[string]any{"kind": it.kind, "scope": it.scope}
+			if it.kind == identity.KindHostname {
+				detail["from"], detail["to"] = current, it.value
+			} else {
+				detail[IdentityDetailKey] = map[string]any{"from": current, "to": it.value}
+			}
+			if err := appendEvent(ctx, tx, ws, now, it.kind+"_changed", device, detail); err != nil {
 				return err
 			}
 		}
@@ -342,6 +540,9 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 		ports[key] = p
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
 
 	keyCount := map[string]int{}
 	for _, itf := range obs.Interfaces {
@@ -349,6 +550,7 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 	}
 	seen := map[string]bool{}
 	byName := map[string]string{} // name key -> port id, for LAG membership
+	reviewedDuplicate := map[string]bool{}
 	for _, itf := range obs.Interfaces {
 		key := identity.NormalizePortName(itf.Name)
 		if key == "" {
@@ -358,18 +560,14 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 		if keyCount[key] > 1 {
 			// Two interfaces claim one name: ambiguous, map neither.
 			result.Unmapped++
-			if keyCount[key] > 0 {
-				keyCount[key] = -1
-				if _, err := recordReview(ctx, tx, ws, "port", "duplicate interface name in one walk", []string{device},
-					map[string]any{"management_address": obs.ManagementAddress, "name": itf.Name}, now); err != nil {
+			if !reviewedDuplicate[key] {
+				reviewedDuplicate[key] = true
+				if _, _, err := recordReview(ctx, tx, ws, "port", identity.ConflictDuplicateInterface, "duplicate interface name in one walk",
+					[]string{device}, []string{"name=" + key}, map[string]any{"management_address": obs.ManagementAddress, "name": itf.Name}, now); err != nil {
 					return err
 				}
 				result.PortReviews++
 			}
-			continue
-		}
-		if keyCount[key] < 0 {
-			result.Unmapped++
 			continue
 		}
 		kind := identity.ClassifyPort(itf.Type, itf.Name)
@@ -379,8 +577,8 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 			if _, err := tx.ExecContext(ctx, `UPDATE ports SET state='conflict', updated_at=? WHERE workspace_id=? AND id=?`, now, ws, existing.id); err != nil {
 				return err
 			}
-			if _, err := recordReview(ctx, tx, ws, "port", "port name reused with a different interface kind", []string{existing.id},
-				map[string]any{"management_address": obs.ManagementAddress, "name": itf.Name, "kind": kind}, now); err != nil {
+			if _, _, err := recordReview(ctx, tx, ws, "port", identity.ConflictPortKind, "port name reused with a different interface kind",
+				[]string{existing.id}, []string{"name=" + key, "kind=" + kind}, map[string]any{"management_address": obs.ManagementAddress, "name": itf.Name, "kind": kind}, now); err != nil {
 				return err
 			}
 			result.PortReviews++
@@ -420,6 +618,7 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 			result.IndexChanges++
 		}
 	}
+	memberOf := map[string]string{} // member port id -> lag port id reported now
 	for _, itf := range obs.Interfaces {
 		if itf.LagParent == "" {
 			continue
@@ -428,6 +627,7 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 		if lag == "" || member == "" {
 			continue
 		}
+		memberOf[member] = lag
 		var exists int
 		err := tx.QueryRowContext(ctx, `SELECT 1 FROM lag_members WHERE workspace_id=? AND lag_port_id=? AND member_port_id=? AND valid_to IS NULL`,
 			ws, lag, member).Scan(&exists)
@@ -444,6 +644,27 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 		}
 	}
 	if obs.CompleteInterfaces {
+		// A full walk is authoritative for LAG membership: members reported
+		// without a parent (or absent) have left their LAG.
+		rows, err := tx.QueryContext(ctx, `SELECT member_port_id FROM lag_members WHERE workspace_id=? AND device_id=? AND valid_to IS NULL`, ws, device)
+		if err != nil {
+			return err
+		}
+		active, err := scanStrings(rows)
+		if err != nil {
+			return err
+		}
+		for _, member := range active {
+			if _, still := memberOf[member]; still {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE lag_members SET valid_to=? WHERE workspace_id=? AND member_port_id=? AND valid_to IS NULL`, now, ws, member); err != nil {
+				return err
+			}
+			if err := appendEvent(ctx, tx, ws, now, "lag_member_left", member, map[string]any{}); err != nil {
+				return err
+			}
+		}
 		keys := make([]string, 0, len(ports))
 		for key := range ports {
 			keys = append(keys, key)
@@ -525,12 +746,16 @@ func mapIndex(ctx context.Context, tx *sql.Tx, ws, device, port string, ifIndex 
 		return false, err
 	}
 	if had {
-		if err := appendEvent(ctx, tx, ws, now, "ifindex_changed", port, map[string]any{
+		kind := "ifindex_changed"
+		if currentIndex == ifIndex {
+			kind = "boot_epoch_changed"
+		}
+		if err := appendEvent(ctx, tx, ws, now, kind, port, map[string]any{
 			"from": currentIndex, "to": ifIndex, "from_epoch": currentEpoch, "to_epoch": epoch}); err != nil {
 			return false, err
 		}
 	}
-	return had, nil
+	return had && currentIndex != ifIndex, nil
 }
 
 // LinkObservation is one LLDP/CDP neighbour report.
@@ -565,9 +790,12 @@ func (r *Repository) IngestLink(ctx context.Context, ws string, obs LinkObservat
 	}
 	var result LinkResult
 	err := r.store.Write(ctx, func(tx *sql.Tx) error {
+		result = LinkResult{}
 		now := ts(obs.ObservedAt)
-		review := func(reason string, candidates ...string) error {
-			id, err := recordReview(ctx, tx, ws, "link", reason, candidates, map[string]any{"management_address": obs.LocalDeviceID + "/" + obs.LocalPort, "link": obs}, now)
+		review := func(conflictType, reason string, candidates ...string) error {
+			id, _, err := recordReview(ctx, tx, ws, "link", conflictType, reason, candidates,
+				[]string{"local=" + obs.LocalDeviceID + "/" + identity.NormalizePortName(obs.LocalPort), "remote=" + identity.NormalizeMAC(obs.RemoteChassisID) + "/" + identity.NormalizePortName(obs.RemotePort)},
+				map[string]any{"link": obs}, now)
 			result.ReviewID, result.Reason = id, reason
 			return err
 		}
@@ -576,32 +804,29 @@ func (r *Repository) IngestLink(ctx context.Context, ws string, obs LinkObservat
 			return err
 		}
 		if localPort == "" {
-			return review("local port is not a known present port", obs.LocalDeviceID)
+			return review(identity.ConflictLinkLocal, "local port is not a known present port", obs.LocalDeviceID)
 		}
 		chassis := identity.NormalizeMAC(obs.RemoteChassisID)
 		rows, err := tx.QueryContext(ctx, `SELECT device_id FROM device_evidence WHERE workspace_id=? AND kind='chassis_id' AND scope='' AND value=? AND confidence='strong' AND valid_to IS NULL`, ws, chassis)
 		if err != nil {
 			return err
 		}
-		var remotes []string
-		for rows.Next() {
-			var id string
-			rows.Scan(&id)
-			remotes = append(remotes, id)
+		remotes, err := scanStrings(rows)
+		if err != nil {
+			return err
 		}
-		rows.Close()
 		if len(remotes) != 1 {
-			return review("remote chassis is not verified for exactly one device", remotes...)
+			return review(identity.ConflictLinkRemote, "remote chassis is not verified for exactly one device", remotes...)
 		}
 		remotePort, err := presentPort(ctx, tx, ws, remotes[0], obs.RemotePort)
 		if err != nil {
 			return err
 		}
 		if remotePort == "" {
-			return review("remote port is not a known present port", remotes[0])
+			return review(identity.ConflictLinkRemote, "remote port is not a known present port", remotes[0])
 		}
 		if remotePort == localPort {
-			return review("link endpoints resolve to the same port", obs.LocalDeviceID)
+			return review(identity.ConflictLinkSamePort, "link endpoints resolve to the same port", obs.LocalDeviceID)
 		}
 		a, b := localPort, remotePort
 		aDev, bDev := obs.LocalDeviceID, remotes[0]
@@ -609,19 +834,15 @@ func (r *Repository) IngestLink(ctx context.Context, ws string, obs LinkObservat
 			a, b, aDev, bDev = b, a, bDev, aDev
 		}
 		expires := ts(obs.ObservedAt.Add(obs.HoldTime))
-		// Rewire: active links on either port to another peer expire now.
 		rows, err = tx.QueryContext(ctx, `SELECT id FROM links WHERE workspace_id=? AND state='active'
 			AND (a_port_id IN (?, ?) OR b_port_id IN (?, ?)) AND NOT (a_port_id=? AND b_port_id=?)`, ws, a, b, a, b, a, b)
 		if err != nil {
 			return err
 		}
-		var stale []string
-		for rows.Next() {
-			var id string
-			rows.Scan(&id)
-			stale = append(stale, id)
+		stale, err := scanStrings(rows)
+		if err != nil {
+			return err
 		}
-		rows.Close()
 		for _, id := range stale {
 			if _, err := tx.ExecContext(ctx, `UPDATE links SET state='expired', expires_at=? WHERE workspace_id=? AND id=?`, now, ws, id); err != nil {
 				return err
@@ -656,7 +877,8 @@ func (r *Repository) IngestLink(ctx context.Context, ws string, obs LinkObservat
 			return err
 		}
 		result.LinkID, result.Reason = linkID, "resolved to stable ports"
-		return nil
+		_, err = storage.BumpState(ctx, tx, ws, r.now())
+		return err
 	})
 	return result, err
 }
@@ -674,19 +896,16 @@ func presentPort(ctx context.Context, tx *sql.Tx, ws, device, name string) (stri
 // ExpireLinks marks links whose evidence ran out as expired. Missing evidence
 // never extends an edge, and nothing is deleted.
 func (r *Repository) ExpireLinks(ctx context.Context, ws string, now time.Time) (int, error) {
-	var n int64
+	var n int
 	err := r.store.Write(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT id FROM links WHERE workspace_id=? AND state='active' AND expires_at < ?`, ws, ts(now))
 		if err != nil {
 			return err
 		}
-		var ids []string
-		for rows.Next() {
-			var id string
-			rows.Scan(&id)
-			ids = append(ids, id)
+		ids, err := scanStrings(rows)
+		if err != nil {
+			return err
 		}
-		rows.Close()
 		for _, id := range ids {
 			if _, err := tx.ExecContext(ctx, `UPDATE links SET state='expired' WHERE workspace_id=? AND id=?`, ws, id); err != nil {
 				return err
@@ -695,10 +914,13 @@ func (r *Repository) ExpireLinks(ctx context.Context, ws string, now time.Time) 
 				return err
 			}
 		}
-		n = int64(len(ids))
-		return nil
+		n = len(ids)
+		if n > 0 {
+			_, err = storage.BumpState(ctx, tx, ws, now)
+		}
+		return err
 	})
-	return int(n), err
+	return n, err
 }
 
 // BindPort records a business binding; earlier bindings stay as history.
@@ -729,7 +951,11 @@ func (r *Repository) BindPort(ctx context.Context, ws, serviceID, portID, role, 
 			}
 			return err
 		}
-		return appendEvent(ctx, tx, ws, now, "port_bound", portID, map[string]any{"service": serviceID, "role": role})
+		if err := appendEvent(ctx, tx, ws, now, "port_bound", portID, map[string]any{"service": serviceID, "role": role}); err != nil {
+			return err
+		}
+		_, err = storage.BumpState(ctx, tx, ws, at)
+		return err
 	})
 }
 
@@ -737,9 +963,28 @@ func (r *Repository) BindPort(ctx context.Context, ws, serviceID, portID, role, 
 func (r *Repository) CreateService(ctx context.Context, ws, name, kind, redundancy string, at time.Time) (string, error) {
 	id := NewID("svc")
 	err := r.store.Write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO business_services (workspace_id, id, name, kind, redundancy, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-			ws, id, name, kind, redundancy, ts(at))
+		if _, err := tx.ExecContext(ctx, `INSERT INTO business_services (workspace_id, id, name, kind, redundancy, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+			ws, id, name, kind, redundancy, ts(at)); err != nil {
+			return err
+		}
+		_, err := storage.BumpState(ctx, tx, ws, at)
 		return err
 	})
 	return id, err
+}
+
+// PruneObservations enforces the observation retention bounds for ws.
+func (r *Repository) PruneObservations(ctx context.Context, ws string) (int64, error) {
+	var removed int64
+	err := r.store.Write(ctx, func(tx *sql.Tx) error {
+		cutoff := ts(r.now().Add(-ObservationMaxAge))
+		res, err := tx.ExecContext(ctx, `DELETE FROM device_observations WHERE workspace_id=? AND (received_at < ? OR seq <= (
+			SELECT ifnull(max(seq), 0) - ? FROM device_observations WHERE workspace_id=?))`, ws, cutoff, ObservationRetention, ws)
+		if err != nil {
+			return err
+		}
+		removed, _ = res.RowsAffected()
+		return nil
+	})
+	return removed, err
 }

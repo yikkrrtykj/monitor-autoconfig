@@ -11,7 +11,6 @@ import (
 	"errors"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
@@ -28,14 +27,18 @@ type Options struct {
 	Lockout            time.Duration
 	PasswordIterations int
 	Now                func() time.Time
+	// Guard tunes source rate limits and hash concurrency (defaults apply).
+	Guard GuardOptions
 }
 
 // Service is the authentication and authorisation service.
 type Service struct {
-	store   *storage.Store
-	opts    Options
-	limiter *limiter
-	dummy   string
+	store  *storage.Store
+	opts   Options
+	guard  *guard
+	kiosk  *guard
+	budget *auditBudget
+	dummy  string
 }
 
 // NewService returns a Service.
@@ -54,7 +57,10 @@ func NewService(store *storage.Store, opts Options) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Service{store: store, opts: opts, limiter: newLimiter(opts.MaxFailures, opts.Lockout), dummy: dummy}, nil
+	guardOpts := opts.Guard
+	guardOpts.MaxFailures, guardOpts.Lockout = opts.MaxFailures, opts.Lockout
+	return &Service{store: store, opts: opts, guard: newGuard(guardOpts), kiosk: newGuard(guardOpts),
+		budget: newAuditBudget(opts.Now()), dummy: dummy}, nil
 }
 
 func (s *Service) now() time.Time { return s.opts.Now().UTC() }
@@ -197,32 +203,75 @@ func (s *Service) issueSession(ctx context.Context, tx *sql.Tx, principalID stri
 // ErrInvalidCredentials is the single error for any failed login.
 var ErrInvalidCredentials = apperr.New(apperr.CodeUnauthenticated, "invalid credentials")
 
-// Login checks a password and issues a session. Unknown users and wrong
-// passwords take the same path and time; repeated failures lock the account
-// name and client address.
+// ErrLoginRateLimited is returned for a throttled or locked attempt.
+var ErrLoginRateLimited = apperr.New(apperr.CodeRateLimited, "too many login attempts; try later")
+
+// Login checks a password and issues a session (F-02). Cheap checks run
+// first: name format, the client token bucket, the account lock, then a
+// bounded hashing slot. A failure locks only that account name; the client
+// limit throttles without long lockouts. Unknown and known names behave the
+// same. Only critical events are individual audit rows (F-03).
 func (s *Service) Login(ctx context.Context, username, password, client string) (Session, error) {
 	username = strings.ToLower(strings.TrimSpace(username))
 	now := s.now()
-	keys := []string{"user:" + username, "client:" + client}
-	if s.limiter.locked(keys, now) {
-		_ = s.Audit(ctx, username, "", "session.login", "user:"+username, "denied", map[string]any{"reason": "locked", "client": client})
-		return Session{}, apperr.New(apperr.CodeRateLimited, "too many failed logins; try later")
+	if !usernamePattern.MatchString(username) || len(password) > 1024 {
+		s.guard.allowClient(ClientKey(client), now)
+		s.summarize("session.login", "failure", "invalid_input", client, fingerprint(username))
+		return Session{}, ErrInvalidCredentials
+	}
+	if !s.guard.allowClient(ClientKey(client), now) {
+		s.summarize("session.login", "denied", "client_rate_limited", client, "")
+		return Session{}, ErrLoginRateLimited
 	}
 	var id, hash string
 	var disabled int
 	err := s.store.Reader().QueryRowContext(ctx, `SELECT id, password_hash, disabled FROM principals WHERE kind='user' AND username=?`, username).
 		Scan(&id, &hash, &disabled)
-	if errors.Is(err, sql.ErrNoRows) {
-		CheckPassword(s.dummy, password)
-	} else if err != nil {
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Session{}, err
 	}
-	if id == "" || disabled != 0 || !CheckPassword(hash, password) {
-		s.limiter.fail(keys, now)
-		_ = s.Audit(ctx, username, "", "session.login", "user:"+username, "failure", map[string]any{"client": client})
+	known := id != ""
+	if s.guard.locked(username, known, now) {
+		s.summarize("session.login", "denied", "account_locked", client, fingerprint(username))
+		return Session{}, ErrLoginRateLimited
+	}
+	release, ok := s.guard.acquireHash(ctx)
+	if !ok {
+		s.summarize("session.login", "denied", "hash_busy", client, "")
+		return Session{}, ErrLoginRateLimited
+	}
+	// Re-check after waiting for a slot: guesses queued behind the hash
+	// semaphore must not be evaluated once the account locked meanwhile.
+	if s.guard.locked(username, known, s.now()) {
+		release()
+		s.summarize("session.login", "denied", "account_locked", client, fingerprint(username))
+		return Session{}, ErrLoginRateLimited
+	}
+	var valid bool
+	if known {
+		valid = CheckPassword(hash, password)
+	} else {
+		CheckPassword(s.dummy, password)
+	}
+	release()
+	if !valid || disabled != 0 {
+		lockedNow := s.guard.fail(username, known, now)
+		if known {
+			detail := map[string]any{"client": ClientKey(client)}
+			if err := s.Audit(ctx, id, "", "session.login", id, "failure", detail); err != nil {
+				return Session{}, err
+			}
+			if lockedNow {
+				if err := s.Audit(ctx, id, "", "session.lockout", id, "denied", detail); err != nil {
+					return Session{}, err
+				}
+			}
+		} else {
+			s.summarize("session.login", "failure", "unknown_account", client, fingerprint(username))
+		}
 		return Session{}, ErrInvalidCredentials
 	}
-	s.limiter.reset(keys)
+	s.guard.succeed(username)
 	var session Session
 	err = s.store.Write(ctx, func(tx *sql.Tx) error {
 		var err error
@@ -230,7 +279,7 @@ func (s *Service) Login(ctx context.Context, username, password, client string) 
 		if err != nil {
 			return err
 		}
-		return appendAudit(ctx, tx, now, id, "", "session.login", id, "success", map[string]any{"client": client})
+		return appendAudit(ctx, tx, now, id, "", "session.login", id, "success", map[string]any{"client": ClientKey(client)})
 	})
 	if err != nil {
 		return Session{}, err
@@ -392,20 +441,24 @@ func (s *Service) RevokeKiosk(ctx context.Context, actor Principal, workspaceID,
 }
 
 // ExchangeKiosk trades a kiosk credential (sent in a request body, never a
-// URL) for a short session limited to the bigscreen projection.
+// URL) for a short session limited to the bigscreen projection. Kiosk
+// failures use their own client limiter and never affect user logins.
 func (s *Service) ExchangeKiosk(ctx context.Context, token, client string) (Session, error) {
 	now := s.now()
-	keys := []string{"client:" + client}
-	if s.limiter.locked(keys, now) {
-		return Session{}, apperr.New(apperr.CodeRateLimited, "too many failed attempts; try later")
+	if !s.kiosk.allowClient(ClientKey(client), now) {
+		s.summarize("kiosk.exchange", "denied", "client_rate_limited", client, "")
+		return Session{}, apperr.New(apperr.CodeRateLimited, "too many kiosk attempts; try later")
+	}
+	if len(token) == 0 || len(token) > 256 {
+		s.summarize("kiosk.exchange", "failure", "invalid_input", client, "")
+		return Session{}, apperr.New(apperr.CodeUnauthenticated, "invalid or expired kiosk credential")
 	}
 	var id, principal, ws, expires string
 	var revoked sql.NullString
 	err := s.store.Reader().QueryRowContext(ctx, `SELECT id, principal_id, workspace_id, expires_at, revoked_at FROM kiosk_tokens WHERE token_hash=?`,
 		TokenHash(token)).Scan(&id, &principal, &ws, &expires, &revoked)
 	if err != nil || revoked.Valid || !now.Before(parse(expires)) {
-		s.limiter.fail(keys, now)
-		_ = s.Audit(ctx, "kiosk", "", "kiosk.exchange", "kiosk", "failure", map[string]any{"client": client})
+		s.summarize("kiosk.exchange", "failure", "invalid_credential", client, "")
 		return Session{}, apperr.New(apperr.CodeUnauthenticated, "invalid or expired kiosk credential")
 	}
 	ttl := s.opts.KioskSessionTTL
@@ -419,7 +472,7 @@ func (s *Service) ExchangeKiosk(ctx context.Context, token, client string) (Sess
 		if err != nil {
 			return err
 		}
-		return appendAudit(ctx, tx, now, principal, ws, "kiosk.exchange", id, "success", map[string]any{"client": client})
+		return appendAudit(ctx, tx, now, principal, ws, "kiosk.exchange", id, "success", map[string]any{"client": ClientKey(client)})
 	})
 	if err != nil {
 		return Session{}, err
@@ -428,72 +481,5 @@ func (s *Service) ExchangeKiosk(ctx context.Context, token, client string) (Sess
 	return session, err
 }
 
-// limiter tracks failures per key with a bounded table.
-type limiter struct {
-	mu      sync.Mutex
-	max     int
-	lockout time.Duration
-	entries map[string]*limitEntry
-}
-
-type limitEntry struct {
-	failures int
-	until    time.Time
-	last     time.Time
-}
-
-const maxLimiterEntries = 10_000
-
-func newLimiter(max int, lockout time.Duration) *limiter {
-	return &limiter{max: max, lockout: lockout, entries: map[string]*limitEntry{}}
-}
-
-func (l *limiter) locked(keys []string, now time.Time) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for _, key := range keys {
-		if e := l.entries[key]; e != nil && now.Before(e.until) {
-			return true
-		}
-	}
-	return false
-}
-
-func (l *limiter) fail(keys []string, now time.Time) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if len(l.entries) >= maxLimiterEntries {
-		for key, e := range l.entries {
-			if now.Sub(e.last) > l.lockout {
-				delete(l.entries, key)
-			}
-		}
-	}
-	for _, key := range keys {
-		e := l.entries[key]
-		if e == nil {
-			if len(l.entries) >= maxLimiterEntries {
-				continue // table full of recent failures: existing locks still apply
-			}
-			e = &limitEntry{}
-			l.entries[key] = e
-		}
-		if now.Sub(e.last) > l.lockout {
-			e.failures = 0
-		}
-		e.failures++
-		e.last = now
-		if e.failures >= l.max {
-			e.until = now.Add(l.lockout)
-			e.failures = 0
-		}
-	}
-}
-
-func (l *limiter) reset(keys []string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for _, key := range keys {
-		delete(l.entries, key)
-	}
-}
+// GuardSizes reports the bounded login-protection tables (tests, health).
+func (s *Service) GuardSizes() (accounts, unknown, clients int) { return s.guard.sizes() }

@@ -1,11 +1,13 @@
 package storage
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,6 +15,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
@@ -30,7 +34,11 @@ const (
 	backupMACName      = "manifest.hmac"
 	backupSumsName     = "SHA256SUMS"
 	maxManifestBytes   = 64 << 10
+	// DefaultMaxBackupBytes bounds the in-memory plaintext copy.
+	DefaultMaxBackupBytes = 256 << 20
 )
+
+var backupIDPattern = regexp.MustCompile(`^\d{8}T\d{6}Z-[0-9a-f]{8}$`)
 
 // Signer authenticates backup manifests (implemented by backupkey.Keyring).
 type Signer interface {
@@ -52,17 +60,31 @@ type BackupManifest struct {
 	DBSHA256      string `json:"db_sha256"` // ciphertext
 	DBBytes       int64  `json:"db_bytes"`  // ciphertext
 	PlainSHA256   string `json:"plain_sha256"`
+	PlainBytes    int64  `json:"plain_bytes"`
 	Encryption    string `json:"encryption"`
 	KeyID         string `json:"key_id"`
 }
 
-// Backup writes a consistent VACUUM INTO copy to a new directory under root,
-// verifies it can be opened with integrity, schema version and a matching
-// hash, authenticates the manifest and only then registers it as usable.
+// Backup takes a consistent online copy of the database into memory with
+// the SQLite backup API (one read transaction, committed WAL content
+// included, the writer is not held), checks it in memory, and writes only the
+// encrypted form. No plaintext database file is ever created. The copy is
+// bounded by MaxBackupBytes; a larger database is refused instead of falling
+// back to disk staging. The backup is registered only after it re-verifies.
 func (s *Store) Backup(ctx context.Context, root string, signer Signer, now time.Time) (BackupManifest, string, error) {
 	if s.readOnly {
 		return BackupManifest{}, "", apperr.New(apperr.CodeSchemaTooNew, "backup disabled while schema is newer than binary")
 	}
+	if _, err := CleanupIncompleteBackups(root); err != nil {
+		return BackupManifest{}, "", fmt.Errorf("clean incomplete backups: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	plain, schema, err := s.copyToMemory(ctx)
+	if err != nil {
+		return BackupManifest{}, "", err
+	}
+	defer clear(plain)
 	id, err := newBackupID(now)
 	if err != nil {
 		return BackupManifest{}, "", err
@@ -80,32 +102,14 @@ func (s *Store) Backup(ctx context.Context, root string, signer Signer, now time
 			_ = os.RemoveAll(dir)
 		}
 	}()
-	plainPath := filepath.Join(dir, ".plain.db")
-	dbPath := filepath.Join(dir, backupDBName)
-	defer os.Remove(plainPath)
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	if _, err := s.writer.ExecContext(ctx, "VACUUM INTO ?", plainPath); err != nil {
-		return BackupManifest{}, "", classify("vacuum into", err)
-	}
-	schema, err := verifyDatabaseFile(ctx, plainPath)
-	if err != nil {
-		return BackupManifest{}, "", fmt.Errorf("verify fresh backup: %w", err)
-	}
-	plainDigest, _, err := fileSHA256(plainPath)
-	if err != nil {
-		return BackupManifest{}, "", err
-	}
-	// Backups carry credential hashes: only the encrypted copy is kept.
+	plainSum := sha256.Sum256(plain)
 	key, err := signer.DeriveKey(signer.ActiveID(), []byte(id), encPurpose)
 	if err != nil {
 		return BackupManifest{}, "", fmt.Errorf("derive backup key: %w", err)
 	}
-	if err := encryptFile(plainPath, dbPath, id, key); err != nil {
+	dbPath := filepath.Join(dir, backupDBName)
+	if err := writeEncrypted(dbPath, plain, id, key); err != nil {
 		return BackupManifest{}, "", fmt.Errorf("encrypt backup: %w", err)
-	}
-	if err := os.Remove(plainPath); err != nil {
-		return BackupManifest{}, "", err
 	}
 	digest, size, err := fileSHA256(dbPath)
 	if err != nil {
@@ -113,26 +117,28 @@ func (s *Store) Backup(ctx context.Context, root string, signer Signer, now time
 	}
 	manifest := BackupManifest{Format: BackupFormat, FormatVersion: 1, Scope: "instance", ID: id,
 		CreatedAt: now.UTC().Format(time.RFC3339Nano), SchemaVersion: schema, DBFile: backupDBName,
-		DBSHA256: digest, DBBytes: size, PlainSHA256: plainDigest, Encryption: encryptionScheme}
+		DBSHA256: digest, DBBytes: size, PlainSHA256: hex.EncodeToString(plainSum[:]), PlainBytes: int64(len(plain)),
+		Encryption: encryptionScheme}
 	raw, keyID, mac, err := signManifest(&manifest, signer)
 	if err != nil {
 		return BackupManifest{}, "", err
 	}
+	// The authentication file is written last: a directory without it is an
+	// incomplete backup that VerifyBackup rejects and cleanup removes.
 	if err := writeFileSync(filepath.Join(dir, backupManifestName), raw); err != nil {
-		return BackupManifest{}, "", err
-	}
-	if err := writeFileSync(filepath.Join(dir, backupMACName), []byte(keyID+" "+mac+"\n")); err != nil {
 		return BackupManifest{}, "", err
 	}
 	sums := fmt.Sprintf("%s  %s\n", digest, backupDBName)
 	if err := writeFileSync(filepath.Join(dir, backupSumsName), []byte(sums)); err != nil {
 		return BackupManifest{}, "", err
 	}
+	if err := writeFileSync(filepath.Join(dir, backupMACName), []byte(keyID+" "+mac+"\n")); err != nil {
+		return BackupManifest{}, "", err
+	}
 	if err := syncDir(dir); err != nil {
 		return BackupManifest{}, "", err
 	}
-	// Re-verify exactly as a restore would before registering the backup.
-	if _, err := VerifyBackup(ctx, dir, signer); err != nil {
+	if _, err := VerifyBackup(ctx, dir, signer, s.opts.MaxBackupBytes); err != nil {
 		return BackupManifest{}, "", fmt.Errorf("post-write verification: %w", err)
 	}
 	err = s.Write(ctx, func(tx *sql.Tx) error {
@@ -146,6 +152,86 @@ func (s *Store) Backup(ctx context.Context, root string, signer Signer, now time
 	}
 	cleanup = false
 	return manifest, dir, nil
+}
+
+type backupConn interface {
+	NewBackup(dstURI string) (*sqlite.Backup, error)
+}
+
+type serializer interface {
+	Serialize() ([]byte, error)
+}
+
+type deserializer interface {
+	Deserialize(buf []byte) error
+}
+
+// copyToMemory copies the live database into an in-memory database through
+// the online backup API in a single step (one consistent read snapshot),
+// verifies it and serialises it.
+func (s *Store) copyToMemory(ctx context.Context) ([]byte, int, error) {
+	var pages, pageSize int64
+	if err := s.reader.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pages); err != nil {
+		return nil, 0, err
+	}
+	if err := s.reader.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
+		return nil, 0, err
+	}
+	if pages*pageSize > s.opts.MaxBackupBytes {
+		return nil, 0, apperr.New(apperr.CodeUnavailable, fmt.Sprintf(
+			"database (%d bytes) exceeds backup_max_bytes (%d); refusing rather than staging plaintext on disk",
+			pages*pageSize, s.opts.MaxBackupBytes))
+	}
+	conn, err := s.reader.Conn(ctx)
+	if err != nil {
+		return nil, 0, classify("backup source", err)
+	}
+	defer conn.Close()
+	var plain []byte
+	var schema int
+	err = conn.Raw(func(dc any) error {
+		src, ok := dc.(backupConn)
+		if !ok {
+			return errors.New("sqlite driver does not support online backup")
+		}
+		bk, err := src.NewBackup(":memory:")
+		if err != nil {
+			return err
+		}
+		if _, err := bk.Step(-1); err != nil {
+			bk.Finish()
+			return err
+		}
+		dst, err := bk.Commit()
+		if err != nil {
+			return err
+		}
+		defer dst.Close()
+		if schema, err = checkDriverConn(ctx, dst); err != nil {
+			return fmt.Errorf("in-memory copy failed verification: %w", err)
+		}
+		ser, ok := dst.(serializer)
+		if !ok {
+			return errors.New("sqlite driver does not support serialisation")
+		}
+		plain, err = ser.Serialize()
+		if err == nil && len(plain) >= 100 {
+			// The page header still carries the source's WAL file format
+			// (bytes 18-19 = 2). Mark the copy as a rollback-journal database
+			// so it can be deserialised in memory and opened anywhere; the
+			// store switches a restored file back to WAL when it opens it.
+			plain[18], plain[19] = 1, 1
+		}
+		return err
+	})
+	if err != nil {
+		return nil, 0, classify("online backup", err)
+	}
+	if int64(len(plain)) > s.opts.MaxBackupBytes {
+		clear(plain)
+		return nil, 0, apperr.New(apperr.CodeUnavailable, "database grew beyond backup_max_bytes during backup")
+	}
+	return plain, schema, nil
 }
 
 func signManifest(m *BackupManifest, signer Signer) ([]byte, string, string, error) {
@@ -166,93 +252,113 @@ func signManifest(m *BackupManifest, signer Signer) ([]byte, string, string, err
 	return raw, keyID, mac, nil
 }
 
-// VerifyBackup authenticates the manifest, checks the database hash and size,
-// and opens the copy to check integrity and schema version.
-func VerifyBackup(ctx context.Context, dir string, signer Signer) (BackupManifest, error) {
+// VerifyBackup authenticates the manifest, checks the ciphertext hash and
+// size, decrypts into memory (bounded by maxBytes) and checks integrity,
+// foreign keys and schema version on an in-memory database.
+func VerifyBackup(ctx context.Context, dir string, signer Signer, maxBytes int64) (BackupManifest, error) {
+	m, plain, err := openBackup(ctx, dir, signer, maxBytes)
+	clear(plain)
+	return m, err
+}
+
+func openBackup(ctx context.Context, dir string, signer Signer, maxBytes int64) (BackupManifest, []byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxBackupBytes
+	}
 	raw, err := readBounded(filepath.Join(dir, backupManifestName), maxManifestBytes)
 	if err != nil {
-		return BackupManifest{}, apperr.Wrap(apperr.CodeIntegrity, "backup manifest unreadable", err)
+		return BackupManifest{}, nil, apperr.Wrap(apperr.CodeIntegrity, "backup manifest unreadable", err)
 	}
 	macLine, err := readBounded(filepath.Join(dir, backupMACName), 256)
 	if err != nil {
-		return BackupManifest{}, apperr.Wrap(apperr.CodeIntegrity, "backup authentication missing", err)
+		return BackupManifest{}, nil, apperr.Wrap(apperr.CodeIntegrity, "backup authentication missing (incomplete backup)", err)
 	}
 	var keyID, mac string
 	if _, err := fmt.Sscanf(string(macLine), "%s %s", &keyID, &mac); err != nil {
-		return BackupManifest{}, apperr.Wrap(apperr.CodeIntegrity, "backup authentication malformed", err)
+		return BackupManifest{}, nil, apperr.Wrap(apperr.CodeIntegrity, "backup authentication malformed", err)
 	}
 	if err := signer.Verify(keyID, raw, mac); err != nil {
-		return BackupManifest{}, apperr.Wrap(apperr.CodeIntegrity, "backup manifest authentication failed", err)
+		return BackupManifest{}, nil, apperr.Wrap(apperr.CodeIntegrity, "backup manifest authentication failed", err)
 	}
 	var m BackupManifest
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&m); err != nil {
-		return BackupManifest{}, apperr.Wrap(apperr.CodeIntegrity, "backup manifest malformed", err)
+		return BackupManifest{}, nil, apperr.Wrap(apperr.CodeIntegrity, "backup manifest malformed", err)
 	}
 	if m.Format != BackupFormat || m.FormatVersion != 1 || m.Scope != "instance" || m.DBFile != backupDBName ||
-		m.KeyID != keyID || m.Encryption != encryptionScheme || len(m.PlainSHA256) != 64 {
-		return BackupManifest{}, apperr.New(apperr.CodeIntegrity, "unsupported backup manifest")
+		m.KeyID != keyID || m.Encryption != encryptionScheme || len(m.PlainSHA256) != 64 || m.PlainBytes <= 0 {
+		return BackupManifest{}, nil, apperr.New(apperr.CodeIntegrity, "unsupported backup manifest")
 	}
 	if m.SchemaVersion < 1 || m.SchemaVersion > LatestSchemaVersion() {
-		return BackupManifest{}, apperr.New(apperr.CodeSchemaTooNew, "backup schema version is not supported by this binary")
+		return BackupManifest{}, nil, apperr.New(apperr.CodeSchemaTooNew, "backup schema version is not supported by this binary")
+	}
+	if m.PlainBytes > maxBytes {
+		return BackupManifest{}, nil, apperr.New(apperr.CodeUnavailable, "backup is larger than backup_max_bytes")
 	}
 	dbPath := filepath.Join(dir, backupDBName)
 	digest, size, err := fileSHA256(dbPath)
 	if err != nil {
-		return BackupManifest{}, apperr.Wrap(apperr.CodeIntegrity, "backup database unreadable", err)
+		return BackupManifest{}, nil, apperr.Wrap(apperr.CodeIntegrity, "backup database unreadable", err)
 	}
 	if digest != m.DBSHA256 || size != m.DBBytes {
-		return BackupManifest{}, apperr.New(apperr.CodeIntegrity, "backup database does not match its manifest")
+		return BackupManifest{}, nil, apperr.New(apperr.CodeIntegrity, "backup database does not match its manifest")
 	}
-	plain, err := os.CreateTemp(dir, ".verify-*.db")
+	key, err := signer.DeriveKey(m.KeyID, []byte(m.ID), encPurpose)
 	if err != nil {
-		return BackupManifest{}, err
+		return BackupManifest{}, nil, apperr.Wrap(apperr.CodeIntegrity, "backup key unavailable or revoked", err)
 	}
-	plainPath := plain.Name()
-	plain.Close()
-	os.Remove(plainPath)
-	defer os.Remove(plainPath)
-	if err := decryptBackup(dbPath, plainPath, m, signer); err != nil {
-		return BackupManifest{}, err
-	}
-	schema, err := verifyDatabaseFile(ctx, plainPath)
+	file, err := os.Open(dbPath)
 	if err != nil {
-		return BackupManifest{}, apperr.Wrap(apperr.CodeIntegrity, "backup database failed verification", err)
+		return BackupManifest{}, nil, err
+	}
+	plain, err := decryptBytes(bufio.NewReader(file), m.ID, key, m.PlainBytes)
+	file.Close()
+	if err != nil {
+		return BackupManifest{}, nil, apperr.Wrap(apperr.CodeIntegrity, "backup decryption failed", err)
+	}
+	sum := sha256.Sum256(plain)
+	if hex.EncodeToString(sum[:]) != m.PlainSHA256 || int64(len(plain)) != m.PlainBytes {
+		clear(plain)
+		return BackupManifest{}, nil, apperr.New(apperr.CodeIntegrity, "decrypted backup does not match its manifest")
+	}
+	schema, err := verifyInMemory(ctx, plain)
+	if err != nil {
+		clear(plain)
+		return BackupManifest{}, nil, apperr.Wrap(apperr.CodeIntegrity, "backup database failed verification", err)
 	}
 	if schema != m.SchemaVersion {
-		return BackupManifest{}, apperr.New(apperr.CodeIntegrity, "backup schema version does not match manifest")
+		clear(plain)
+		return BackupManifest{}, nil, apperr.New(apperr.CodeIntegrity, "backup schema version does not match manifest")
 	}
-	return m, nil
+	return m, plain, nil
 }
 
 // RestoreIsolated restores a verified backup to target, a path that must not
 // exist. It never touches the active database; promoting the restored copy is
-// an explicit, separately authorised step.
-func RestoreIsolated(ctx context.Context, dir, target string, signer Signer) (BackupManifest, error) {
-	m, err := VerifyBackup(ctx, dir, signer)
-	if err != nil {
-		return BackupManifest{}, err
-	}
+// an explicit, separately authorised step. The plaintext is written only to
+// the restore target (which is a database file by definition).
+func RestoreIsolated(ctx context.Context, dir, target string, signer Signer, maxBytes int64) (BackupManifest, error) {
 	if !filepath.IsAbs(target) {
 		return BackupManifest{}, apperr.New(apperr.CodeBadRequest, "restore target must be absolute")
 	}
-	for _, suffix := range []string{"", "-wal", "-shm"} {
-		if _, err := os.Lstat(target + suffix); !errors.Is(err, os.ErrNotExist) {
-			return BackupManifest{}, apperr.New(apperr.CodeConflict, "restore target already exists")
+	temp := target + ".restoring"
+	for _, path := range []string{target, target + "-wal", target + "-shm", temp} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			return BackupManifest{}, apperr.New(apperr.CodeConflict, "restore target (or a leftover "+filepath.Base(path)+") already exists")
 		}
+	}
+	m, plain, err := openBackup(ctx, dir, signer, maxBytes)
+	defer clear(plain)
+	if err != nil {
+		return BackupManifest{}, err
 	}
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return BackupManifest{}, err
 	}
-	temp := target + ".restoring"
-	if err := decryptBackup(filepath.Join(dir, backupDBName), temp, m, signer); err != nil {
-		return BackupManifest{}, err
-	}
-	digest, _, err := fileSHA256(temp)
-	if err != nil || digest != m.PlainSHA256 {
+	if err := writeFileSync(temp, plain); err != nil {
 		_ = os.Remove(temp)
-		return BackupManifest{}, apperr.New(apperr.CodeIntegrity, "restored copy does not match backup")
+		return BackupManifest{}, err
 	}
 	if err := os.Rename(temp, target); err != nil {
 		_ = os.Remove(temp)
@@ -264,41 +370,145 @@ func RestoreIsolated(ctx context.Context, dir, target string, signer Signer) (Ba
 	return m, nil
 }
 
-// decryptBackup decrypts with the manifest's key and checks the plaintext hash.
-func decryptBackup(src, dst string, m BackupManifest, signer Signer) error {
-	key, err := signer.DeriveKey(m.KeyID, []byte(m.ID), encPurpose)
+// CleanupIncompleteBackups removes backup directories under root that have
+// no authentication file (an interrupted backup holds only ciphertext and is
+// never valid) and plaintext residue left by releases before the in-memory
+// backup path (.plain.db*, .verify-*.db). It returns the removed paths. This
+// is ordinary deletion, not secure erasure of the storage medium.
+func CleanupIncompleteBackups(root string) ([]string, error) {
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		return apperr.Wrap(apperr.CodeIntegrity, "backup key unavailable or revoked", err)
+		return nil, err
 	}
-	if err := decryptFile(src, dst, m.ID, key); err != nil {
-		return apperr.Wrap(apperr.CodeIntegrity, "backup decryption failed", err)
+	var removed []string
+	for _, entry := range entries {
+		if !entry.IsDir() || !backupIDPattern.MatchString(entry.Name()) {
+			continue
+		}
+		dir := filepath.Join(root, entry.Name())
+		files, err := os.ReadDir(dir)
+		if err != nil {
+			return removed, err
+		}
+		for _, f := range files {
+			if strings.HasPrefix(f.Name(), ".plain.db") || strings.HasPrefix(f.Name(), ".verify-") {
+				path := filepath.Join(dir, f.Name())
+				if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return removed, err
+				}
+				removed = append(removed, path)
+			}
+		}
+		if _, err := os.Lstat(filepath.Join(dir, backupMACName)); errors.Is(err, os.ErrNotExist) {
+			if err := os.RemoveAll(dir); err != nil {
+				return removed, err
+			}
+			removed = append(removed, dir)
+		}
 	}
-	digest, _, err := fileSHA256(dst)
-	if err != nil || digest != m.PlainSHA256 {
-		os.Remove(dst)
-		return apperr.New(apperr.CodeIntegrity, "decrypted backup does not match its manifest")
-	}
-	return nil
+	return removed, nil
 }
 
-func verifyDatabaseFile(ctx context.Context, path string) (int, error) {
-	db, err := sql.Open("sqlite", path+"?_pragma=query_only(1)")
+// checkDriverConn runs integrity and foreign key checks on a raw driver
+// connection and returns its schema version.
+func checkDriverConn(ctx context.Context, dc driver.Conn) (int, error) {
+	q, ok := dc.(driver.QueryerContext)
+	if !ok {
+		return 0, errors.New("connection cannot query")
+	}
+	query := func(stmt string) ([][]driver.Value, error) {
+		rows, err := q.QueryContext(ctx, stmt, nil)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var out [][]driver.Value
+		for {
+			values := make([]driver.Value, len(rows.Columns()))
+			if err := rows.Next(values); err != nil {
+				if errors.Is(err, io.EOF) {
+					return out, nil
+				}
+				return nil, err
+			}
+			out = append(out, values)
+		}
+	}
+	rows, err := query("PRAGMA integrity_check")
+	if err != nil {
+		return 0, err
+	}
+	if len(rows) != 1 || fmt.Sprint(rows[0][0]) != "ok" {
+		return 0, apperr.New(apperr.CodeIntegrity, fmt.Sprintf("integrity_check: %v", rows))
+	}
+	rows, err = query("PRAGMA foreign_key_check")
+	if err != nil {
+		return 0, err
+	}
+	if len(rows) != 0 {
+		return 0, apperr.New(apperr.CodeIntegrity, "foreign key violations in backup")
+	}
+	rows, err = query("PRAGMA user_version")
+	if err != nil || len(rows) != 1 {
+		return 0, fmt.Errorf("read user_version: %w", err)
+	}
+	var version int
+	fmt.Sscan(fmt.Sprint(rows[0][0]), &version)
+	return version, nil
+}
+
+// verifyInMemory loads plain into a private in-memory database and checks it.
+func verifyInMemory(ctx context.Context, plain []byte) (int, error) {
+	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		return 0, err
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	if err := integrityCheck(ctx, db); err != nil {
+	conn, err := db.Conn(ctx)
+	if err != nil {
 		return 0, err
 	}
-	var version int
-	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		return 0, err
-	}
-	return version, nil
+	defer conn.Close()
+	var schema int
+	err = conn.Raw(func(dc any) error {
+		des, ok := dc.(deserializer)
+		if !ok {
+			return errors.New("sqlite driver does not support deserialisation")
+		}
+		if err := des.Deserialize(plain); err != nil {
+			return err
+		}
+		var err error
+		schema, err = checkDriverConn(ctx, dc.(driver.Conn))
+		return err
+	})
+	return schema, err
 }
 
-var _ = sqlite.Driver{} // registers the "sqlite" database/sql driver
+func writeEncrypted(path string, plain []byte, id string, key []byte) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	w := bufio.NewWriterSize(file, 1<<20)
+	if err := encryptBytes(w, plain, id, key); err != nil {
+		file.Close()
+		return err
+	}
+	if err := w.Flush(); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		file.Close()
+		return err
+	}
+	return file.Close()
+}
 
 func newBackupID(now time.Time) (string, error) {
 	suffix := make([]byte, 4)

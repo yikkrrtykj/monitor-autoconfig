@@ -118,26 +118,39 @@ func (s *Service) AuditEntries(ctx context.Context, after int64, limit int) ([]A
 	return out, rows.Err()
 }
 
-// VerifyAuditChain recomputes every hash and reports the first broken link.
+// VerifyAuditChain recomputes every hash from the newest retention anchor
+// (or genesis) and reports the first broken link. Threat model: this detects
+// modification or deletion of individual rows by someone who cannot also
+// rewrite the whole chain; it does not detect removal of the newest rows, nor
+// a full rewrite by an attacker who controls the database or the program.
 func (s *Service) VerifyAuditChain(ctx context.Context) (int, error) {
+	prev, through := GenesisHash, int64(0)
+	err := s.store.Reader().QueryRowContext(ctx, `SELECT through_seq, entry_hash FROM audit_anchors ORDER BY through_seq DESC LIMIT 1`).Scan(&through, &prev)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		prev, through = GenesisHash, 0
+	}
 	rows, err := s.store.Reader().QueryContext(ctx, `SELECT seq, at, actor, ifnull(workspace_id, ''), action, object, result, detail, prev_hash, entry_hash
-		FROM audit_log ORDER BY seq`)
+		FROM audit_log WHERE seq > ? ORDER BY seq`, through)
 	if err != nil {
 		return 0, err
 	}
 	defer rows.Close()
-	prev := GenesisHash
 	n := 0
+	expected := through + 1
 	for rows.Next() {
 		var e AuditEntry
 		var detail string
 		if err := rows.Scan(&e.Seq, &e.At, &e.Actor, &e.Workspace, &e.Action, &e.Object, &e.Result, &detail, &e.PrevHash, &e.EntryHash); err != nil {
 			return n, err
 		}
-		if e.PrevHash != prev || entryHash(prev, e, detail) != e.EntryHash {
-			return n, apperr.New(apperr.CodeIntegrity, fmt.Sprintf("audit chain broken at seq %d", e.Seq))
+		if e.Seq != expected || e.PrevHash != prev || entryHash(prev, e, detail) != e.EntryHash {
+			return n, apperr.Wrap(apperr.CodeIntegrity, fmt.Sprintf("audit chain broken at seq %d", e.Seq), errChain)
 		}
 		prev = e.EntryHash
+		expected++
 		n++
 	}
 	return n, rows.Err()

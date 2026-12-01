@@ -11,9 +11,7 @@ package snapshot
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"sort"
@@ -107,46 +105,74 @@ type Body struct {
 	StageGroups [][]int `json:"stage_groups"`
 }
 
-// Snapshot is a versioned body.
+// Snapshot is an immutable, versioned body. Version increases only when the
+// content changes. GeneratedAt is when this content version was produced,
+// CheckedAt when it was last re-verified against current state (freshness
+// re-evaluated), ExpiresAt when a client must treat it as stale if no newer
+// check arrived. StateRevision is the Workspace state revision it reflects.
 type Snapshot struct {
-	Version     int    `json:"version"`
-	GeneratedAt string `json:"generated_at"`
-	ExpiresAt   string `json:"expires_at"`
+	Version       int    `json:"version"`
+	GeneratedAt   string `json:"generated_at"`
+	CheckedAt     string `json:"checked_at"`
+	ExpiresAt     string `json:"expires_at"`
+	StateRevision int64  `json:"state_revision"`
+	Restored      bool   `json:"restored,omitempty"`
 	Body
+	contentHash string
 }
 
-// Builder computes and stores snapshots.
+// Builder computes snapshot bodies from stored state (read-only).
 type Builder struct {
 	store  *storage.Store
-	ws     *workspace.Service
 	maxAge time.Duration
-	ttl    time.Duration
 	now    func() time.Time
 }
 
-// NewBuilder returns a builder. maxAge decides freshness; ttl bounds reuse.
-func NewBuilder(store *storage.Store, ws *workspace.Service, maxAge, ttl time.Duration, now func() time.Time) *Builder {
+// NewBuilder returns a builder; maxAge decides source and sample freshness.
+func NewBuilder(store *storage.Store, maxAge time.Duration, now func() time.Time) *Builder {
 	if now == nil {
 		now = time.Now
 	}
-	return &Builder{store: store, ws: ws, maxAge: maxAge, ttl: ttl, now: now}
+	return &Builder{store: store, maxAge: maxAge, now: now}
 }
 
 func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
 
 // Compute builds the body from the current state without storing it.
 func (b *Builder) Compute(ctx context.Context, wsID string) (Body, error) {
-	now := b.now().UTC()
-	settings, _, err := b.ws.Settings(ctx, wsID)
-	if err != nil {
-		return Body{}, err
-	}
-	body := Body{Schema: Schema, WorkspaceID: wsID, StageLayout: settings.StageLayout, StageGroups: settings.StageGroups,
-		Modules: Modules{RemoteOB: settings.RemoteOB.Status(), BusinessVLAN: settings.BusinessVLAN.Status()}}
-	if body.StageGroups == nil {
-		body.StageGroups = [][]int{}
-	}
-	err = b.store.Read(ctx, func(tx *sql.Tx) error {
+	body, _, err := b.compute(ctx, wsID, b.now().UTC())
+	return body, err
+}
+
+// compute reads everything, including the Workspace state revision and the
+// active configuration, in one read transaction so the body is a consistent
+// view of exactly that revision.
+func (b *Builder) compute(ctx context.Context, wsID string, now time.Time) (Body, int64, error) {
+	var body Body
+	var revision int64
+	err := b.store.Read(ctx, func(tx *sql.Tx) error {
+		err := tx.QueryRowContext(ctx, `SELECT ifnull((SELECT revision FROM workspace_state WHERE workspace_id=?), 0)`, wsID).Scan(&revision)
+		if err != nil {
+			return err
+		}
+		var raw string
+		err = tx.QueryRowContext(ctx, `SELECT c.body FROM workspace_config c JOIN workspaces w
+			ON w.id=c.workspace_id AND w.config_revision=c.revision WHERE w.id=?`, wsID).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return apperr.New(apperr.CodeNotFound, "workspace not found")
+		}
+		if err != nil {
+			return err
+		}
+		var settings workspace.Settings
+		if err := json.Unmarshal([]byte(raw), &settings); err != nil {
+			return apperr.Wrap(apperr.CodeIntegrity, "stored workspace configuration is invalid", err)
+		}
+		body = Body{Schema: Schema, WorkspaceID: wsID, StageLayout: settings.StageLayout, StageGroups: settings.StageGroups,
+			Modules: Modules{RemoteOB: settings.RemoteOB.Status(), BusinessVLAN: settings.BusinessVLAN.Status()}}
+		if body.StageGroups == nil {
+			body.StageGroups = [][]int{}
+		}
 		fresh := map[string]bool{}
 		for _, source := range Sources {
 			st := SourceStatus{Source: source, Freshness: "unknown", Status: "missing", MissingReason: "never collected"}
@@ -184,7 +210,7 @@ func (b *Builder) Compute(ctx context.Context, wsID string) (Body, error) {
 		}
 		return b.separateCounts(ctx, tx, wsID, now, fresh, &body)
 	})
-	return body, err
+	return body, revision, err
 }
 
 func (b *Builder) sampleFresh(sampled string, now time.Time) bool {
@@ -211,29 +237,43 @@ func (b *Builder) infra(ctx context.Context, tx *sql.Tx, wsID string, now time.T
 		}
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	// One query for every infra status (no per-target round trip).
+	type sample struct{ source, state, sampled string }
+	byTarget := map[string][]sample{}
+	statuses, err := tx.QueryContext(ctx, `SELECT target_id, source, state, sampled_at FROM target_status WHERE workspace_id=? AND category='infra'`, wsID)
+	if err != nil {
+		return err
+	}
+	for statuses.Next() {
+		var target string
+		var smp sample
+		if err := statuses.Scan(&target, &smp.source, &smp.state, &smp.sampled); err != nil {
+			statuses.Close()
+			return err
+		}
+		byTarget[target] = append(byTarget[target], smp)
+	}
+	statuses.Close()
+	if err := statuses.Err(); err != nil {
+		return err
+	}
 	body.Infra.Targets = []TargetRef{}
 	for _, t := range targets {
 		state := "unknown"
-		statuses, err := tx.QueryContext(ctx, `SELECT source, state, sampled_at FROM target_status WHERE workspace_id=? AND category='infra' AND target_id=?`, wsID, t.DeviceID)
-		if err != nil {
-			return err
-		}
-		for statuses.Next() {
-			var source, st, sampled string
-			if err := statuses.Scan(&source, &st, &sampled); err != nil {
-				statuses.Close()
-				return err
-			}
-			if !fresh[source] || !b.sampleFresh(sampled, now) {
+		for _, smp := range byTarget[t.DeviceID] {
+			if !fresh[smp.source] || !b.sampleFresh(smp.sampled, now) {
 				continue
 			}
-			if st == "down" {
+			// Any fresh "down" wins over "up" from another source.
+			if smp.state == "down" {
 				state = "down"
 			} else if state != "down" {
 				state = "up"
 			}
 		}
-		statuses.Close()
 		t.State = state
 		body.Infra.Targets = append(body.Infra.Targets, t)
 		body.Infra.Total++
@@ -312,46 +352,6 @@ func (b *Builder) separateCounts(ctx context.Context, tx *sql.Tx, wsID string, n
 	return err
 }
 
-// Current returns the snapshot for wsID. Identical content within the TTL
-// keeps the same version; any change or expiry produces version+1.
-func (b *Builder) Current(ctx context.Context, wsID string) (Snapshot, error) {
-	body, err := b.Compute(ctx, wsID)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	raw, err := json.Marshal(body)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	sum := sha256.Sum256(raw)
-	hash := hex.EncodeToString(sum[:])
-	now := b.now().UTC()
-	var snap Snapshot
-	err = b.store.Write(ctx, func(tx *sql.Tx) error {
-		var version int
-		var generated, expires, lastHash string
-		err := tx.QueryRowContext(ctx, `SELECT version, generated_at, expires_at, content_sha256 FROM snapshots WHERE workspace_id=? ORDER BY version DESC LIMIT 1`, wsID).
-			Scan(&version, &generated, &expires, &lastHash)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		exp, _ := time.Parse(time.RFC3339Nano, expires)
-		if err == nil && lastHash == hash && now.Before(exp) {
-			snap = Snapshot{Version: version, GeneratedAt: generated, ExpiresAt: expires, Body: body}
-			return nil
-		}
-		snap = Snapshot{Version: version + 1, GeneratedAt: stamp(now), ExpiresAt: stamp(now.Add(b.ttl)), Body: body}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO snapshots (workspace_id, version, generated_at, expires_at, content_sha256, body) VALUES (?, ?, ?, ?, ?, ?)`,
-			wsID, snap.Version, snap.GeneratedAt, snap.ExpiresAt, hash, string(raw)); err != nil {
-			return err
-		}
-		// Bounded retention of snapshot documents; history lives in the event log.
-		_, err = tx.ExecContext(ctx, `DELETE FROM snapshots WHERE workspace_id=? AND version <= ?`, wsID, snap.Version-200)
-		return err
-	})
-	return snap, err
-}
-
 // Recorder writes collection results (fixtures, import, future adapters).
 type Recorder struct{ store *storage.Store }
 
@@ -383,6 +383,9 @@ func (r *Recorder) RecordRun(ctx context.Context, wsID, source string, at time.T
 		if _, err := tx.ExecContext(ctx, `INSERT INTO source_watermarks (workspace_id, source, collected_at, status, error) VALUES (?, ?, ?, ?, ?)
 			ON CONFLICT (workspace_id, source) DO UPDATE SET collected_at=excluded.collected_at, status=excluded.status, error=excluded.error`,
 			wsID, source, stamp(at), status, runErr); err != nil {
+			return err
+		}
+		if _, err := storage.BumpState(ctx, tx, wsID, at); err != nil {
 			return err
 		}
 		if runErr != "" {

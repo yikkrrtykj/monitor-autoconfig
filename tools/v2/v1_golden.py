@@ -20,11 +20,12 @@ SOURCES = [
     "librenms+grafana/tests/fixtures/config/event-config-extra-fields.yml",
     "librenms+grafana/tests/fixtures/config/event-config-future-v2.yml",
     "fixtures/v2/v1-import/event-config-bc.yml",
+    "fixtures/v2/v1-import/event-config-edge.yml",
 ]
 
 
 def render():
-    return {path: platform_config.parse_simple_yaml((ROOT / path).read_text(encoding="utf-8")) for path in SOURCES}
+    return {path: platform_config.parse_simple_yaml((ROOT / path).read_bytes().decode("utf-8")) for path in SOURCES}
 
 
 def main():

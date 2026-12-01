@@ -35,17 +35,19 @@ func TestClassifyPort(t *testing.T) {
 }
 
 func TestStrongKeys(t *testing.T) {
-	o := Observation{Vendor: "Cisco", Serial: " foc1234x5yz ", ChassisID: "02-00-5E-00-00-01", ChassisVerified: true}
+	o := Observation{Vendor: "Cisco", Serial: " foc1234x5yz ", ChassisID: "02-00-5E-00-00-01", ChassisVerified: true, ChassisIDSubtype: "mac"}
 	keys := o.StrongKeys()
 	if len(keys) != 2 || keys[0] != (Key{KindSerial, "cisco", "FOC1234X5YZ"}) || keys[1] != (Key{KindChassisID, "", "02:00:5e:00:00:01"}) {
 		t.Fatalf("keys %+v", keys)
 	}
 	for _, bad := range []Observation{
-		{Serial: "FOC1234X5YZ"},                                  // no vendor scope
-		{Vendor: "cisco", Serial: "0000000"},                     // repeated character
-		{ChassisID: "01:00:5e:00:00:01", ChassisVerified: true},  // multicast
-		{ChassisID: "ff:ff:ff:ff:ff:ff", ChassisVerified: true},  // broadcast
-		{ChassisID: "00:11:22:33:44:55", ChassisVerified: false}, // unverified
+		{Serial: "FOC1234X5YZ"},                                                            // no vendor scope
+		{Vendor: "cisco", Serial: "0000000"},                                               // repeated character
+		{ChassisID: "01:00:5e:00:00:01", ChassisVerified: true},                            // multicast
+		{ChassisID: "ff:ff:ff:ff:ff:ff", ChassisVerified: true},                            // broadcast
+		{ChassisID: "00:11:22:33:44:55", ChassisVerified: false},                           // unverified
+		{ChassisID: "00:11:22:33:44:55", ChassisVerified: true},                            // subtype not reported as mac
+		{ChassisID: "00:11:22:33:44:55", ChassisVerified: true, ChassisIDSubtype: "local"}, // locally assigned id
 	} {
 		if keys := bad.StrongKeys(); len(keys) != 0 {
 			t.Errorf("%+v produced %+v", bad, keys)

@@ -106,6 +106,9 @@
           },
           "429": {
             "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
           }
         },
         "security": [],
@@ -158,6 +161,9 @@
           },
           "429": {
             "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
           }
         },
         "security": [],
@@ -193,6 +199,9 @@
             "$ref": "#/components/responses/Error"
           },
           "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -242,6 +251,9 @@
             "$ref": "#/components/responses/Error"
           },
           "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -299,6 +311,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
           }
         },
         "security": [
@@ -347,6 +362,9 @@
             "$ref": "#/components/responses/Error"
           },
           "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -415,6 +433,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
           }
         },
         "x-monitor-action": "inventory.read",
@@ -433,6 +454,26 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 1024
             }
           }
         ]
@@ -474,6 +515,9 @@
             "$ref": "#/components/responses/Error"
           },
           "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -550,6 +594,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
           }
         },
         "x-monitor-action": "inventory.read",
@@ -575,6 +622,26 @@
             "in": "query",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 1024
             }
           }
         ]
@@ -624,6 +691,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
           }
         },
         "x-monitor-action": "inventory.read",
@@ -653,6 +723,26 @@
                 "true",
                 "false"
               ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 1024
             }
           }
         ]
@@ -702,6 +792,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
           }
         },
         "x-monitor-action": "inventory.read",
@@ -720,6 +813,26 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 1024
             }
           }
         ]
@@ -769,6 +882,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
           }
         },
         "x-monitor-action": "inventory.read",
@@ -790,20 +906,23 @@
             }
           },
           {
-            "name": "after",
-            "in": "query",
-            "schema": {
-              "type": "integer",
-              "minimum": 0
-            }
-          },
-          {
             "name": "limit",
             "in": "query",
+            "required": false,
             "schema": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 500
+              "maximum": 500,
+              "default": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 1024
             }
           }
         ]
@@ -853,6 +972,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
           }
         },
         "x-monitor-action": "inventory.reviews.read",
@@ -871,6 +993,38 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 1024
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "pending",
+                "resolved"
+              ]
             }
           }
         ]
@@ -913,6 +1067,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
           }
         },
         "x-monitor-action": "snapshot.read",
@@ -933,7 +1090,8 @@
               "type": "string"
             }
           }
-        ]
+        ],
+        "description": "Returns the snapshot published by the snapshot hub. GET never computes, stores or versions a snapshot; 503 until the first snapshot of the Workspace is published."
       }
     },
     "/api/v2/workspaces/{ws}/projections/bigscreen": {
@@ -973,6 +1131,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
           }
         },
         "x-monitor-action": "projection.bigscreen.read",
@@ -993,7 +1154,8 @@
               "type": "string"
             }
           }
-        ]
+        ],
+        "description": "Returns the snapshot published by the snapshot hub. GET never computes, stores or versions a snapshot; 503 until the first snapshot of the Workspace is published."
       }
     },
     "/api/v2/workspaces/{ws}/kiosk-credentials": {
@@ -1032,6 +1194,9 @@
             "$ref": "#/components/responses/Error"
           },
           "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -1086,6 +1251,9 @@
             "$ref": "#/components/responses/Error"
           },
           "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -1162,6 +1330,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
           }
         },
         "x-monitor-action": "instance.audit.read",
@@ -1175,11 +1346,23 @@
         ],
         "parameters": [
           {
-            "name": "after",
+            "name": "limit",
             "in": "query",
+            "required": false,
             "schema": {
               "type": "integer",
-              "minimum": 0
+              "minimum": 1,
+              "maximum": 500,
+              "default": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 1024
             }
           }
         ]
@@ -1221,6 +1404,9 @@
             "$ref": "#/components/responses/Error"
           },
           "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -1619,7 +1805,8 @@
             ]
           },
           "scope": {
-            "type": "string"
+            "type": "string",
+            "description": "Vendor scope of a serial or chassis-id subtype marker; omitted together with value unless the caller holds inventory.identity_values."
           },
           "value": {
             "type": "string",
@@ -1691,6 +1878,13 @@
           },
           "updated_at": {
             "type": "string"
+          },
+          "last_seen_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last accepted (non-late) observation time."
           },
           "management_addresses": {
             "type": "array",
@@ -1945,7 +2139,8 @@
             "type": "string"
           },
           "detail": {
-            "type": "object"
+            "type": "object",
+            "description": "Change detail. The nested \"identity\" object (identity values before/after) is removed for callers without inventory.identity_values and replaced by identity_redacted=true."
           }
         },
         "required": [
@@ -1989,17 +2184,66 @@
           },
           "created_at": {
             "type": "string"
+          },
+          "conflict_type": {
+            "type": "string",
+            "enum": [
+              "legacy",
+              "multiple_strong_matches",
+              "same_kind_conflict",
+              "model_mismatch",
+              "device_in_conflict",
+              "provisional_strong_claim",
+              "weak_only_match",
+              "vendor_conflict",
+              "duplicate_interface_name",
+              "port_kind_conflict",
+              "link_local_unresolved",
+              "link_remote_unresolved",
+              "link_same_port",
+              "migration_collision"
+            ]
+          },
+          "resolution": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "confirmed_same",
+              "confirmed_replacement",
+              "kept_separate",
+              "evidence_rejected",
+              "superseded",
+              null
+            ]
+          },
+          "occurrences": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "first_seen": {
+            "type": "string"
+          },
+          "last_seen": {
+            "type": "string"
           }
         },
         "required": [
           "id",
           "subject",
+          "conflict_type",
           "reason",
           "candidates",
           "state",
+          "resolution",
+          "occurrences",
+          "first_seen",
+          "last_seen",
           "created_at"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "description": "Pending-confirmation record. Raw observation evidence is stored for the reviewer workflow (V2.0-C) and never returned by any route."
       },
       "Count": {
         "type": "object",
@@ -2243,6 +2487,18 @@
                 "type": "integer"
               }
             }
+          },
+          "checked_at": {
+            "type": "string",
+            "description": "When this version was last re-verified against current state."
+          },
+          "state_revision": {
+            "type": "integer",
+            "description": "Workspace state revision the content reflects."
+          },
+          "restored": {
+            "type": "boolean",
+            "description": "True while serving the last persisted version after a restart, before the first refresh."
           }
         },
         "required": [
@@ -2258,9 +2514,12 @@
           "players",
           "modules",
           "stage_layout",
-          "stage_groups"
+          "stage_groups",
+          "checked_at",
+          "state_revision"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "description": ""
       },
       "Bigscreen": {
         "type": "object",
@@ -2430,6 +2689,16 @@
           },
           "as_of": {
             "type": "string"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500
+          },
+          "next_cursor": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "Opaque, signed cursor for the next page; present only when more items may follow. Bound to the Workspace, list and filter; rejected (400) elsewhere or after a restart."
           }
         },
         "required": [

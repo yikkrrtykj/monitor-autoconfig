@@ -68,26 +68,48 @@ type Config struct {
 
 	SourceMaxAge Duration `json:"source_max_age"`
 	SnapshotTTL  Duration `json:"snapshot_ttl"`
+	// SnapshotRefreshInterval re-checks every Workspace snapshot so freshness
+	// moves with time even without data changes (must be < snapshot_ttl).
+	SnapshotRefreshInterval Duration `json:"snapshot_refresh_interval"`
+
+	// AllowedHosts restricts the HTTP Host header; empty allows any.
+	AllowedHosts []string `json:"allowed_hosts"`
+	// LoginClientBurst / LoginClientRefill rate-limit login attempts per
+	// client address (loopback is one client).
+	LoginClientBurst  int      `json:"login_client_burst"`
+	LoginClientRefill Duration `json:"login_client_refill"`
+
+	// BackupMaxBytes bounds the in-memory plaintext a backup may hold.
+	BackupMaxBytes int64 `json:"backup_max_bytes"`
+	// AuditMaxRows / AuditMaxAge bound audit retention (anchored pruning).
+	AuditMaxRows int64    `json:"audit_max_rows"`
+	AuditMaxAge  Duration `json:"audit_max_age"`
 }
 
 // Default returns the defaults used for any field the file omits.
 func Default() Config {
 	return Config{
-		Listen:                 "127.0.0.1:18090",
-		LogLevel:               "info",
-		ShutdownTimeout:        Duration(10 * time.Second),
-		WriteTimeout:           Duration(5 * time.Second),
-		BusyTimeout:            Duration(2 * time.Second),
-		ReadConnections:        4,
-		SessionIdleTimeout:     Duration(30 * time.Minute),
-		SessionAbsoluteTimeout: Duration(12 * time.Hour),
-		KioskMaxTTL:            Duration(7 * 24 * time.Hour),
-		KioskSessionTTL:        Duration(12 * time.Hour),
-		LoginMaxFailures:       5,
-		LoginLockout:           Duration(15 * time.Minute),
-		BackupKeyID:            "k1",
-		SourceMaxAge:           Duration(2 * time.Minute),
-		SnapshotTTL:            Duration(30 * time.Second),
+		Listen:                  "127.0.0.1:18090",
+		LogLevel:                "info",
+		ShutdownTimeout:         Duration(10 * time.Second),
+		WriteTimeout:            Duration(5 * time.Second),
+		BusyTimeout:             Duration(2 * time.Second),
+		ReadConnections:         4,
+		SessionIdleTimeout:      Duration(30 * time.Minute),
+		SessionAbsoluteTimeout:  Duration(12 * time.Hour),
+		KioskMaxTTL:             Duration(7 * 24 * time.Hour),
+		KioskSessionTTL:         Duration(12 * time.Hour),
+		LoginMaxFailures:        5,
+		LoginLockout:            Duration(15 * time.Minute),
+		BackupKeyID:             "k1",
+		SourceMaxAge:            Duration(2 * time.Minute),
+		SnapshotTTL:             Duration(30 * time.Second),
+		SnapshotRefreshInterval: Duration(10 * time.Second),
+		LoginClientBurst:        30,
+		LoginClientRefill:       Duration(2 * time.Second),
+		BackupMaxBytes:          256 << 20,
+		AuditMaxRows:            1_000_000,
+		AuditMaxAge:             Duration(400 * 24 * time.Hour),
 	}
 }
 
@@ -153,6 +175,8 @@ func (c Config) Validate() error {
 		"session_idle_timeout": c.SessionIdleTimeout, "session_absolute_timeout": c.SessionAbsoluteTimeout,
 		"kiosk_max_ttl": c.KioskMaxTTL, "kiosk_session_ttl": c.KioskSessionTTL, "login_lockout": c.LoginLockout,
 		"source_max_age": c.SourceMaxAge, "snapshot_ttl": c.SnapshotTTL,
+		"snapshot_refresh_interval": c.SnapshotRefreshInterval, "login_client_refill": c.LoginClientRefill,
+		"audit_max_age": c.AuditMaxAge,
 	}
 	for name, value := range positive {
 		if value <= 0 {
@@ -164,6 +188,23 @@ func (c Config) Validate() error {
 	}
 	if c.SessionIdleTimeout > c.SessionAbsoluteTimeout {
 		problems = append(problems, "session_idle_timeout must not exceed session_absolute_timeout")
+	}
+	if c.SnapshotRefreshInterval >= c.SnapshotTTL {
+		problems = append(problems, "snapshot_refresh_interval must be shorter than snapshot_ttl")
+	}
+	if c.LoginClientBurst < 1 || c.LoginClientBurst > 10_000 {
+		problems = append(problems, "login_client_burst must be 1..10000")
+	}
+	if c.BackupMaxBytes < 1<<20 || c.BackupMaxBytes > 4<<30 {
+		problems = append(problems, "backup_max_bytes must be 1 MiB..4 GiB")
+	}
+	if c.AuditMaxRows < 10_000 {
+		problems = append(problems, "audit_max_rows must be at least 10000")
+	}
+	for _, host := range c.AllowedHosts {
+		if host == "" || strings.ContainsAny(host, "/:@ ") {
+			problems = append(problems, "allowed_hosts entries must be bare host names or IPv4 addresses")
+		}
 	}
 	if c.ReadConnections < 1 || c.ReadConnections > 32 {
 		problems = append(problems, "read_connections must be 1..32")

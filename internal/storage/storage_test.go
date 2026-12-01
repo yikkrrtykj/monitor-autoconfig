@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -619,7 +620,7 @@ func TestBackupRestoreAsPrimary(t *testing.T) {
 		}
 	}
 	target := filepath.Join(dir, "restore", "monitor.db")
-	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys); err != nil {
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0); err != nil {
 		t.Fatal(err)
 	}
 	restored := openStore(t, target, Options{})
@@ -634,7 +635,7 @@ func TestBackupRestoreAsPrimary(t *testing.T) {
 		t.Fatal("restored copy is not point-in-time")
 	}
 	addWorkspace(t, restored, "promoted-write") // usable as a primary store
-	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys); !apperr.Is(err, apperr.CodeConflict) {
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0); !apperr.Is(err, apperr.CodeConflict) {
 		t.Fatalf("restore must refuse an existing target, got %v", err)
 	}
 }
@@ -665,7 +666,7 @@ func TestRestoreRejectsTamperingAndUntrustedKeys(t *testing.T) {
 	manifestPath := filepath.Join(edited, "manifest.json")
 	raw, _ := os.ReadFile(manifestPath)
 	os.WriteFile(manifestPath, []byte(strings.Replace(string(raw), `"scope": "instance"`, `"scope": "instance" `, 1)), 0o600)
-	if _, err := VerifyBackup(context.Background(), edited, keys); !apperr.Is(err, apperr.CodeIntegrity) {
+	if _, err := VerifyBackup(context.Background(), edited, keys, 0); !apperr.Is(err, apperr.CodeIntegrity) {
 		t.Fatalf("edited manifest accepted: %v", err)
 	}
 	// Database bytes changed: hash mismatch.
@@ -674,12 +675,12 @@ func TestRestoreRejectsTamperingAndUntrustedKeys(t *testing.T) {
 	data, _ := os.ReadFile(dbPath)
 	data[len(data)-10] ^= 0xff
 	os.WriteFile(dbPath, data, 0o600)
-	if _, err := RestoreIsolated(context.Background(), corrupt, filepath.Join(dir, "x.db"), keys); !apperr.Is(err, apperr.CodeIntegrity) {
+	if _, err := RestoreIsolated(context.Background(), corrupt, filepath.Join(dir, "x.db"), keys, 0); !apperr.Is(err, apperr.CodeIntegrity) {
 		t.Fatalf("corrupt database accepted: %v", err)
 	}
 	// Another instance's key cannot authenticate this backup.
 	other := keyring(t, filepath.Join(dir, "other-keys"))
-	if _, err := VerifyBackup(context.Background(), backupDir, other); !apperr.Is(err, apperr.CodeIntegrity) {
+	if _, err := VerifyBackup(context.Background(), backupDir, other, 0); !apperr.Is(err, apperr.CodeIntegrity) {
 		t.Fatalf("foreign key accepted: %v", err)
 	}
 	// After rotating to k2 and revoking k1, k1 backups are refused.
@@ -687,12 +688,12 @@ func TestRestoreRejectsTamperingAndUntrustedKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := VerifyBackup(context.Background(), backupDir, rotated); !apperr.Is(err, apperr.CodeIntegrity) {
+	if _, err := VerifyBackup(context.Background(), backupDir, rotated, 0); !apperr.Is(err, apperr.CodeIntegrity) {
 		t.Fatalf("revoked key accepted: %v", err)
 	}
 	// Rotation without revocation keeps old backups verifiable.
 	kept, _ := backupkey.Open(filepath.Join(dir, "keys"), "k2", nil)
-	if _, err := VerifyBackup(context.Background(), backupDir, kept); err != nil {
+	if _, err := VerifyBackup(context.Background(), backupDir, kept, 0); err != nil {
 		t.Fatalf("rotated but unrevoked key must still verify: %v", err)
 	}
 }
@@ -802,54 +803,351 @@ func TestNormalModeIsAppliedPerConnection(t *testing.T) {
 }
 
 func TestEncryptionDetectsTamperTruncationAndSplicing(t *testing.T) {
-	dir := t.TempDir()
-	plain := filepath.Join(dir, "plain")
 	data := make([]byte, 3*encChunk+123)
 	for i := range data {
 		data[i] = byte(i * 7)
 	}
-	os.WriteFile(plain, data, 0o600)
 	key := make([]byte, 32)
-	enc := filepath.Join(dir, "enc")
-	if err := encryptFile(plain, enc, "backup-a", key); err != nil {
+	var buf bytes.Buffer
+	if err := encryptBytes(&buf, data, "backup-a", key); err != nil {
 		t.Fatal(err)
 	}
-	out := filepath.Join(dir, "out")
-	if err := decryptFile(enc, out, "backup-a", key); err != nil {
-		t.Fatal(err)
+	sealed := buf.Bytes()
+	got, err := decryptBytes(bytes.NewReader(sealed), "backup-a", key, int64(len(data)))
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("round trip: %v", err)
 	}
-	if got, _ := os.ReadFile(out); string(got) != string(data) {
-		t.Fatal("round trip changed data")
+	if _, err := decryptBytes(bytes.NewReader(sealed), "backup-a", key, int64(len(data))-1); err == nil {
+		t.Fatal("output larger than the limit accepted")
 	}
-	sealed, _ := os.ReadFile(enc)
+	chunkEnd := func(n int) int {
+		pos := len(encMagic)
+		for i := 0; i < n; i++ {
+			pos += 4 + int(binary.BigEndian.Uint32(sealed[pos:]))
+		}
+		return pos
+	}
 	cases := map[string]func() ([]byte, string, []byte){
-		"bit flip": func() ([]byte, string, []byte) {
-			b := append([]byte{}, sealed...)
-			b[100] ^= 1
-			return b, "backup-a", key
+		"bit flip":        func() ([]byte, string, []byte) { b := bytes.Clone(sealed); b[100] ^= 1; return b, "backup-a", key },
+		"truncated":       func() ([]byte, string, []byte) { return sealed[:len(sealed)-200], "backup-a", key },
+		"drop last chunk": func() ([]byte, string, []byte) { return sealed[:chunkEnd(3)], "backup-a", key },
+		"swap chunks": func() ([]byte, string, []byte) {
+			a, b, c := chunkEnd(0), chunkEnd(1), chunkEnd(2)
+			out := append(bytes.Clone(sealed[:a]), sealed[b:c]...)
+			out = append(out, sealed[a:b]...)
+			return append(out, sealed[c:]...), "backup-a", key
 		},
-		"truncated": func() ([]byte, string, []byte) { return sealed[:len(sealed)-200], "backup-a", key },
-		"drop last chunk": func() ([]byte, string, []byte) {
-			last := len(encMagic)
-			for i := 0; i < 3; i++ {
-				last += 4 + int(uint32(sealed[last])<<24|uint32(sealed[last+1])<<16|uint32(sealed[last+2])<<8|uint32(sealed[last+3]))
-			}
-			return sealed[:last], "backup-a", key
+		"duplicate chunk": func() ([]byte, string, []byte) {
+			a, b := chunkEnd(0), chunkEnd(1)
+			out := append(bytes.Clone(sealed[:b]), sealed[a:b]...)
+			return append(out, sealed[b:]...), "backup-a", key
 		},
-		"other backup id": func() ([]byte, string, []byte) { return sealed, "backup-b", key },
-		"wrong key":       func() ([]byte, string, []byte) { k := make([]byte, 32); k[0] = 1; return sealed, "backup-a", k },
+		"trailing garbage": func() ([]byte, string, []byte) { return append(bytes.Clone(sealed), 1, 2, 3), "backup-a", key },
+		"magic only":       func() ([]byte, string, []byte) { return []byte(encMagic), "backup-a", key },
+		"other backup id":  func() ([]byte, string, []byte) { return sealed, "backup-b", key },
+		"wrong key":        func() ([]byte, string, []byte) { k := make([]byte, 32); k[0] = 1; return sealed, "backup-a", k },
 	}
 	for name, mk := range cases {
 		raw, id, k := mk()
-		path := filepath.Join(dir, "case")
-		os.WriteFile(path, raw, 0o600)
-		dst := filepath.Join(dir, "case-out")
-		if err := decryptFile(path, dst, id, k); err == nil {
-			t.Errorf("%s: accepted", name)
+		if out, err := decryptBytes(bytes.NewReader(raw), id, k, int64(len(data))); err == nil || out != nil {
+			t.Errorf("%s: accepted (or returned partial plaintext)", name)
 		}
-		if _, err := os.Stat(dst); err == nil {
-			t.Errorf("%s: partial plaintext left behind", name)
-		}
-		os.Remove(path)
 	}
+}
+
+// --- F-04: no plaintext database ever reaches the file system ---
+
+const plaintextMarker = "F04-PLAINTEXT-MARKER-7f3c"
+
+func seedMarker(t testing.TB, s *Store, rows int) {
+	t.Helper()
+	addWorkspace(t, s, "w1")
+	err := s.Write(context.Background(), func(tx *sql.Tx) error {
+		for i := 0; i < rows; i++ {
+			if _, err := tx.Exec(`INSERT INTO inventory_events (workspace_id, seq, at, kind, subject_id, detail) VALUES ('w1', ?, 'now', 'marker', ?, '{}')`,
+				i+1, plaintextMarker+strings.Repeat("x", 200)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// scanPlaintext reports files under root that contain a SQLite header or the
+// seeded marker in clear.
+func scanPlaintext(t testing.TB, root string) []string {
+	t.Helper()
+	var found []string
+	filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err == nil && (bytes.Contains(raw, []byte("SQLite format 3")) || bytes.Contains(raw, []byte(plaintextMarker))) {
+			found = append(found, path)
+		}
+		return nil
+	})
+	return found
+}
+
+func TestBackupWritesNoPlaintextAndSurvivesConcurrentWrites(t *testing.T) {
+	dir := t.TempDir()
+	keys := keyring(t, filepath.Join(dir, "keys"))
+	s := openStore(t, filepath.Join(dir, "live.db"), Options{})
+	seedMarker(t, s, 2000)
+	stop := make(chan struct{})
+	done := make(chan int)
+	go func() {
+		n := 0
+		for {
+			select {
+			case <-stop:
+				done <- n
+				return
+			default:
+			}
+			if s.Write(context.Background(), func(tx *sql.Tx) error {
+				_, err := tx.Exec(`INSERT INTO inventory_events (workspace_id, seq, at, kind, subject_id, detail) VALUES ('w1', ?, 'now', 'concurrent', 's', '{}')`, 100000+n)
+				return err
+			}) == nil {
+				n++
+			}
+		}
+	}()
+	commitsBefore, _ := s.WriteCounts()
+	manifest, backupDir, err := s.Backup(context.Background(), filepath.Join(dir, "backups"), keys, time.Now())
+	close(stop)
+	written := <-done
+	if err != nil {
+		t.Fatal(err)
+	}
+	if written == 0 {
+		t.Fatal("no concurrent writes happened during the backup")
+	}
+	if commitsAfter, _ := s.WriteCounts(); commitsAfter <= commitsBefore {
+		t.Fatal("writes did not proceed during the backup")
+	}
+	if found := scanPlaintext(t, filepath.Join(dir, "backups")); len(found) != 0 {
+		t.Fatalf("plaintext in backup tree: %v", found)
+	}
+	entries, _ := os.ReadDir(backupDir)
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+		info, _ := e.Info()
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s has mode %v", e.Name(), info.Mode().Perm())
+		}
+	}
+	if strings.Join(names, ",") != "SHA256SUMS,manifest.hmac,manifest.json,monitor.db.enc" {
+		t.Fatalf("unexpected backup files: %v", names)
+	}
+	target := filepath.Join(dir, "restored", "monitor.db")
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0); err != nil {
+		t.Fatal(err)
+	}
+	restored := openStore(t, target, Options{})
+	if err := restored.IntegrityCheck(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := count(t, restored.Reader(), "SELECT count(*) FROM inventory_events WHERE kind='marker'"); got != 2000 {
+		t.Fatalf("restored marker rows %d", got)
+	}
+	concurrent := count(t, restored.Reader(), "SELECT count(*) FROM inventory_events WHERE kind='concurrent'")
+	if concurrent > written {
+		t.Fatalf("restored copy has %d concurrent rows, only %d were written", concurrent, written)
+	}
+	if manifest.PlainBytes <= 0 || manifest.Encryption != encryptionScheme {
+		t.Fatalf("manifest: %+v", manifest)
+	}
+}
+
+func TestBackupRefusesDatabasesLargerThanTheMemoryBound(t *testing.T) {
+	dir := t.TempDir()
+	keys := keyring(t, filepath.Join(dir, "keys"))
+	s := openStore(t, filepath.Join(dir, "live.db"), Options{MaxBackupBytes: 64 << 10})
+	seedMarker(t, s, 1000)
+	_, _, err := s.Backup(context.Background(), filepath.Join(dir, "backups"), keys, time.Now())
+	if !apperr.Is(err, apperr.CodeUnavailable) || !strings.Contains(err.Error(), "backup_max_bytes") {
+		t.Fatalf("expected refusal, got %v", err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(dir, "backups")); len(entries) != 0 {
+		t.Fatalf("refused backup left %d entries", len(entries))
+	}
+}
+
+const backupChildEnv = "MONITOR_V2_BACKUP_CHILD"
+
+func TestBackupKillChild(t *testing.T) {
+	spec := os.Getenv(backupChildEnv)
+	if spec == "" {
+		t.Skip("helper process for TestSigkillDuringBackupLeavesNoPlaintext")
+	}
+	parts := strings.Split(spec, "|")
+	if len(parts) != 4 {
+		os.Exit(2)
+	}
+	dbPath, root, ready, keyDir := parts[0], parts[1], parts[2], parts[3]
+	s, err := Open(context.Background(), dbPath, Options{WriteTimeout: time.Minute})
+	if err != nil {
+		os.Exit(3)
+	}
+	keys, err := backupkey.Open(keyDir, "k1", nil)
+	if err != nil {
+		os.Exit(4)
+	}
+	os.WriteFile(ready, []byte("ready"), 0o600)
+	for {
+		if _, _, err := s.Backup(context.Background(), root, keys, time.Now()); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(5)
+		}
+	}
+}
+
+func TestSigkillDuringBackupLeavesNoPlaintext(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("SIGKILL semantics")
+	}
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "live.db")
+	root := filepath.Join(dir, "backups")
+	keyDir := filepath.Join(dir, "keys")
+	keys := keyring(t, keyDir)
+	s := openStore(t, dbPath, Options{})
+	seedMarker(t, s, 8000) // ~2 MB so a kill can land inside each backup phase
+	// Calibrate kill points to this machine (the race detector slows backups
+	// several-fold): spread them from start-up to well past one backup.
+	started := time.Now()
+	if _, _, err := s.Backup(context.Background(), filepath.Join(dir, "calibration"), keys, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	one := time.Since(started)
+	s.Close()
+	for round := 0; round < 12; round++ {
+		ready := filepath.Join(dir, fmt.Sprintf("ready-%d", round))
+		cmd := exec.Command(os.Args[0], "-test.run", "^TestBackupKillChild$", "-test.timeout", "2m")
+		cmd.Env = append(os.Environ(), backupChildEnv+"="+dbPath+"|"+root+"|"+ready+"|"+keyDir)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			if _, err := os.Stat(ready); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				cmd.Process.Kill()
+				t.Fatal("child never started")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		// Child start-up includes opening the store; the last rounds land
+		// after a full backup so completed backups are exercised too.
+		time.Sleep(20*time.Millisecond + one*time.Duration(round)*3/11)
+		cmd.Process.Signal(syscall.SIGKILL)
+		err := cmd.Wait()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+			t.Fatalf("round %d: child must die from SIGKILL, got %v", round, err)
+		}
+		if found := scanPlaintext(t, root); len(found) != 0 {
+			t.Fatalf("round %d: plaintext after SIGKILL: %v", round, found)
+		}
+	}
+	// Restart: incomplete backups are removed, every remaining one verifies.
+	removed, err := CleanupIncompleteBackups(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := os.ReadDir(root)
+	if len(entries) == 0 {
+		t.Fatal("no backup ever completed; the kill points were too early to test anything")
+	}
+	for _, e := range entries {
+		if _, err := VerifyBackup(context.Background(), filepath.Join(root, e.Name()), keys, 0); err != nil {
+			t.Fatalf("remaining backup %s does not verify: %v", e.Name(), err)
+		}
+	}
+	t.Logf("12 kills: %d complete backups verified, %d incomplete removed", len(entries), len(removed))
+}
+
+func TestRestoreAndCleanupRefuseUnsafePaths(t *testing.T) {
+	dir := t.TempDir()
+	keys := keyring(t, filepath.Join(dir, "keys"))
+	s := openStore(t, filepath.Join(dir, "live.db"), Options{})
+	seedBusiness(t, s)
+	_, backupDir, err := s.Backup(context.Background(), filepath.Join(dir, "backups"), keys, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(dir, "victim")
+	os.WriteFile(victim, []byte("keep"), 0o600)
+	target := filepath.Join(dir, "restore", "monitor.db")
+	os.MkdirAll(filepath.Dir(target), 0o700)
+	if err := os.Symlink(victim, target+".restoring"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RestoreIsolated(context.Background(), backupDir, target, keys, 0); !apperr.Is(err, apperr.CodeConflict) {
+		t.Fatalf("leftover .restoring symlink must be refused, got %v", err)
+	}
+	if raw, _ := os.ReadFile(victim); string(raw) != "keep" {
+		t.Fatal("symlink target was modified")
+	}
+	if _, err := RestoreIsolated(context.Background(), backupDir, s.Path(), keys, 0); !apperr.Is(err, apperr.CodeConflict) {
+		t.Fatalf("restore onto the live database must be refused, got %v", err)
+	}
+	// Residue of the pre-remediation design and an interrupted backup are removed.
+	legacy := filepath.Join(dir, "backups", "20260101T000000Z-deadbeef")
+	os.MkdirAll(legacy, 0o700)
+	os.WriteFile(filepath.Join(legacy, ".plain.db"), []byte("SQLite format 3\x00"), 0o644)
+	os.WriteFile(filepath.Join(legacy, ".verify-1.db"), []byte("SQLite format 3\x00"), 0o600)
+	os.WriteFile(filepath.Join(legacy, "monitor.db.enc"), []byte("partial"), 0o600)
+	removed, err := CleanupIncompleteBackups(filepath.Join(dir, "backups"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) || len(removed) != 3 {
+		t.Fatalf("incomplete backup not removed: %v %v", removed, err)
+	}
+	if _, err := os.Stat(backupDir); err != nil {
+		t.Fatal("cleanup removed a complete backup")
+	}
+}
+
+// TestBackupFilesystemFull runs a backup whose ciphertext cannot fit on the
+// small dedicated filesystem in MONITOR_V2_ENOSPC_DIR (CI asserts PASS).
+func TestBackupFilesystemFull(t *testing.T) {
+	mount := os.Getenv("MONITOR_V2_ENOSPC_DIR")
+	if mount == "" {
+		t.Skip("isolated size-limited filesystem not provided")
+	}
+	dir := t.TempDir()
+	keys := keyring(t, filepath.Join(dir, "keys"))
+	s := openStore(t, filepath.Join(dir, "live.db"), Options{})
+	seedMarker(t, s, 24000) // ~6 MB, larger than the 4 MiB filesystem
+	root, err := os.MkdirTemp(mount, "backups-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+	_, _, err = s.Backup(context.Background(), root, keys, time.Now())
+	if err == nil || !strings.Contains(err.Error(), "no space left") {
+		t.Fatalf("expected ENOSPC from the full filesystem, got %v", err)
+	}
+	entries, _ := os.ReadDir(root)
+	if len(entries) != 0 {
+		t.Fatalf("failed backup left %d entries", len(entries))
+	}
+	if found := scanPlaintext(t, mount); len(found) != 0 {
+		t.Fatalf("plaintext on the full filesystem: %v", found)
+	}
+	if err := s.IntegrityCheck(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	addWorkspace(t, s, "after-enospc")
 }

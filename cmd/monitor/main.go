@@ -96,12 +96,12 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 		}
 		var manifest storage.BackupManifest
 		if command == "backup-verify" {
-			manifest, err = storage.VerifyBackup(ctx, *dir, a.Keys)
+			manifest, err = storage.VerifyBackup(ctx, *dir, a.Keys, a.Store.MaxBackupBytes())
 		} else {
 			if *target == "" {
 				return errors.New("-target is required")
 			}
-			manifest, err = storage.RestoreIsolated(ctx, *dir, *target, a.Keys)
+			manifest, err = storage.RestoreIsolated(ctx, *dir, *target, a.Keys, a.Store.MaxBackupBytes())
 		}
 		outcome := "success"
 		if err != nil {

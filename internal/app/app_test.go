@@ -14,6 +14,7 @@ import (
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/app"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/config"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/logging"
 )
 
@@ -81,7 +82,7 @@ func TestServeLifecycleAndRestartPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	devices, err := reopened.Inventory.Devices(context.Background(), "demo", true)
+	devices, _, err := reopened.Inventory.DevicesPage(context.Background(), "demo", inventory.Page{})
 	if err != nil || len(devices) != 6 {
 		t.Fatalf("state after restart: %d %v", len(devices), err)
 	}

@@ -1,11 +1,14 @@
 package httpapi
 
 import (
+	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/auth"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 )
 
@@ -14,6 +17,8 @@ type listMeta struct {
 	Count       int    `json:"count"`
 	Source      string `json:"source"`
 	AsOf        string `json:"as_of"`
+	Limit       int    `json:"limit,omitempty"`
+	NextCursor  string `json:"next_cursor,omitempty"`
 }
 
 type envelope struct {
@@ -172,30 +177,49 @@ func meta(ws string, n int) *listMeta {
 	return &listMeta{WorkspaceID: ws, Count: n, Source: "sqlite-inventory", AsOf: now()}
 }
 
+func (s *Server) pageMeta(ws, list, filter string, n, limit int, after string) *listMeta {
+	m := meta(ws, n)
+	m.Limit = limit
+	m.NextCursor = s.cursors.encode(ws, list, filter, after)
+	return m
+}
+
 func (s *Server) devices(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
-	list, err := s.deps.Inventory.Devices(r.Context(), rc.ws, rc.principal.Can(auth.ActionIdentityValuesRead, rc.ws))
+	page, err := s.pageRequest(r, rc.ws, "devices", "")
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, envelope{Data: list, Meta: meta(rc.ws, len(list))})
+	list, after, err := s.deps.Inventory.DevicesPage(r.Context(), rc.ws, page)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: s.projector(rc).devices(list), Meta: s.pageMeta(rc.ws, "devices", "", len(list), page.Limit, after)})
 	return nil
 }
 
 func (s *Server) device(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
-	d, err := s.deps.Inventory.Device(r.Context(), rc.ws, r.PathValue("device"), rc.principal.Can(auth.ActionIdentityValuesRead, rc.ws))
+	d, err := s.deps.Inventory.Device(r.Context(), rc.ws, r.PathValue("device"))
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, envelope{Data: d})
+	writeJSON(w, http.StatusOK, envelope{Data: s.projector(rc).device(d)})
 	return nil
 }
 
 func (s *Server) ports(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
-	list, err := s.deps.Inventory.Ports(r.Context(), rc.ws, r.URL.Query().Get("device_id"))
+	deviceID := r.URL.Query().Get("device_id")
+	if len(deviceID) > 128 {
+		return apperr.New(apperr.CodeBadRequest, "device_id is too long")
+	}
+	page, err := s.pageRequest(r, rc.ws, "ports", deviceID)
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, envelope{Data: list, Meta: meta(rc.ws, len(list))})
+	list, after, err := s.deps.Inventory.PortsPage(r.Context(), rc.ws, deviceID, page)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: list, Meta: s.pageMeta(rc.ws, "ports", deviceID, len(list), page.Limit, after)})
 	return nil
 }
 
@@ -204,51 +228,76 @@ func (s *Server) links(w http.ResponseWriter, r *http.Request, rc *requestContex
 	if include != "" && include != "true" && include != "false" {
 		return apperr.New(apperr.CodeBadRequest, "include_expired must be true or false")
 	}
-	list, err := s.deps.Inventory.Links(r.Context(), rc.ws, include == "true")
+	filter := "include_expired=" + strconv.FormatBool(include == "true")
+	page, err := s.pageRequest(r, rc.ws, "links", filter)
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, envelope{Data: list, Meta: meta(rc.ws, len(list))})
+	list, after, err := s.deps.Inventory.LinksPage(r.Context(), rc.ws, include == "true", page)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: list, Meta: s.pageMeta(rc.ws, "links", filter, len(list), page.Limit, after)})
 	return nil
 }
 
 func (s *Server) bindings(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
-	list, err := s.deps.Inventory.Bindings(r.Context(), rc.ws)
+	page, err := s.pageRequest(r, rc.ws, "bindings", "")
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, envelope{Data: list, Meta: meta(rc.ws, len(list))})
+	list, after, err := s.deps.Inventory.BindingsPage(r.Context(), rc.ws, page)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: list, Meta: s.pageMeta(rc.ws, "bindings", "", len(list), page.Limit, after)})
 	return nil
 }
 
 func (s *Server) events(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
-	after, err := intQuery(r, "after", 0, 0, 1<<62)
+	page, err := s.pageRequest(r, rc.ws, "events", "")
 	if err != nil {
 		return err
 	}
-	limit, err := intQuery(r, "limit", 100, 1, 500)
+	list, after, err := s.deps.Inventory.EventsPage(r.Context(), rc.ws, page)
 	if err != nil {
 		return err
 	}
-	list, err := s.deps.Inventory.Events(r.Context(), rc.ws, after, limit)
-	if err != nil {
-		return err
-	}
-	writeJSON(w, http.StatusOK, envelope{Data: list, Meta: meta(rc.ws, len(list))})
+	writeJSON(w, http.StatusOK, envelope{Data: s.projector(rc).events(list), Meta: s.pageMeta(rc.ws, "events", "", len(list), page.Limit, after)})
 	return nil
 }
 
 func (s *Server) reviews(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
-	list, err := s.deps.Inventory.Reviews(r.Context(), rc.ws)
+	state := r.URL.Query().Get("state")
+	switch state {
+	case "", "pending", "resolved":
+	default:
+		return apperr.New(apperr.CodeBadRequest, "state must be pending or resolved")
+	}
+	page, err := s.pageRequest(r, rc.ws, "reviews", "state="+state)
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, envelope{Data: list, Meta: meta(rc.ws, len(list))})
+	list, after, err := s.deps.Inventory.ReviewsPage(r.Context(), rc.ws, state, page)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: list, Meta: s.pageMeta(rc.ws, "reviews", "state="+state, len(list), page.Limit, after)})
 	return nil
 }
 
+// published returns the snapshot published by the hub; GET never computes,
+// persists or creates a version (F-01).
+func (s *Server) published(ws string) (*snapshot.Snapshot, error) {
+	snap, err := s.deps.Snapshots.Get(ws)
+	if errors.Is(err, snapshot.ErrNotReady) {
+		return nil, apperr.New(apperr.CodeUnavailable, "snapshot not yet available")
+	}
+	return snap, err
+}
+
 func (s *Server) snapshot(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
-	snap, err := s.deps.Snapshots.Current(r.Context(), rc.ws)
+	snap, err := s.published(rc.ws)
 	if err != nil {
 		return err
 	}
@@ -275,7 +324,7 @@ type bigscreenProjection struct {
 }
 
 func (s *Server) bigscreen(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
-	snap, err := s.deps.Snapshots.Current(r.Context(), rc.ws)
+	snap, err := s.published(rc.ws)
 	if err != nil {
 		return err
 	}
@@ -318,15 +367,26 @@ func (s *Server) revokeKiosk(w http.ResponseWriter, r *http.Request, rc *request
 }
 
 func (s *Server) audit(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
-	after, err := intQuery(r, "after", 0, 0, 1<<62)
+	page, err := s.pageRequest(r, "", "audit", "")
 	if err != nil {
 		return err
 	}
-	entries, err := s.deps.Auth.AuditEntries(r.Context(), int64(after), 200)
+	after := int64(0)
+	if page.After != "" {
+		if after, err = strconv.ParseInt(page.After, 10, 64); err != nil {
+			return errCursor
+		}
+	}
+	entries, err := s.deps.Auth.AuditEntries(r.Context(), after, page.Limit)
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, envelope{Data: entries, Meta: &listMeta{Count: len(entries), Source: "audit_log", AsOf: now()}})
+	next := ""
+	if len(entries) == page.Limit {
+		next = strconv.FormatInt(entries[len(entries)-1].Seq, 10)
+	}
+	m := &listMeta{Count: len(entries), Source: "audit_log", AsOf: now(), Limit: page.Limit, NextCursor: s.cursors.encode("", "audit", "", next)}
+	writeJSON(w, http.StatusOK, envelope{Data: entries, Meta: m})
 	return nil
 }
 

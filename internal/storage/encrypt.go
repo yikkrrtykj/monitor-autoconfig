@@ -1,21 +1,23 @@
 package storage
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
-	"os"
 )
 
 // Backups contain credential hashes, so the database copy is encrypted
 // (SECURITY-CONTRACT). Format: magic, then chunks of
 // [4-byte big-endian ciphertext length][AES-256-GCM ciphertext]. The nonce is
-// the chunk counter; the additional data binds the backup id, the counter and
-// a final-chunk flag, so truncation, reordering or splicing between backups
-// fails authentication.
+// the chunk counter under a per-backup HKDF-derived key; the additional data
+// binds the backup id, the counter and a final-chunk flag, so truncation,
+// reordering, duplication or splicing between backups fails authentication.
+// Plaintext only ever exists in memory: encryption reads a byte slice and
+// decryption returns one, bounded by the caller's limit.
 const (
 	encMagic     = "MV2BENC1"
 	encChunk     = 64 << 10
@@ -47,112 +49,79 @@ func chunkNonce(counter uint64, size int) []byte {
 	return nonce
 }
 
-// encryptFile encrypts src into a new file dst.
-func encryptFile(src, dst, id string, key []byte) error {
+// encryptBytes writes the encrypted form of plain to w.
+func encryptBytes(w io.Writer, plain []byte, id string, key []byte) error {
 	gcm, err := aead(key)
 	if err != nil {
 		return err
 	}
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-	if _, err := out.Write([]byte(encMagic)); err != nil {
-		return err
-	}
-	buf := make([]byte, encChunk)
-	next := make([]byte, encChunk)
-	n, err := io.ReadFull(in, buf)
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+	if _, err := w.Write([]byte(encMagic)); err != nil {
 		return err
 	}
 	for counter := uint64(0); ; counter++ {
-		m, nextErr := io.ReadFull(in, next)
-		if nextErr != nil && !errors.Is(nextErr, io.ErrUnexpectedEOF) && !errors.Is(nextErr, io.EOF) {
-			return nextErr
-		}
-		final := m == 0
-		sealed := gcm.Seal(nil, chunkNonce(counter, gcm.NonceSize()), buf[:n], chunkAAD(id, counter, final))
+		start := min(int(counter)*encChunk, len(plain))
+		end := min(start+encChunk, len(plain))
+		final := end == len(plain)
+		sealed := gcm.Seal(nil, chunkNonce(counter, gcm.NonceSize()), plain[start:end], chunkAAD(id, counter, final))
 		var length [4]byte
 		binary.BigEndian.PutUint32(length[:], uint32(len(sealed)))
-		if _, err := out.Write(length[:]); err != nil {
+		if _, err := w.Write(length[:]); err != nil {
 			return err
 		}
-		if _, err := out.Write(sealed); err != nil {
+		if _, err := w.Write(sealed); err != nil {
 			return err
 		}
 		if final {
-			break
+			return nil
 		}
-		buf, next, n = next, buf, m
 	}
-	return out.Sync()
 }
 
-// decryptFile authenticates and decrypts src into a new file dst. Any
-// tampering, truncation or wrong key fails; dst is removed on failure.
-func decryptFile(src, dst, id string, key []byte) (err error) {
+// decryptBytes authenticates and decrypts r. It never returns partial
+// plaintext and refuses output larger than maxPlain.
+func decryptBytes(r io.Reader, id string, key []byte, maxPlain int64) ([]byte, error) {
 	gcm, err := aead(key)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		out.Close()
-		if err != nil {
-			os.Remove(dst)
-		}
-	}()
 	magic := make([]byte, len(encMagic))
-	if _, err := io.ReadFull(in, magic); err != nil || string(magic) != encMagic {
-		return errors.New("backup is not an encrypted Monitor V2 backup")
+	if _, err := io.ReadFull(r, magic); err != nil || string(magic) != encMagic {
+		return nil, errors.New("backup is not an encrypted Monitor V2 backup")
 	}
+	var out bytes.Buffer
 	sealed := make([]byte, maxCipherLen)
+	var length [4]byte
+	_, nextErr := io.ReadFull(r, length[:])
 	for counter := uint64(0); ; counter++ {
-		var length [4]byte
-		if _, err := io.ReadFull(in, length[:]); err != nil {
-			return errors.New("encrypted backup is truncated")
+		if nextErr != nil {
+			clear(out.Bytes())
+			return nil, errors.New("encrypted backup is truncated")
 		}
 		size := binary.BigEndian.Uint32(length[:])
 		if size < uint32(gcm.Overhead()) || size > maxCipherLen {
-			return errors.New("encrypted backup chunk has an invalid size")
+			clear(out.Bytes())
+			return nil, errors.New("encrypted backup chunk has an invalid size")
 		}
-		if _, err := io.ReadFull(in, sealed[:size]); err != nil {
-			return errors.New("encrypted backup is truncated")
+		if _, err := io.ReadFull(r, sealed[:size]); err != nil {
+			clear(out.Bytes())
+			return nil, errors.New("encrypted backup is truncated")
 		}
-		// The final chunk is the one followed by end of file.
-		var probe [1]byte
-		_, peekErr := in.Read(probe[:])
-		final := errors.Is(peekErr, io.EOF)
-		if !final {
-			if _, err := in.Seek(-1, io.SeekCurrent); err != nil {
-				return err
-			}
-		}
-		plain, err := gcm.Open(sealed[:0:0], chunkNonce(counter, gcm.NonceSize()), sealed[:size], chunkAAD(id, counter, final))
+		// The final chunk is the one followed by end of stream.
+		_, nextErr = io.ReadFull(r, length[:])
+		final := errors.Is(nextErr, io.EOF)
+		plain, err := gcm.Open(nil, chunkNonce(counter, gcm.NonceSize()), sealed[:size], chunkAAD(id, counter, final))
 		if err != nil {
-			return fmt.Errorf("encrypted backup failed authentication at chunk %d", counter)
+			clear(out.Bytes())
+			return nil, fmt.Errorf("encrypted backup failed authentication at chunk %d", counter)
 		}
-		if _, err := out.Write(plain); err != nil {
-			return err
+		if int64(out.Len()+len(plain)) > maxPlain {
+			clear(out.Bytes())
+			return nil, fmt.Errorf("decrypted backup exceeds the %d byte limit", maxPlain)
 		}
+		out.Write(plain)
+		clear(plain)
 		if final {
-			break
+			return out.Bytes(), nil
 		}
 	}
-	return out.Sync()
 }

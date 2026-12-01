@@ -118,8 +118,11 @@ func CreateTx(ctx context.Context, tx *sql.Tx, id, name string, settings Setting
 		}
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO workspace_config (workspace_id, revision, schema_version, body, source, actor, created_at) VALUES (?, 1, ?, ?, ?, ?, ?)`,
-		id, ConfigSchemaVersion, string(body), source, actor, ts(now))
+	if _, err := tx.ExecContext(ctx, `INSERT INTO workspace_config (workspace_id, revision, schema_version, body, source, actor, created_at) VALUES (?, 1, ?, ?, ?, ?, ?)`,
+		id, ConfigSchemaVersion, string(body), source, actor, ts(now)); err != nil {
+		return err
+	}
+	_, err = storage.BumpState(ctx, tx, id, now)
 	return err
 }
 
@@ -189,8 +192,11 @@ func (s *Service) UpdateSettings(ctx context.Context, id string, expectedRevisio
 		if n, _ := res.RowsAffected(); n != 1 {
 			return apperr.New(apperr.CodeConflict, "workspace configuration revision changed")
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO workspace_config (workspace_id, revision, schema_version, body, source, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			id, next, ConfigSchemaVersion, string(body), source, actor, ts(now))
+		if _, err := tx.ExecContext(ctx, `INSERT INTO workspace_config (workspace_id, revision, schema_version, body, source, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			id, next, ConfigSchemaVersion, string(body), source, actor, ts(now)); err != nil {
+			return err
+		}
+		_, err = storage.BumpState(ctx, tx, id, now)
 		return err
 	})
 	return next, err
