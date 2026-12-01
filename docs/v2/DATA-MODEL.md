@@ -61,11 +61,15 @@ Network Health 为 Normal、Degraded、Critical 或 Unknown；Coverage 另存必
     - 弱连续条件（临时设备、无强证据、Hostname 相同且唯一、sysObjectID 相同）下只更新 `last_seen_at` 和实时视图，连续性标为 `weak_consistent`。它不是物理连续性的证明：外观相同的替换设备也只会改变实时视图。弱证据从不创建或修改稳定端口、ifIndex 映射及其历史，不改身份证据和地址。
     - 稳定端口只在设备首次被创建时，或在强身份（attach）下维护。
     - 待确认期间的观测记为 isolated，不挂到任何设备，也不进入实时视图；迟到观测记为 late，不回退实时视图。
-    - 迟到观测的水位（R-09）：除目标设备自身的 `last_seen_at` 外，还核对观测地址的当前持有者。若另一台设备在该观测之后仍被看到持有此地址：
+    - 迟到观测的水位（R-09）：除目标设备自身的 `last_seen_at` 外，还核对地址与链路的历史，而不仅是当前状态。
+
+      地址水位取以下两者中较晚者：其他设备在该地址上每一段已结束窗口的结束时间，以及当前持有者的 `last_seen_at`。链路水位取以下两者：两个端口上其他任何状态链路的 `last_seen`；同一对端口只剩已过期链路时，取其 `last_seen`。时间相等时以已记录状态为准。水位只依赖按变化记录的历史行，不保留原始高频观测；迁移 0006 增加的索引把查询限定在一个地址或两个端口的历史内。
+
+      若观测不晚于地址水位：
       - 附着或刷新记为 late，保留证据但不改变任何状态；
       - 新身份照常创建，但不取得该地址（事件 `late_address_not_applied`）。
 
-      待确认记录总会保存证据，但只有当观测不早于设备最近一次被接受的观测时，才把该设备标为冲突。邻居观测若早于它将替换的链路的最新状态，则不改接、不过期新链路（事件 `link_observation_late`）。
+      待确认记录总会保存证据，但只有当观测不早于设备最近一次被接受的观测时，才把该设备标为冲突。邻居观测若不晚于链路水位，则不改接、不过期新链路，也不复活已过期的链路（事件 `link_observation_late`）。更新的观测仍可重新启用已释放的地址，或以新的链路窗口重新启用已过期的链路。
     - 观测记录按行数（50 000）、时长（7 天）和每 Workspace 字节预算（256 MiB）三重上限保留；实时视图不随之删除。含 200 个接口的一行约 9.7 KB。
 12. 待确认生命周期（F-08）：每条记录带 `conflict_type`、`evidence_key`（相同证据去重并累计 `occurrences`、`first_seen`、`last_seen`）、`resolution`（confirmed_same / confirmed_replacement / kept_separate / evidence_rejected / superseded）、处理人、处理时间和审计序号。已处理记录由触发器冻结。待确认总数有上限 `MaxPendingReviews`，超出的计数记入 `workspace_state.review_overflow`，不静默丢弃。分阶段（Owner 决定）：
     - A（本批）：数据合同、生命周期、冲突记录、状态隔离、证据保留、权限与审计合同。
@@ -89,6 +93,7 @@ Network Health 为 Normal、Degraded、Critical 或 Unknown；Coverage 另存必
   - `audit_anchors` 与带锚点的审计保留规则。
   - 既有证据按厂商注册表重新确定作用域；未知厂商降为弱证据；规范化后发生碰撞的记为 `migration_collision` 待确认，并把相关设备标为冲突；缺少强证据的设备退回 provisional。
 - `0004_observation_detail`：观测接口明细、启动代际与完整遍历标志，`device_live_view`。
+- `0006_history_watermarks`：地址与链路历史水位的索引。
 - `0005_time_order`：把所有存储时间改写为统一的定宽形式（见下），时刻不变。只追加、带哈希链的 `audit_log`、`audit_anchors` 保持原样，其按时长保留时用 `julianday()` 比较。
 
 ## 时间表示（R-08）
