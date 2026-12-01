@@ -3,7 +3,7 @@
   "info": {
     "title": "Monitor V2 API",
     "version": "2.0.0-a",
-    "description": "V2.0-A isolated read-only API. Every non-public operation is authorised on the server per request; x-monitor-action names the RBAC action (docs/v2/SECURITY-CONTRACT.md). Credentials are never accepted in URLs. Cookie sessions must send X-CSRF-Token on unsafe methods."
+    "description": "V2.0-A isolated read-only API. Every non-public operation is authorised on the server per request; x-monitor-action names the RBAC action (docs/v2/SECURITY-CONTRACT.md). Credentials are never accepted in URLs. Cookie sessions must send X-CSRF-Token on unsafe methods.\n\nAll timestamps are RFC 3339 UTC with exactly nine fractional digits (2006-01-02T15:04:05.000000000Z); values written before schema 5 may appear in the trimmed form in audit entries."
   },
   "servers": [
     {
