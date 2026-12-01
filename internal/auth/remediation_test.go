@@ -306,3 +306,33 @@ func TestAuditRetentionPrunesBelowAnAnchorAndChainStillVerifies(t *testing.T) {
 		t.Fatalf("unanchored delete accepted: %v", err)
 	}
 }
+
+// R-08: audit rows written before schema 5 keep the trimmed time form (the
+// log is hash-chained and never rewritten). Age-based pruning must compare
+// instants, not text: "10:00:00Z" is older than a cutoff of 10:00:00.5.
+func TestAuditAgePruningAcrossTimeFormats(t *testing.T) {
+	svc, c, s := guardedService(t, auth.GuardOptions{})
+	raw, err := sql.Open("sqlite", s.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	// Two legacy-format rows in one second: whole second, then a fraction.
+	for i, at := range []string{"2026-12-01T10:00:00Z", "2026-12-01T10:00:00.9Z"} {
+		if _, err := raw.Exec(`INSERT INTO audit_log (at, actor, action, object, result, detail, prev_hash, entry_hash) VALUES (?, 'legacy', 'x', 'o', 'success', '{}', 'p', ?)`, at, fmt.Sprint("legacy-", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Cutoff = now - maxAge = 10:00:00.5: only the whole-second row is older.
+	c.t = time.Date(2026, 12, 1, 11, 0, 0, 500000000, time.UTC)
+	svc.Audit(ctx, "actor", "", "test.event", "new", "success", nil)
+	if _, err := svc.PruneAudit(ctx, 0, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	var whole, fraction int
+	raw.QueryRow(`SELECT count(*) FROM audit_log WHERE at='2026-12-01T10:00:00Z'`).Scan(&whole)
+	raw.QueryRow(`SELECT count(*) FROM audit_log WHERE at='2026-12-01T10:00:00.9Z'`).Scan(&fraction)
+	if whole != 0 || fraction != 1 {
+		t.Fatalf("age pruning compared text, not time: whole-second row kept=%d, newer fractional row kept=%d", whole, fraction)
+	}
+}
