@@ -39,6 +39,10 @@ type Service struct {
 	kiosk  *guard
 	budget *auditBudget
 	dummy  string
+	// loginHook is set by tests only (export_test.go) to pause logins at
+	// named points: "reserved" after the attempt budget is taken, "checked"
+	// after the password check and before the result is recorded.
+	loginHook func(stage string)
 }
 
 // NewService returns a Service.
@@ -231,20 +235,22 @@ func (s *Service) Login(ctx context.Context, username, password, client string) 
 		return Session{}, err
 	}
 	known := id != ""
-	if s.guard.locked(username, known, now) {
-		s.summarize("session.login", "denied", "account_locked", client, fingerprint(username))
+	// R-06: take one attempt from the account's budget before any hashing.
+	// Failures already recorded plus attempts in flight never exceed
+	// MaxFailures, whatever the hash concurrency.
+	switch reason := s.guard.reserve(username, known, now); reason {
+	case reserveOK:
+	default:
+		s.summarize("session.login", "denied", reason, client, fingerprint(username))
 		return Session{}, ErrLoginRateLimited
+	}
+	if s.loginHook != nil {
+		s.loginHook("reserved")
 	}
 	release, ok := s.guard.acquireHash(ctx)
 	if !ok {
+		s.guard.cancel(username, known)
 		s.summarize("session.login", "denied", "hash_busy", client, "")
-		return Session{}, ErrLoginRateLimited
-	}
-	// Re-check after waiting for a slot: guesses queued behind the hash
-	// semaphore must not be evaluated once the account locked meanwhile.
-	if s.guard.locked(username, known, s.now()) {
-		release()
-		s.summarize("session.login", "denied", "account_locked", client, fingerprint(username))
 		return Session{}, ErrLoginRateLimited
 	}
 	var valid bool
@@ -253,11 +259,15 @@ func (s *Service) Login(ctx context.Context, username, password, client string) 
 	} else {
 		CheckPassword(s.dummy, password)
 	}
-	if !valid || disabled != 0 {
-		// Record the failure before freeing the hash slot, so a guess queued
-		// behind this one sees the lock in its re-check.
-		lockedNow := s.guard.fail(username, known, s.now())
-		release()
+	if s.loginHook != nil {
+		s.loginHook("checked")
+	}
+	success := valid && disabled == 0
+	// The result is recorded and the reservation returned atomically; the
+	// hash slot is freed afterwards.
+	lockedNow := s.guard.finish(username, known, success, s.now())
+	release()
+	if !success {
 		if known {
 			detail := map[string]any{"client": ClientKey(client)}
 			if err := s.Audit(ctx, id, "", "session.login", id, "failure", detail); err != nil {
@@ -273,8 +283,6 @@ func (s *Service) Login(ctx context.Context, username, password, client string) 
 		}
 		return Session{}, ErrInvalidCredentials
 	}
-	release()
-	s.guard.succeed(username)
 	var session Session
 	err = s.store.Write(ctx, func(tx *sql.Tx) error {
 		var err error

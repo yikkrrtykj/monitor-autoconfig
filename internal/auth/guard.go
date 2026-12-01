@@ -49,6 +49,7 @@ func (o GuardOptions) withDefaults() GuardOptions {
 
 type accountState struct {
 	failures int
+	inflight int // reserved attempts whose result is not yet recorded
 	first    time.Time
 	until    time.Time
 	last     time.Time
@@ -166,30 +167,87 @@ func (g *guard) locked(name string, known bool, now time.Time) bool {
 	return st != nil && now.Before(st.until)
 }
 
-// fail records a failed attempt and reports whether it just locked the name.
-func (g *guard) fail(name string, known bool, now time.Time) bool {
+// Reservation outcomes.
+const (
+	reserveOK      = ""
+	reserveLocked  = "account_locked"
+	reserveBudget  = "attempt_budget"
+	reserveTableUp = "account_table_full"
+)
+
+// reserve takes one attempt from the account's budget before any password
+// work (R-06). Recorded failures plus attempts in flight never exceed
+// MaxFailures, so however many hash slots exist, at most MaxFailures
+// guesses on one account are evaluated per lockout window.
+func (g *guard) reserve(name string, known bool, now time.Time) string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	table := g.table(known)
 	st := table[name]
 	if st == nil {
-		if !known && len(table) >= g.opts.MaxUnknownNames {
-			oldest, oldestAt := "", now
-			for key, entry := range table {
-				if entry.last.Before(oldestAt) || oldest == "" {
-					oldest, oldestAt = key, entry.last
-				}
-			}
-			delete(table, oldest)
+		if !known && len(table) >= g.opts.MaxUnknownNames && !g.evictUnknown(now) {
+			return reserveTableUp
 		}
 		st = &accountState{first: now}
 		table[name] = st
+	}
+	if now.Before(st.until) {
+		return reserveLocked
+	}
+	if now.Sub(st.first) > g.opts.Lockout {
+		st.failures, st.first = 0, now
+	}
+	if st.failures+st.inflight >= g.opts.MaxFailures {
+		return reserveBudget
+	}
+	st.inflight++
+	st.last = now
+	return reserveOK
+}
+
+// evictUnknown drops the least recently used unknown name with no attempt
+// in flight. Unknown names have no password to guess, so eviction cannot
+// weaken protection of a real account.
+func (g *guard) evictUnknown(now time.Time) bool {
+	oldest, oldestAt := "", now
+	for key, entry := range g.unknown {
+		if entry.inflight == 0 && (oldest == "" || entry.last.Before(oldestAt)) {
+			oldest, oldestAt = key, entry.last
+		}
+	}
+	if oldest == "" {
+		return false
+	}
+	delete(g.unknown, oldest)
+	return true
+}
+
+// finish records the result of a reserved attempt and returns the
+// reservation in one critical section, so no other attempt can observe the
+// budget between the two. It reports whether this failure locked the name.
+func (g *guard) finish(name string, known, ok bool, now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.table(known)[name]
+	if st == nil {
+		return false
+	}
+	if st.inflight > 0 {
+		st.inflight--
+	}
+	st.last = now
+	if ok {
+		// Success clears only this account's failures.
+		st.failures, st.until, st.first = 0, time.Time{}, now
+		if st.inflight == 0 && known {
+			delete(g.accounts, name)
+		}
+		return false
 	}
 	if now.Sub(st.first) > g.opts.Lockout {
 		st.failures, st.first = 0, now
 	}
 	st.failures++
-	st.last = now
 	if st.failures >= g.opts.MaxFailures {
 		st.until = now.Add(g.opts.Lockout)
 		st.failures, st.first = 0, now
@@ -198,11 +256,23 @@ func (g *guard) fail(name string, known bool, now time.Time) bool {
 	return false
 }
 
-// succeed clears only the account's own failure state.
-func (g *guard) succeed(name string) {
+// cancel returns a reservation without a result (no slot, cancelled).
+func (g *guard) cancel(name string, known bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	delete(g.accounts, name)
+	if st := g.table(known)[name]; st != nil && st.inflight > 0 {
+		st.inflight--
+	}
+}
+
+// inflight reports reserved attempts for name (tests).
+func (g *guard) inflightFor(name string, known bool) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if st := g.table(known)[name]; st != nil {
+		return st.inflight
+	}
+	return 0
 }
 
 // acquireHash waits for a hashing slot; the caller must call the release.
