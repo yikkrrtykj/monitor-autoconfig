@@ -17,7 +17,7 @@ V2.0 开始写上下线/身份、拓扑边、端口绑定、Workspace 配置与�
 
 ## SQLite 持久性
 
-设置 `journal_mode=WAL`，写连接池上限 1、可取消的写预算、每连接 `foreign_keys=ON`、有界 `busy_timeout`。重要配置、审计和事件默认以 `synchronous=FULL` 作为持久性验证档，`NORMAL` 对照用于评估吞吐与可接受的断电数据损失。开发入口使用本地文件系统，短读取事务，记录 WAL 体积、checkpoint 阻塞和剩余磁盘，磁盘满时明确失败并保留既有事务。迁移按 schema 版本和事务运行，未知新版本停写。备份用 `VACUUM INTO` 输出到新路径并校验恢复，校验结果持久化后才登记可用。稳定合同与最终基准阈值分开登记。 [SQLite PRAGMA](https://sqlite.org/pragma.html)
+设置 `journal_mode=WAL`，写连接池上限 1、可取消的写预算、每连接 `foreign_keys=ON`、有界 `busy_timeout`。重要配置、审计和事件默认以 `synchronous=FULL` 作为持久性验证档，`NORMAL` 对照用于评估吞吐与可接受的断电数据损失。开发入口使用本地文件系统，短读取事务，记录 WAL 体积、checkpoint 阻塞和剩余磁盘，磁盘满时明确失败并保留既有事务。迁移按 schema 版本和事务运行，未知新版本停写。备份在内存中取得一致副本（有界，超出 `backup_max_bytes` 即拒绝，不回退到磁盘明文），校验后加密写出，校验结果持久化后才登记可用；详见[安全合同](SECURITY-CONTRACT.md)。稳定合同与最终基准阈值分开登记。 [SQLite PRAGMA](https://sqlite.org/pragma.html)
 
 Template 剥离历史及凭据；Backup 包含恢复所需状态并严格加密保护；Archive 的每个组件均须验证仅含授权 Workspace。单场归档保有 workspace.db、metrics/、topology/、reports/、config/、manifest.json 和 SHA256SUMS。详见[恢复与归档](MIGRATION-ROLLBACK.md)。
 
@@ -49,6 +49,14 @@ Network Health 为 Normal、Degraded、Critical 或 Unknown；Coverage 另存必
 6. 链路只连接两端均已解析的稳定端口，对端以强 Chassis ID 唯一解析，否则进入待确认。端口改接到其他对端时，旧链路立即过期。证据超时后链路标为过期，不延续、不删除。
 7. Unknown、临时、冲突或待确认的身份不得进入任何自动删除或退役流程（`RetirementEligible` 仅对 verified 且不可达的设备成立）。
 8. 设备更换后的历史归属、模块更换后的端口对应等仍有实质歧义的情形，一律 fail-closed 进入待确认，由 Owner 在独立审查中确认规则后再扩展。
+9. Owner 已确认的四条策略：
+   - 临时设备上出现新的强证据：进入待确认，不自动升级为 verified。
+   - Chassis ID 相同而序列号改变：进入待确认，并把设备标为冲突。
+   - 模块更换导致接口改名：按新端口建立身份，旧端口在完整接口表中标为 absent。
+   - 管理地址被另一台持有有效序列号的设备复用：视为设备更换，新建设备并迁出地址；同时出现强证据冲突时进入待确认。
+10. 厂商作用域（F-05）：序列号作用域取规范厂商名，来源依次为 sysObjectID 企业号、精确别名表（`VendorRegistryVersion` 版本化）。原始厂商文本始终保留在观测记录中。两种来源矛盾时进入待确认；无法识别厂商的序列号只作弱历史（scope `unscoped`），不同未知厂商永不合并。Chassis ID 只有 LLDP 子类型为 MAC 且已验证时才是强证据。
+11. 观测记录（F-09）：每次观测写入 `device_observations`，带处理结果 created / attached / provisional_refresh / isolated / late。待确认期间观测仍被记录（isolated），不挂到任何设备。临时设备在“无强证据、Hostname 相同且唯一、sysObjectID 相同”的弱连续条件下继续刷新 `last_seen_at`，不修改身份证据或地址。观测有保留上限与最长保留期。
+12. 待确认生命周期（F-08）：每条记录带 `conflict_type`、`evidence_key`（相同证据去重并累计 `occurrences`、`first_seen`、`last_seen`）、`resolution`（confirmed_same / confirmed_replacement / kept_separate / evidence_rejected / superseded）、处理人、处理时间和审计序号。已处理记录由触发器冻结。待确认总数有上限 `MaxPendingReviews`，超出的计数记入 `workspace_state.review_overflow`，不静默丢弃。确认、合并与拒绝的管理界面属 V2.0-C，V2.0 出口前必须交付。
 
 ## 正式 Schema（V2.0-A）
 
@@ -60,5 +68,19 @@ Network Health 为 Normal、Degraded、Critical 或 Unknown；Coverage 另存必
   - 业务服务与端口绑定、待确认队列、变更日志、采集水位与目标状态、快照。
   - 主体、角色绑定、大屏凭据、会话、审计、备份登记。
 - `0002_v1_import`：导入记录与 DNS 探测代次历史。
+- `0003_remediation`：
+  - `workspace_state`：每个改变 Workspace 状态的写事务递增 `revision`，快照据此排序。
+  - 快照的 `state_revision`、设备的 `last_seen_at`、`device_observations`。
+  - 待确认生命周期字段、去重唯一索引与一致性触发器。
+  - `audit_anchors` 与带锚点的审计保留规则。
+  - 既有证据按厂商注册表重新确定作用域；未知厂商降为弱证据；规范化后发生碰撞的记为 `migration_collision` 待确认，并把相关设备标为冲突；缺少强证据的设备退回 provisional。
+
+## 快照发布（F-01）
+
+快照由每个 Workspace 唯一的生成器产生：数据变更通知或定时复查触发，在一个读事务中读取 `workspace_state.revision` 与全部输入。内容变化时先持久化新版本、再以原子指针发布；内容不变只更新 `checked_at`，不写库。旧的计算结果永远不会覆盖修订号更新的快照。持久化失败时保留已发布版本并报告错误。`GET` 只读已发布的快照，不计算、不写库、不创建版本；首次发布前返回 503。重启后先发布最后一个持久化版本（标记 `restored`），再重新计算。
+
+## 列表分页（F-07）
+
+所有列表按唯一稳定键做 keyset 分页：默认 100、最大 500。游标由服务端 HMAC 签名，绑定 Workspace、列表和过滤条件，篡改或换用即返回 400；签名密钥按进程生成，重启后游标失效，客户端从第一页重新开始。历史与证据按整页批量查询。
 
 所有表均为 STRICT。跨实体外键都包含 `workspace_id`。配置更新以 `expected_revision` 条件写入：修订号与配置行在同一事务内提交，冲突返回 409，不覆盖活动配置。

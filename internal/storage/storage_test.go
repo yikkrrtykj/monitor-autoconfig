@@ -972,8 +972,10 @@ func TestBackupRefusesDatabasesLargerThanTheMemoryBound(t *testing.T) {
 	s := openStore(t, filepath.Join(dir, "live.db"), Options{MaxBackupBytes: 64 << 10})
 	seedMarker(t, s, 1000)
 	_, _, err := s.Backup(context.Background(), filepath.Join(dir, "backups"), keys, time.Now())
-	if !apperr.Is(err, apperr.CodeUnavailable) || !strings.Contains(err.Error(), "backup_max_bytes") {
-		t.Fatalf("expected refusal, got %v", err)
+	// Refused by the size check before any copy is made (not only by the
+	// later verification bound).
+	if !apperr.Is(err, apperr.CodeUnavailable) || !strings.Contains(err.Error(), "exceeds backup_max_bytes") {
+		t.Fatalf("expected refusal before copying, got %v", err)
 	}
 	if entries, _ := os.ReadDir(filepath.Join(dir, "backups")); len(entries) != 0 {
 		t.Fatalf("refused backup left %d entries", len(entries))

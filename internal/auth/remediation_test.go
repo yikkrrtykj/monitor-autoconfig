@@ -144,31 +144,37 @@ func TestGuardStateIsBoundedUnderRandomNames(t *testing.T) {
 }
 
 func TestConcurrentFailuresCountConsistently(t *testing.T) {
-	svc, _, _ := guardedService(t, auth.GuardOptions{ClientBurst: 100000, HashConcurrency: 2})
-	user(t, svc, "frank", auth.RoleViewer, "ws-a")
-	var wg sync.WaitGroup
-	results := make(chan error, 20)
-	for i := 0; i < 20; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, err := svc.Login(context.Background(), "frank", "wrong password value", "10.1.1.1")
-			results <- err
-		}()
-	}
-	wg.Wait()
-	close(results)
-	evaluated := 0
-	for err := range results {
-		if apperr.Is(err, apperr.CodeUnauthenticated) {
-			evaluated++
+	// One hash slot makes the race deterministic: every guess queues behind
+	// the semaphore, so without the re-check (or with the failure recorded
+	// after the slot is freed) queued guesses would be evaluated after the
+	// account locked.
+	for round := 0; round < 20; round++ {
+		svc, _, _ := guardedService(t, auth.GuardOptions{ClientBurst: 100000, HashConcurrency: 1, HashWait: 30 * time.Second})
+		user(t, svc, "frank", auth.RoleViewer, "ws-a")
+		var wg sync.WaitGroup
+		results := make(chan error, 20)
+		for i := 0; i < 20; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := svc.Login(context.Background(), "frank", "wrong password value", "10.1.1.1")
+				results <- err
+			}()
 		}
-	}
-	if evaluated > 5+2 { // at most MaxFailures plus in-flight checks before the lock is observed
-		t.Fatalf("%d concurrent guesses evaluated; lock not enforced", evaluated)
-	}
-	if _, err := svc.Login(ctx, "frank", "correct horse battery", "10.1.1.2"); !apperr.Is(err, apperr.CodeRateLimited) {
-		t.Fatalf("account must be locked: %v", err)
+		wg.Wait()
+		close(results)
+		evaluated := 0
+		for err := range results {
+			if apperr.Is(err, apperr.CodeUnauthenticated) {
+				evaluated++
+			}
+		}
+		if evaluated != 5 {
+			t.Fatalf("round %d: %d concurrent guesses evaluated, want exactly MaxFailures=5", round, evaluated)
+		}
+		if _, err := svc.Login(ctx, "frank", "correct horse battery", "10.1.1.2"); !apperr.Is(err, apperr.CodeRateLimited) {
+			t.Fatalf("account must be locked: %v", err)
+		}
 	}
 }
 

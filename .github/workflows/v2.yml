@@ -109,7 +109,7 @@ jobs:
           bin="$RUNNER_TEMP/monitor"
           printf '{"data_dir":"%s/data","listen":"127.0.0.1:18391"}\n' "$work" > "$work/config.json"
           "$bin" version | grep -Fx "$GITHUB_SHA"
-          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=2'
+          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=3'
           printf 'ci-only-password-%s\n' "$RANDOM$RANDOM" > "$work/pw"
           "$bin" user-create -config "$work/config.json" -username admin < "$work/pw" > /dev/null
           "$bin" user-grant -config "$work/config.json" -username admin -role admin
@@ -119,6 +119,9 @@ jobs:
           trap 'kill "$pid" 2>/dev/null || true' EXIT
           for i in $(seq 50); do curl -sf http://127.0.0.1:18391/healthz > /dev/null && break; sleep 0.1; done
           curl -sf http://127.0.0.1:18391/readyz | grep -F '"status":"ready"'
+          # A second server on the same data directory is refused.
+          if "$bin" serve -config "$work/config.json" 2> "$work/second.log"; then exit 1; fi
+          grep -F 'another monitor process is serving this data directory' "$work/second.log"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18391/api/v2/workspaces/demo/snapshot)" = 401
           password=$(tr -d '\n' < "$work/pw")
           curl -sf -c "$work/jar" -H 'Content-Type: application/json' \

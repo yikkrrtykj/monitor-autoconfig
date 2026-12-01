@@ -51,7 +51,7 @@ docs/v2/
 | --- | --- | --- |
 | **自研核心后端** | **Go（模块化单体）** | 负责统一调度、查询聚合、内存快照、SSE 推送、专项采集、拓扑计算、事件关联与业务分析。自研应用构建为 `amd64/arm64` 静态单二进制（**不包含** Prometheus 等外部依赖组件）。 |
 | **前端控制台** | **React + TypeScript + Vite** | Tailwind、shadcn/ui、Radix、Lucide、TanStack Query/Table/Virtual、uPlot 时序和 Cytoscape.js 骨干拓扑。详细见 [UI Design System](UI-DESIGN-SYSTEM.md)。 |
-| **配置与事件库** | **SQLite（WAL 模式）** | 存储 Workspace、设备身份与历史关系、端口-业务映射、拓扑变更与检查点、原始告警、故障事件、配置审计与报告产物。Phase 0 验证纯 Go 候选驱动 `modernc.org/sqlite`；通过目标负载、恢复和构建门禁后正式采用；一致性备份统一采用 SQLite 原生 `VACUUM INTO`。通过 Repository 接口层降低未来中心端向 PostgreSQL 迁移的成本，但迁移时仍需完整的 SQL、事务与兼容测试。 |
+| **配置与事件库** | **SQLite（WAL 模式）** | 存储 Workspace、设备身份与历史关系、端口-业务映射、拓扑变更与检查点、原始告警、故障事件、配置审计与报告产物。Phase 0 验证纯 Go 候选驱动 `modernc.org/sqlite`；通过目标负载、恢复和构建门禁后正式采用；一致性备份采用 SQLite 原生机制：实例备份经在线备份 API 取得内存副本后加密写出（V2.0-A F-04：`VACUUM INTO` 必然写出明文文件，不满足“持久文件系统无明文”）；单 Workspace 归档接入时须满足同一无明文要求。通过 Repository 接口层降低未来中心端向 PostgreSQL 迁移的成本，但迁移时仍需完整的 SQL、事务与兼容测试。 |
 | **时序指标库** | **保留 Prometheus** | 存储全量标准时序指标并通过 Recording Rules 预聚合；前端严禁直连 Prometheus 执行重查询。 |
 | **实时状态层** | **Go 进程内存快照** | 周期性预计算与 Singleflight 重复查询合并；控制台优先读取已生成的内存快照并通过 SSE 增量更新。 |
 | **远期专项引擎** | **Rust Sidecar + ClickHouse（按需）** | 仅在 V2.3+ 落地大规模 NetFlow / sFlow / IPFIX 且实测 Go 出现明确 CPU / GC 瓶颈时作为独立 Sidecar 引入，核心控制面保持纯 Go。 |
@@ -99,7 +99,7 @@ monitor-autoconfig/
 │   ├── report/                  # 证据驱动 AI 报告与显式标注的确定性模板引擎
 │   ├── health/                  # P0 监控系统自身健康采集、四维延迟与资源诊断
 │   ├── auth/                    # 统一登录会话、RBAC、大屏受限只读模式与审计日志
-│   └── storage/                 # SQLite WAL（Repository 层、Migration、VACUUM INTO 备份）
+│   └── storage/                 # SQLite WAL（Repository 层、Migration、加密在线备份）
 ├── deploy/                      # 离线安装包、Systemd / Compose、升级与分级回滚脚本
 └── fixtures/                    # 脱敏真实赛事回放夹具与黄金断言集
 
@@ -279,6 +279,13 @@ API 响应快不等于数据实时。系统必须在自监控面板（P0）中**
 * 完成 V1 兼容矩阵中全部“V2.0 原生迁移”及“保底”项（Owner 批准退役项除外），通过 72h Shadow Mode 与分级回滚演练。
 
 
+* **V2.0 批次**（每批独立 Issue/PR、独立审查与 Owner 验收）：
+  * V2.0-A：核心运行时、存储、身份与清单、快照发布、认证授权、备份、V1 导入映射。
+  * V2.0-B：采集接入、ISP/WAN/HA、B/C 流量、Ping/DNS、选手。
+  * V2.0-C：Workspace 配置写入、**身份待确认管理（确认、合并、拒绝，含审计）**、V1 导入切换。V2.0 出口前必须完成，不得延后到 V2.1。
+  * V2.0-D：Prototype Gate 六视图与大屏。
+  * V2.0-E：通知、部署升级回滚、Grafana、72h 影子运行。
+
 * **严禁范围（Non-Goals）**：不做 Syslog/Trap、不做复杂异常关联与故障时间线、不做 AI 报告、不做历史回放界面、不做跨项目集成、不做 NetFlow。
 
 ### Milestone V2.1：赛事现场排障闭环（Gate：`SITE QUALIFICATION PASS`）
@@ -321,7 +328,7 @@ API 响应快不等于数据实时。系统必须在自监控面板（P0）中**
 | 02 | 核心运行时 Go 选型锁定 | P0 | V2.0 | 不做多语言原型压测，直接定 Go |
 | 03 | 全站 UI/UX 重构和六视图 Prototype Gate | P0 | V2.0 | React/TS/Vite；固定夹具、分辨率截图、Owner 签字后批量实施 |
 | 04 | 已审批完整 Design System | P0 | V2.0 | Dark Mode + Data Dense + Linear Style；Tailwind/shadcn/Radix/Lucide/TanStack；uPlot 与 Cytoscape |
-| 05 | SQLite WAL 持久化与 Repository 隔离 | P0 | V2.0 | 优先 `modernc.org/sqlite`，`VACUUM INTO` 备份 |
+| 05 | SQLite WAL 持久化与 Repository 隔离 | P0 | V2.0 | 优先 `modernc.org/sqlite`，SQLite 在线备份到内存后加密写出 |
 | 06 | 统一数据模型、稳定身份与 OpenAPI 契约 | P0 | Phase 0 + V2.0 | 解耦 IP/`ifIndex`，仅契约变更时更新 |
 | 07 | 内存快照、查询合并、降采样与高可靠 SSE | P0 | V2.0 | 含断线恢复、心跳与慢客户端隔离 |
 | 08 | System Health 与四维延迟 | P0 | V2.0 + V2.1 | V2.0 API、快照生成、真实采样新鲜度；V2.1 故障发现延迟；指标按实际能力显示 |
@@ -369,7 +376,7 @@ V2.0 切换为主监控前，必须与 V1 并行完成 ≥ 72 小时隔离影子
 | 故障场景 | 恢复与回滚策略 | 数据保全要求 |
 | --- | --- | --- |
 | **新版本程序启动失败 / 崩溃** | 立即切回上一稳定版本二进制与服务单元。 | 原 SQLite 与配置保持只读不动。 |
-| **SQLite Migration 执行失败** | 终止启动，恢复升级前通过 `VACUUM INTO` 生成的一致性 Backup。 | 零部分迁移脏状态残留。 |
+| **SQLite Migration 执行失败** | 终止启动，恢复升级前生成并校验的加密一致性 Backup。 | 零部分迁移脏状态残留。 |
 | **V1 → V2 配置转换错误** | 回退至备份的 V1 原始配置与迁移映射记录，修正转换器后重试。 | 完整保留原始配置文件。 |
 | **Prometheus 规则或抓取配置错误** | 恢复上一版本 `prometheus.yml` 与 Recording Rules 并 Reload。 | 既有 TSDB 数据不受损。 |
 | **V2 上线运行一段时间后回滚至 V1** | 切回 V1 生产服务继续值守；**同时完整封存 V2 运行期间产生的 `workspace.db`、告警记录与配置变更日志**。 | 不要求 V1 反向解析所有 V2 新字段，但**严禁静默丢弃 V2 运行期产生的事件与审计数据**，必须可离线导出查阅。 |

@@ -253,9 +253,11 @@ func (s *Service) Login(ctx context.Context, username, password, client string) 
 	} else {
 		CheckPassword(s.dummy, password)
 	}
-	release()
 	if !valid || disabled != 0 {
-		lockedNow := s.guard.fail(username, known, now)
+		// Record the failure before freeing the hash slot, so a guess queued
+		// behind this one sees the lock in its re-check.
+		lockedNow := s.guard.fail(username, known, s.now())
+		release()
 		if known {
 			detail := map[string]any{"client": ClientKey(client)}
 			if err := s.Audit(ctx, id, "", "session.login", id, "failure", detail); err != nil {
@@ -271,6 +273,7 @@ func (s *Service) Login(ctx context.Context, username, password, client string) 
 		}
 		return Session{}, ErrInvalidCredentials
 	}
+	release()
 	s.guard.succeed(username)
 	var session Session
 	err = s.store.Write(ctx, func(tx *sql.Tx) error {
