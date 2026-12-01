@@ -21,6 +21,8 @@ const (
 	ActionInventoryRead      Action = "inventory.read"
 	ActionIdentityValuesRead Action = "inventory.identity_values"
 	ActionReviewRead         Action = "inventory.reviews.read"
+	ActionReviewResolve      Action = "inventory.reviews.resolve"
+	ActionMetricsRead        Action = "metrics.read"
 	ActionSnapshotRead       Action = "snapshot.read"
 	ActionProjectionRead     Action = "projection.bigscreen.read"
 	ActionConfigWrite        Action = "workspace.config.write"
@@ -44,11 +46,11 @@ var Matrix = map[Role]map[Action]bool{
 	RoleOperator: {
 		ActionWorkspaceRead: true, ActionInventoryRead: true, ActionIdentityValuesRead: true,
 		ActionReviewRead: true, ActionSnapshotRead: true, ActionProjectionRead: true,
-		ActionConfigWrite: true, ActionKioskManage: true,
+		ActionConfigWrite: true, ActionKioskManage: true, ActionReviewResolve: true, ActionMetricsRead: true,
 	},
 	RoleViewer: {
 		ActionWorkspaceRead: true, ActionInventoryRead: true, ActionSnapshotRead: true,
-		ActionProjectionRead: true,
+		ActionProjectionRead: true, ActionMetricsRead: true,
 	},
 	RoleKiosk: {
 		ActionProjectionRead: true,
@@ -68,6 +70,9 @@ type Principal struct {
 	Username  string    `json:"username,omitempty"`
 	Bindings  []Binding `json:"bindings"`
 	SessionID string    `json:"-"`
+	// AuthzVersion is the principal's authorisation version when it was
+	// loaded (B0-5); every grant, revoke or disable increments it.
+	AuthzVersion int64 `json:"authz_version"`
 }
 
 // IsAdmin reports an instance Admin binding.

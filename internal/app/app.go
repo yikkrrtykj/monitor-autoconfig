@@ -59,7 +59,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 	}
 	store, err := storage.Open(ctx, cfg.DatabasePath(), storage.Options{
 		BusyTimeout: cfg.BusyTimeout.D(), WriteTimeout: cfg.WriteTimeout.D(), ReadConnections: cfg.ReadConnections,
-		MaxBackupBytes: cfg.BackupMaxBytes, RequireCurrentSchema: mode == ModeOnline,
+		MaxBackupBytes: cfg.BackupMaxBytes, RequireCurrentSchema: mode == ModeOnline, JournalSizeLimit: cfg.WALJournalSizeLimit,
 	})
 	if err != nil {
 		if store != nil {
@@ -152,7 +152,12 @@ func (a *App) Serve(ctx context.Context, ready func(addr string)) error {
 	}
 	background, stopBackground := context.WithCancel(ctx)
 	var workers sync.WaitGroup
-	workers.Add(2)
+	workers.Add(3)
+	go func() {
+		defer workers.Done()
+		// B0-2: the only checkpointer; commits never checkpoint.
+		a.Store.RunWALMaintenance(background, a.WALPolicy(), func(msg string, args ...any) { a.Logger.Warn(msg, args...) })
+	}()
 	go func() {
 		defer workers.Done()
 		a.Snapshots.Run(background, a.Config.SnapshotRefreshInterval.D(), func(err error) {
@@ -171,6 +176,9 @@ func (a *App) Serve(ctx context.Context, ready func(addr string)) error {
 		defer cancel()
 		if err := a.Auth.FlushAudit(flush); err != nil {
 			a.Logger.Warn("final audit flush failed", "error", err.Error())
+		}
+		if run := a.Store.FinalCheckpoint(flush); run.Error != "" || run.Busy {
+			a.Logger.Warn("final WAL checkpoint incomplete", "busy", run.Busy, "error", run.Error)
 		}
 	}()
 	listener, err := net.Listen("tcp", a.Config.Listen)
@@ -283,4 +291,10 @@ func OpenRecoveryAudit(ctx context.Context, cfg config.Config) (*auth.Service, f
 		return nil, nil, err
 	}
 	return svc, func() { store.Close(); owner.release() }, nil
+}
+
+// WALPolicy is the configured WAL maintenance policy.
+func (a *App) WALPolicy() storage.WALPolicy {
+	return storage.WALPolicy{Interval: a.Config.WALCheckpointInterval.D(), TruncateBytes: a.Config.WALTruncateBytes,
+		HardLimitBytes: a.Config.WALHardLimitBytes, MaxBackoff: a.Config.WALMaxBackoff.D(), BlockedWarn: a.Config.WALBlockedWarn.D()}
 }

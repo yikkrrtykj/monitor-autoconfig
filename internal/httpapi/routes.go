@@ -8,6 +8,7 @@ import (
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/auth"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
@@ -46,6 +47,8 @@ func (s *Server) routeTable() []Route {
 		{Method: "GET", Path: "/api/v2/workspaces/{ws}/bindings", Scope: ScopeWorkspace, Action: auth.ActionInventoryRead, Handler: s.bindings},
 		{Method: "GET", Path: "/api/v2/workspaces/{ws}/events", Scope: ScopeWorkspace, Action: auth.ActionInventoryRead, Handler: s.events},
 		{Method: "GET", Path: "/api/v2/workspaces/{ws}/identity-reviews", Scope: ScopeWorkspace, Action: auth.ActionReviewRead, Handler: s.reviews},
+		{Method: "GET", Path: "/api/v2/workspaces/{ws}/identity-reviews/{id}", Scope: ScopeWorkspace, Action: auth.ActionReviewRead, Handler: s.review},
+		{Method: "POST", Path: "/api/v2/workspaces/{ws}/identity-reviews/{id}/decisions", Scope: ScopeWorkspace, Action: auth.ActionReviewResolve, Handler: s.resolveReview},
 		{Method: "GET", Path: "/api/v2/workspaces/{ws}/snapshot", Scope: ScopeWorkspace, Action: auth.ActionSnapshotRead, Handler: s.snapshot},
 		{Method: "GET", Path: "/api/v2/workspaces/{ws}/projections/bigscreen", Scope: ScopeWorkspace, Action: auth.ActionProjectionRead, Handler: s.bigscreen},
 		{Method: "POST", Path: "/api/v2/workspaces/{ws}/kiosk-credentials", Scope: ScopeWorkspace, Action: auth.ActionKioskManage, Handler: s.issueKiosk},
@@ -398,9 +401,46 @@ func (s *Server) storage(w http.ResponseWriter, r *http.Request, rc *requestCont
 	if err != nil {
 		return err
 	}
+	wal, err := s.deps.Store.WALStatus(r.Context())
+	if err != nil {
+		return err
+	}
 	writeJSON(w, http.StatusOK, envelope{Data: struct {
 		storage.Stats
-		LatestSchema int `json:"latest_schema_version"`
-	}{stats, storage.LatestSchemaVersion()}})
+		LatestSchema int               `json:"latest_schema_version"`
+		WAL          storage.WALStatus `json:"wal_maintenance"`
+	}{stats, storage.LatestSchemaVersion(), wal}})
+	return nil
+}
+
+// review returns one review with structured evidence (B0-1). Evidence
+// values are identity data: the caller must also hold identity value rights.
+func (s *Server) review(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
+	if !rc.principal.Can(auth.ActionIdentityValuesRead, rc.ws) {
+		return apperr.New(apperr.CodeForbidden, "not allowed")
+	}
+	detail, err := s.deps.Inventory.Review(r.Context(), rc.ws, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: detail})
+	return nil
+}
+
+// resolveReview applies one decision. Rights are checked again inside the
+// decision transaction; a refusal there is audited like a route denial.
+func (s *Server) resolveReview(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
+	var req inventory.ResolveRequest
+	if err := decodeJSON(r, w, &req); err != nil {
+		return err
+	}
+	result, err := s.deps.Inventory.ResolveReview(r.Context(), rc.ws, r.PathValue("id"), req, s.deps.Auth.Guard(rc.principal.ID, auth.ActionReviewResolve))
+	if err != nil {
+		if apperr.As(err).Code == apperr.CodeForbidden {
+			s.deny(r, rc, Route{Method: r.Method, Path: "/api/v2/workspaces/{ws}/identity-reviews/{id}/decisions", Action: auth.ActionReviewResolve}, "rights changed before the decision")
+		}
+		return err
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: result})
 	return nil
 }

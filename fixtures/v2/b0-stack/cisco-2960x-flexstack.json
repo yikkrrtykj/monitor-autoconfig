@@ -1,0 +1,341 @@
+{
+  "fixture": "cisco-2960x-flexstack",
+  "classification": "synthetic",
+  "family": "Cisco Catalyst 2960X",
+  "evidence_basis": "Synthetic ENTITY-MIB-shaped evidence with reserved addresses and invented serials; no V1 or site sample exists. It verifies the B0 handling rules, not that the family reports this evidence.",
+  "capabilities": {
+    "stack_member_serial": "Unknown",
+    "stack_role": "Unknown",
+    "module_serial": "Unknown",
+    "interface_component_containment": "Unknown",
+    "stack_mac_persistence": "Unknown"
+  },
+  "base": {
+    "source": "snmp",
+    "management_address": "192.0.2.20",
+    "hostname": "fx-2960x-stack",
+    "vendor": "Cisco Systems, Inc.",
+    "sys_object_id": "1.3.6.1.4.1.9.1.992960",
+    "kind": "switch",
+    "role": "access",
+    "boot_epoch": "b1",
+    "complete_interfaces": true,
+    "complete_components": true
+  },
+  "steps": [
+    {
+      "name": "initial three-member FlexStack with a cross-member LAG",
+      "observation": {
+        "observed_at": "2026-01-10T08:00:00Z",
+        "serial": "FXS2960X001",
+        "components": [
+          {
+            "class": "stack_member",
+            "slot": "1",
+            "serial": "FXS2960X001",
+            "role": "active"
+          },
+          {
+            "class": "stack_member",
+            "slot": "2",
+            "serial": "FXS2960X002",
+            "role": "member"
+          },
+          {
+            "class": "stack_member",
+            "slot": "3",
+            "serial": "FXS2960X003",
+            "role": "member"
+          }
+        ],
+        "interfaces": [
+          {
+            "if_index": 1,
+            "name": "Gi1/0/1",
+            "if_type": 6,
+            "component": "stack_member:1"
+          },
+          {
+            "if_index": 52,
+            "name": "Gi1/0/52",
+            "if_type": 6,
+            "component": "stack_member:1",
+            "lag_parent": "Po2"
+          },
+          {
+            "if_index": 101,
+            "name": "Gi2/0/1",
+            "if_type": 6,
+            "component": "stack_member:2"
+          },
+          {
+            "if_index": 201,
+            "name": "Gi3/0/1",
+            "if_type": 6,
+            "component": "stack_member:3"
+          },
+          {
+            "if_index": 252,
+            "name": "Gi3/0/52",
+            "if_type": 6,
+            "component": "stack_member:3",
+            "lag_parent": "Po2"
+          },
+          {
+            "if_index": 500,
+            "name": "Po2",
+            "if_type": 161
+          }
+        ]
+      },
+      "expect": {
+        "disposition": "created",
+        "device": "B",
+        "active_members": 3,
+        "present_ports": 6,
+        "bound": {
+          "Gi2/0/1": "FXS2960X002",
+          "Gi3/0/1": "FXS2960X003"
+        }
+      }
+    },
+    {
+      "name": "member 4 joins",
+      "observation": {
+        "observed_at": "2026-01-10T08:05:00Z",
+        "serial": "FXS2960X001",
+        "components": [
+          {
+            "class": "stack_member",
+            "slot": "1",
+            "serial": "FXS2960X001",
+            "role": "active"
+          },
+          {
+            "class": "stack_member",
+            "slot": "2",
+            "serial": "FXS2960X002",
+            "role": "member"
+          },
+          {
+            "class": "stack_member",
+            "slot": "3",
+            "serial": "FXS2960X003",
+            "role": "member"
+          },
+          {
+            "class": "stack_member",
+            "slot": "4",
+            "serial": "FXS2960X004",
+            "role": "member"
+          }
+        ],
+        "interfaces": [
+          {
+            "if_index": 1,
+            "name": "Gi1/0/1",
+            "if_type": 6,
+            "component": "stack_member:1"
+          },
+          {
+            "if_index": 52,
+            "name": "Gi1/0/52",
+            "if_type": 6,
+            "component": "stack_member:1",
+            "lag_parent": "Po2"
+          },
+          {
+            "if_index": 101,
+            "name": "Gi2/0/1",
+            "if_type": 6,
+            "component": "stack_member:2"
+          },
+          {
+            "if_index": 201,
+            "name": "Gi3/0/1",
+            "if_type": 6,
+            "component": "stack_member:3"
+          },
+          {
+            "if_index": 252,
+            "name": "Gi3/0/52",
+            "if_type": 6,
+            "component": "stack_member:3",
+            "lag_parent": "Po2"
+          },
+          {
+            "if_index": 301,
+            "name": "Gi4/0/1",
+            "if_type": 6,
+            "component": "stack_member:4"
+          },
+          {
+            "if_index": 500,
+            "name": "Po2",
+            "if_type": 161
+          }
+        ]
+      },
+      "expect": {
+        "disposition": "attached",
+        "device": "B",
+        "active_members": 4,
+        "present_ports": 7,
+        "ports_replaced": 0,
+        "events": [
+          "component_joined"
+        ],
+        "no_events": [
+          "component_left",
+          "port_hardware_replaced"
+        ]
+      }
+    },
+    {
+      "name": "member 2 leaves and member 3 is renumbered to 2: Gi2/0/1 is different hardware",
+      "observation": {
+        "observed_at": "2026-01-10T08:10:00Z",
+        "serial": "FXS2960X001",
+        "components": [
+          {
+            "class": "stack_member",
+            "slot": "1",
+            "serial": "FXS2960X001",
+            "role": "active"
+          },
+          {
+            "class": "stack_member",
+            "slot": "2",
+            "serial": "FXS2960X003",
+            "role": "member"
+          },
+          {
+            "class": "stack_member",
+            "slot": "4",
+            "serial": "FXS2960X004",
+            "role": "member"
+          }
+        ],
+        "interfaces": [
+          {
+            "if_index": 1,
+            "name": "Gi1/0/1",
+            "if_type": 6,
+            "component": "stack_member:1"
+          },
+          {
+            "if_index": 52,
+            "name": "Gi1/0/52",
+            "if_type": 6,
+            "component": "stack_member:1",
+            "lag_parent": "Po2"
+          },
+          {
+            "if_index": 101,
+            "name": "Gi2/0/1",
+            "if_type": 6,
+            "component": "stack_member:2"
+          },
+          {
+            "if_index": 152,
+            "name": "Gi2/0/52",
+            "if_type": 6,
+            "component": "stack_member:2",
+            "lag_parent": "Po2"
+          },
+          {
+            "if_index": 301,
+            "name": "Gi4/0/1",
+            "if_type": 6,
+            "component": "stack_member:4"
+          },
+          {
+            "if_index": 500,
+            "name": "Po2",
+            "if_type": 161
+          }
+        ]
+      },
+      "expect": {
+        "disposition": "attached",
+        "device": "B",
+        "active_members": 3,
+        "ports_replaced": 1,
+        "retired_ports": 1,
+        "present_ports": 6,
+        "events": [
+          "component_left",
+          "stack_member_renumbered",
+          "port_hardware_replaced",
+          "port_absent",
+          "lag_member_left"
+        ],
+        "bound": {
+          "Gi2/0/1": "FXS2960X003",
+          "Gi2/0/52": "FXS2960X003",
+          "Gi1/0/1": "FXS2960X001"
+        }
+      }
+    },
+    {
+      "name": "active member 1 leaves, member 2 takes over with most members still present",
+      "observation": {
+        "observed_at": "2026-01-10T08:15:00Z",
+        "serial": "FXS2960X003",
+        "components": [
+          {
+            "class": "stack_member",
+            "slot": "2",
+            "serial": "FXS2960X003",
+            "role": "active"
+          },
+          {
+            "class": "stack_member",
+            "slot": "4",
+            "serial": "FXS2960X004",
+            "role": "member"
+          }
+        ],
+        "interfaces": [
+          {
+            "if_index": 101,
+            "name": "Gi2/0/1",
+            "if_type": 6,
+            "component": "stack_member:2"
+          },
+          {
+            "if_index": 152,
+            "name": "Gi2/0/52",
+            "if_type": 6,
+            "component": "stack_member:2",
+            "lag_parent": "Po2"
+          },
+          {
+            "if_index": 301,
+            "name": "Gi4/0/1",
+            "if_type": 6,
+            "component": "stack_member:4"
+          },
+          {
+            "if_index": 500,
+            "name": "Po2",
+            "if_type": 161
+          }
+        ]
+      },
+      "expect": {
+        "disposition": "attached",
+        "device": "B",
+        "continuity": "stack",
+        "active_members": 2,
+        "events": [
+          "stack_switchover",
+          "component_left"
+        ],
+        "no_events": [
+          "port_hardware_replaced"
+        ]
+      }
+    }
+  ]
+}

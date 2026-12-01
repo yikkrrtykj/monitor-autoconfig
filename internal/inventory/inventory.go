@@ -80,6 +80,7 @@ const (
 	continuityNone         = "none"
 	continuityStrong       = "strong"
 	continuityWeakConstant = "weak_consistent"
+	continuityStack        = "stack"
 )
 
 // IngestResult summarises an applied observation.
@@ -93,6 +94,7 @@ type IngestResult struct {
 	IndexChanges   int               `json:"index_changes"`
 	PortsAbsent    int               `json:"ports_absent"`
 	PortReviews    int               `json:"port_reviews"`
+	PortsReplaced  int               `json:"ports_replaced,omitempty"`
 	Unmapped       int               `json:"unmapped_interfaces"`
 	AddressClosed  bool              `json:"address_closed"`
 }
@@ -207,7 +209,7 @@ func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observa
 				// A late observation is kept but never rolls state back:
 				// neither the device's own state nor an address another
 				// device confirmed after it (R-09).
-				seq, err := logObservation(ctx, tx, ws, obs, received, deviceID, "", DispositionLate, decision.Continuity)
+				seq, err := logObservation(ctx, tx, ws, obs, received, deviceID, "", DispositionLate, storedContinuity(decision.Continuity))
 				result.ObservationSeq, result.Disposition = seq, DispositionLate
 				return err
 			}
@@ -215,6 +217,11 @@ func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observa
 				if _, err := tx.ExecContext(ctx, `UPDATE devices SET identity_state='verified', lifecycle='active', updated_at=?, last_seen_at=? WHERE workspace_id=? AND id=?`,
 					now, now, ws, deviceID); err != nil {
 					return err
+				}
+				if decision.Continuity == continuityStack {
+					if err := appendEvent(ctx, tx, ws, now, "stack_switchover", deviceID, map[string]any{"reason": decision.Reason}); err != nil {
+						return err
+					}
 				}
 				result.Disposition = DispositionAttached
 			} else {
@@ -256,14 +263,15 @@ func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observa
 		// history (R-03): its interface detail goes to the observation log
 		// and the device's live view only.
 		if decision.Action != identity.ActionRefresh {
-			if err := applyPorts(ctx, tx, ws, deviceID, obs, now, &result); err != nil {
+			comps, err := applyComponents(ctx, tx, ws, deviceID, obs, now, &result)
+			if err != nil {
+				return err
+			}
+			if err := applyPorts(ctx, tx, ws, deviceID, obs, comps, now, &result); err != nil {
 				return err
 			}
 		}
-		continuity := decision.Continuity
-		if continuity == "" {
-			continuity = continuityNone
-		}
+		continuity := storedContinuity(decision.Continuity)
 		seq, err := logObservation(ctx, tx, ws, obs, received, deviceID, "", result.Disposition, continuity)
 		result.ObservationSeq = seq
 		if err != nil {
@@ -278,6 +286,19 @@ func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observa
 	return result, err
 }
 
+// storedContinuity maps a decision's continuity to the stored vocabulary.
+// Stack continuity is proven by member serials (strong evidence) and is
+// stored as strong; the switchover itself is in the event log.
+func storedContinuity(c string) string {
+	switch c {
+	case "":
+		return continuityNone
+	case continuityStack:
+		return continuityStrong
+	}
+	return c
+}
+
 // observationEvidence is what the observation log keeps about identity. It is
 // stored, never served by the API (field-level authorisation).
 func observationEvidence(obs identity.Observation) string {
@@ -288,6 +309,7 @@ func observationEvidence(obs identity.Observation) string {
 		"hostname":        obs.Hostname, "sys_object_id": obs.SysObjectID, "serial": obs.Serial,
 		"chassis_id": obs.ChassisID, "chassis_id_subtype": obs.ChassisIDSubtype, "chassis_verified": obs.ChassisVerified,
 		"boot_epoch": obs.BootEpoch, "kind": obs.Kind, "role": obs.Role, "complete_interfaces": obs.CompleteInterfaces,
+		"components": obs.Components, "complete_components": obs.CompleteComponents,
 	})
 	return string(raw)
 }
@@ -438,6 +460,9 @@ func buildView(ctx context.Context, tx *sql.Tx, ws string, obs identity.Observat
 			ids[id] = true
 		}
 	}
+	if err := memberView(ctx, tx, ws, obs, &view, ids); err != nil {
+		return view, err
+	}
 	for id := range ids {
 		candidate := identity.Candidate{DeviceID: id}
 		if err := tx.QueryRowContext(ctx, `SELECT identity_state FROM devices WHERE workspace_id=? AND id=?`, ws, id).Scan(&candidate.IdentityState); err != nil {
@@ -480,6 +505,9 @@ func reviewEvidenceKey(obs identity.Observation) []string {
 	for _, key := range obs.StrongKeys() {
 		parts = append(parts, key.Kind+":"+key.Scope+":"+key.Value)
 	}
+	for _, key := range obs.MemberKeys() {
+		parts = append(parts, "member:"+key.Scope+":"+key.Serial)
+	}
 	if !obs.ChassisVerified || obs.ChassisIDSubtype != identity.ChassisSubtypeMAC {
 		if mac := identity.NormalizeMAC(obs.ChassisID); mac != "" {
 			parts = append(parts, "weak_chassis:"+mac)
@@ -510,7 +538,7 @@ func recordReview(ctx context.Context, tx *sql.Tx, ws, subject, conflictType, re
 	err = tx.QueryRowContext(ctx, `SELECT id FROM identity_reviews WHERE workspace_id=? AND subject=? AND evidence_key=? AND state='pending'`,
 		ws, subject, evidenceKey).Scan(&existing)
 	if err == nil {
-		_, err = tx.ExecContext(ctx, `UPDATE identity_reviews SET occurrences = occurrences + 1, last_seen=?, observation=? WHERE workspace_id=? AND id=?`,
+		_, err = tx.ExecContext(ctx, `UPDATE identity_reviews SET occurrences = occurrences + 1, revision = revision + 1, last_seen=?, observation=? WHERE workspace_id=? AND id=?`,
 			now, string(observationJSON), ws, existing)
 		return existing, false, err
 	}
@@ -646,7 +674,7 @@ type existingPort struct {
 	id, kind, state string
 }
 
-func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity.Observation, now string, result *IngestResult) error {
+func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity.Observation, comps map[string]componentState, now string, result *IngestResult) error {
 	ports := map[string]existingPort{}
 	rows, err := tx.QueryContext(ctx, `SELECT id, name_key, kind, state FROM ports WHERE workspace_id=? AND device_id=?`, ws, device)
 	if err != nil {
@@ -706,6 +734,28 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 			result.PortReviews++
 			continue
 		}
+		var st componentState
+		hasComp := false
+		if itf.Component != "" {
+			st, hasComp = comps[itf.Component]
+		}
+		action := hardwareKeep
+		if ok && hasComp && existing.state != "conflict" {
+			if action, err = portHardware(ctx, tx, ws, existing.id, st); err != nil {
+				return err
+			}
+			switch action {
+			case hardwareFreeze:
+				continue // mapping frozen until the hardware evidence is resolved
+			case hardwareReplaced:
+				if err := retirePort(ctx, tx, ws, device, existing.id, key, now); err != nil {
+					return err
+				}
+				delete(ports, key)
+				ok = false
+				result.PortsReplaced++
+			}
+		}
 		portID := existing.id
 		if !ok {
 			portID = NewID("port")
@@ -717,6 +767,11 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 				return err
 			}
 			result.PortsCreated++
+			if hasComp && !st.frozen && st.serial != "" {
+				if err := bindPortComponent(ctx, tx, ws, portID, st, now); err != nil {
+					return err
+				}
+			}
 		} else if existing.state != "present" && existing.state != "conflict" {
 			if _, err := tx.ExecContext(ctx, `UPDATE ports SET state='present', updated_at=? WHERE workspace_id=? AND id=?`, now, ws, portID); err != nil {
 				return err
@@ -727,6 +782,11 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 		}
 		if ok && existing.state == "conflict" {
 			continue // conflicted ports keep their mapping frozen until reviewed
+		}
+		if ok && action == hardwareBind {
+			if err := bindPortComponent(ctx, tx, ws, portID, st, now); err != nil {
+				return err
+			}
 		}
 		byName[key] = portID
 		if err := recordDisplayName(ctx, tx, ws, portID, itf.Name, now); err != nil {

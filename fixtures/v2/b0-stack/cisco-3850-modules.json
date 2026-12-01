@@ -1,0 +1,267 @@
+{
+  "fixture": "cisco-3850-modules",
+  "classification": "synthetic",
+  "family": "Cisco Catalyst 3850",
+  "evidence_basis": "Synthetic ENTITY-MIB-shaped evidence with reserved addresses and invented serials; no V1 or site sample exists. It verifies the B0 handling rules, not that the family reports this evidence.",
+  "capabilities": {
+    "stack_member_serial": "Unknown",
+    "stack_role": "Unknown",
+    "module_serial": "Unknown",
+    "interface_component_containment": "Unknown",
+    "stack_mac_persistence": "Unknown"
+  },
+  "base": {
+    "source": "snmp",
+    "management_address": "192.0.2.30",
+    "hostname": "fx-3850-a",
+    "vendor": "Cisco Systems, Inc.",
+    "sys_object_id": "1.3.6.1.4.1.9.1.993850",
+    "kind": "switch",
+    "role": "access",
+    "boot_epoch": "b1",
+    "complete_interfaces": true,
+    "complete_components": true
+  },
+  "steps": [
+    {
+      "name": "stack of one with a network module",
+      "observation": {
+        "observed_at": "2026-01-10T08:00:00Z",
+        "serial": "FXS3850Y001",
+        "components": [
+          {
+            "class": "stack_member",
+            "slot": "1",
+            "serial": "FXS3850Y001",
+            "role": "active"
+          },
+          {
+            "class": "module",
+            "slot": "1/1",
+            "serial": "FXS3850NA01",
+            "model": "C3850-NM-4-10G"
+          }
+        ],
+        "interfaces": [
+          {
+            "if_index": 1,
+            "name": "Gi1/0/1",
+            "if_type": 6,
+            "component": "stack_member:1"
+          },
+          {
+            "if_index": 61,
+            "name": "Te1/1/1",
+            "if_type": 6,
+            "component": "module:1/1"
+          },
+          {
+            "if_index": 62,
+            "name": "Te1/1/2",
+            "if_type": 6,
+            "component": "module:1/1"
+          }
+        ]
+      },
+      "expect": {
+        "disposition": "created",
+        "device": "C",
+        "active_modules": 1,
+        "present_ports": 3,
+        "bound": {
+          "Te1/1/1": "FXS3850NA01"
+        }
+      }
+    },
+    {
+      "name": "another device reports the same module serial while it is active on C",
+      "observation": {
+        "observed_at": "2026-01-10T08:05:00Z",
+        "serial": "FXS3850Y002",
+        "management_address": "192.0.2.31",
+        "hostname": "fx-3850-b",
+        "components": [
+          {
+            "class": "stack_member",
+            "slot": "1",
+            "serial": "FXS3850Y002",
+            "role": "active"
+          },
+          {
+            "class": "module",
+            "slot": "1/1",
+            "serial": "FXS3850NA01",
+            "model": "C3850-NM-4-10G"
+          }
+        ],
+        "interfaces": [
+          {
+            "if_index": 1,
+            "name": "Gi1/0/1",
+            "if_type": 6,
+            "component": "stack_member:1"
+          },
+          {
+            "if_index": 61,
+            "name": "Te1/1/1",
+            "if_type": 6,
+            "component": "module:1/1"
+          }
+        ]
+      },
+      "expect": {
+        "disposition": "created",
+        "device": "D",
+        "reviews": [
+          "component_conflict"
+        ],
+        "active_modules": 0,
+        "bound": {
+          "Te1/1/1": ""
+        }
+      }
+    },
+    {
+      "name": "C reports the module removed (complete inventory)",
+      "observation": {
+        "observed_at": "2026-01-10T08:10:00Z",
+        "serial": "FXS3850Y001",
+        "components": [
+          {
+            "class": "stack_member",
+            "slot": "1",
+            "serial": "FXS3850Y001",
+            "role": "active"
+          }
+        ],
+        "interfaces": [
+          {
+            "if_index": 1,
+            "name": "Gi1/0/1",
+            "if_type": 6,
+            "component": "stack_member:1"
+          }
+        ]
+      },
+      "expect": {
+        "disposition": "attached",
+        "device": "C",
+        "active_modules": 0,
+        "events": [
+          "component_left",
+          "port_absent"
+        ],
+        "present_ports": 1
+      }
+    },
+    {
+      "name": "D reports the module again: first evidence binds its existing port",
+      "observation": {
+        "observed_at": "2026-01-10T08:15:00Z",
+        "serial": "FXS3850Y002",
+        "management_address": "192.0.2.31",
+        "hostname": "fx-3850-b",
+        "components": [
+          {
+            "class": "stack_member",
+            "slot": "1",
+            "serial": "FXS3850Y002",
+            "role": "active"
+          },
+          {
+            "class": "module",
+            "slot": "1/1",
+            "serial": "FXS3850NA01",
+            "model": "C3850-NM-4-10G"
+          }
+        ],
+        "interfaces": [
+          {
+            "if_index": 1,
+            "name": "Gi1/0/1",
+            "if_type": 6,
+            "component": "stack_member:1"
+          },
+          {
+            "if_index": 61,
+            "name": "Te1/1/1",
+            "if_type": 6,
+            "component": "module:1/1"
+          }
+        ]
+      },
+      "expect": {
+        "disposition": "attached",
+        "device": "D",
+        "active_modules": 1,
+        "ports_replaced": 0,
+        "events": [
+          "component_joined"
+        ],
+        "bound": {
+          "Te1/1/1": "FXS3850NA01"
+        }
+      }
+    },
+    {
+      "name": "two modules claim one bay: contradictory, nothing re-bound",
+      "observation": {
+        "observed_at": "2026-01-10T08:20:00Z",
+        "serial": "FXS3850Y002",
+        "management_address": "192.0.2.31",
+        "hostname": "fx-3850-b",
+        "components": [
+          {
+            "class": "stack_member",
+            "slot": "1",
+            "serial": "FXS3850Y002",
+            "role": "active"
+          },
+          {
+            "class": "module",
+            "slot": "1/1",
+            "serial": "FXS3850NA01",
+            "model": "C3850-NM-4-10G"
+          },
+          {
+            "class": "module",
+            "slot": "1/1",
+            "serial": "FXS3850NB01",
+            "model": "C3850-NM-4-10G"
+          }
+        ],
+        "interfaces": [
+          {
+            "if_index": 1,
+            "name": "Gi1/0/1",
+            "if_type": 6,
+            "component": "stack_member:1"
+          },
+          {
+            "if_index": 61,
+            "name": "Te1/1/1",
+            "if_type": 6,
+            "component": "module:1/1"
+          }
+        ]
+      },
+      "expect": {
+        "disposition": "attached",
+        "device": "D",
+        "reviews": [
+          "component_conflict"
+        ],
+        "ports_replaced": 0,
+        "active_modules": 1,
+        "bound": {
+          "Te1/1/1": "FXS3850NA01"
+        },
+        "no_events": [
+          "component_left",
+          "component_joined",
+          "port_hardware_replaced"
+        ]
+      }
+    }
+  ]
+}

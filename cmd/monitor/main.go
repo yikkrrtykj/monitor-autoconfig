@@ -18,8 +18,10 @@ import (
 	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/app"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/auth"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/config"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/logging"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/v1import"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
@@ -38,6 +40,11 @@ commands:
   workspace-create create an empty workspace with V2 defaults
   import-v1        import V1 event-config (+ DNS state) into a new workspace
   load-fixture     load a synthetic fixture into a new workspace
+  user-revoke      revoke admin, or operator/viewer on a workspace
+  review-list      list identity reviews of a workspace (-state pending|resolved)
+  review-show      show one review with its evidence and candidates
+  review-resolve   decide a review as a named user (-actor; rights checked)
+  wal-status       show WAL size and maintenance state of the database
   backup-create    write an authenticated, verified SQLite backup
   backup-verify    verify a backup directory
   backup-restore   restore a backup to a new database path
@@ -75,6 +82,14 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 	dir := fs.String("dir", "", "backup directory")
 	target := fs.String("target", "", "restore target database path (must not exist)")
 	verifyMode := fs.String("mode", "auto", "backup-verify: auto, stream or deep")
+	reviewID := fs.String("id", "", "review id")
+	state := fs.String("state", "", "review state filter: pending or resolved")
+	decision := fs.String("decision", "", "confirmed_same, confirmed_replacement, kept_separate or evidence_rejected")
+	revision := fs.Int64("revision", 0, "review revision the decision is based on")
+	targetDevice := fs.String("target-device", "", "candidate device id")
+	targetPort := fs.String("target-port", "", "candidate port id")
+	requestKey := fs.String("request-key", "", "idempotency key (8-128 characters)")
+	actor := fs.String("actor", "", "username the decision is made as")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -128,6 +143,44 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 			return fmt.Errorf("user %q not found", *username)
 		}
 		return a.Auth.Grant(ctx, "cli", id, auth.Role(*role), *wsID)
+	case "user-revoke":
+		id, err := a.Auth.UserByName(ctx, strings.ToLower(*username))
+		if err != nil {
+			return err
+		}
+		return a.Auth.Revoke(ctx, "cli", id, auth.Role(*role), *wsID)
+	case "review-list":
+		return reviewList(ctx, a, *wsID, *state, stdout)
+	case "review-show":
+		detail, err := a.Inventory.Review(ctx, *wsID, *reviewID)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(stdout).Encode(detail)
+	case "review-resolve":
+		if *actor == "" {
+			return errors.New("-actor is required: decisions are made as a named user whose rights are checked")
+		}
+		principal, err := a.Auth.UserByName(ctx, strings.ToLower(*actor))
+		if err != nil {
+			return err
+		}
+		result, err := a.Inventory.ResolveReview(ctx, *wsID, *reviewID, inventory.ResolveRequest{Decision: *decision, ExpectedRevision: *revision,
+			TargetDeviceID: *targetDevice, TargetPortID: *targetPort, RequestKey: *requestKey}, a.Auth.Guard(principal, auth.ActionReviewResolve))
+		if err != nil {
+			if apperr.As(err).Code == apperr.CodeForbidden {
+				_ = a.Auth.AuditDenied(ctx, principal, *wsID, string(auth.ActionReviewResolve), "cli review-resolve", "rights checked in the decision transaction")
+				_ = a.Auth.FlushAudit(ctx)
+			}
+			return err
+		}
+		return json.NewEncoder(stdout).Encode(result)
+	case "wal-status":
+		status, err := a.Store.WALStatus(ctx)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(stdout).Encode(status)
 	case "workspace-create":
 		ws, err := a.Workspaces.Create(ctx, *wsID, *name, workspaceDefaults(), "cli", "cli", time.Now())
 		if err != nil {
@@ -189,6 +242,11 @@ var commandModes = map[string]app.Mode{
 	"migrate":          app.ModeMigrate,
 	"user-create":      app.ModeOnline,
 	"user-grant":       app.ModeOnline,
+	"user-revoke":      app.ModeOnline,
+	"review-list":      app.ModeOnline,
+	"review-show":      app.ModeOnline,
+	"review-resolve":   app.ModeOnline,
+	"wal-status":       app.ModeOnline,
 	"workspace-create": app.ModeOnline,
 	"import-v1":        app.ModeOnline,
 	"load-fixture":     app.ModeOnline,
@@ -220,3 +278,21 @@ func readBounded(path string) ([]byte, error) {
 }
 
 func workspaceDefaults() workspace.Settings { return workspace.DefaultSettings() }
+
+// reviewList prints every review of a workspace, page by page (bounded by
+// the page size; the number of reviews is bounded by MaxPendingReviews).
+func reviewList(ctx context.Context, a *app.App, ws, state string, stdout io.Writer) error {
+	all := []inventory.ReviewView{}
+	page := inventory.Page{Limit: inventory.MaxPageSize}
+	for {
+		items, next, err := a.Inventory.ReviewsPage(ctx, ws, state, page)
+		if err != nil {
+			return err
+		}
+		all = append(all, items...)
+		if next == "" {
+			return json.NewEncoder(stdout).Encode(all)
+		}
+		page.After = next
+	}
+}

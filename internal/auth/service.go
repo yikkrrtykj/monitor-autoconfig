@@ -159,8 +159,9 @@ func (s *Service) Grant(ctx context.Context, actor, principalID string, role Rol
 			}
 			return err
 		}
-		// Changed rights take effect immediately: existing sessions end.
-		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET revoked_at=? WHERE principal_id=? AND revoked_at IS NULL`, stamp(s.now()), principalID); err != nil {
+		// Changed rights take effect immediately: existing sessions end and
+		// the authorisation version moves (B0-5).
+		if err := s.rightsChanged(ctx, tx, principalID); err != nil {
 			return err
 		}
 		return appendAudit(ctx, tx, s.now(), actor, ws, "role.grant", principalID, "success", map[string]any{"role": string(role)})
@@ -177,7 +178,7 @@ func (s *Service) DisableUser(ctx context.Context, actor, principalID string) er
 		if n, _ := res.RowsAffected(); n != 1 {
 			return apperr.New(apperr.CodeNotFound, "principal not found")
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET revoked_at=? WHERE principal_id=? AND revoked_at IS NULL`, stamp(s.now()), principalID); err != nil {
+		if err := s.rightsChanged(ctx, tx, principalID); err != nil {
 			return err
 		}
 		return appendAudit(ctx, tx, s.now(), actor, "", "user.disable", principalID, "success", nil)
@@ -365,7 +366,7 @@ func (s *Service) Logout(ctx context.Context, p Principal) error {
 func (s *Service) loadPrincipal(ctx context.Context, id string) (Principal, error) {
 	p := Principal{ID: id, Bindings: []Binding{}}
 	var username sql.NullString
-	if err := s.store.Reader().QueryRowContext(ctx, `SELECT kind, username FROM principals WHERE id=?`, id).Scan(&p.Kind, &username); err != nil {
+	if err := s.store.Reader().QueryRowContext(ctx, `SELECT kind, username, authz_version FROM principals WHERE id=?`, id).Scan(&p.Kind, &username, &p.AuthzVersion); err != nil {
 		return Principal{}, err
 	}
 	p.Username = username.String
@@ -447,7 +448,7 @@ func (s *Service) RevokeKiosk(ctx context.Context, actor Principal, workspaceID,
 		if _, err := tx.ExecContext(ctx, `UPDATE principals SET disabled=1 WHERE id=?`, principal); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET revoked_at=? WHERE principal_id=? AND revoked_at IS NULL`, now, principal); err != nil {
+		if err := s.rightsChanged(ctx, tx, principal); err != nil {
 			return err
 		}
 		return appendAudit(ctx, tx, s.now(), actor.ID, ws, "kiosk.revoke", id, "success", nil)

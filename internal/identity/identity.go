@@ -35,6 +35,9 @@ type Interface struct {
 	Name      string `json:"name"`
 	Type      int    `json:"if_type"`
 	LagParent string `json:"lag_parent,omitempty"`
+	// Component is the ID() of the stack member or module the interface is
+	// on (B0-3); empty when the source does not report it.
+	Component string `json:"component,omitempty"`
 }
 
 // Observation is a single device observation from one source.
@@ -57,6 +60,11 @@ type Observation struct {
 	// CompleteInterfaces marks a full interface walk; only then may ports not
 	// seen be marked absent (never deleted).
 	CompleteInterfaces bool `json:"complete_interfaces,omitempty"`
+	// Components are the stack members and modules reported (B0-3).
+	Components []Component `json:"components,omitempty"`
+	// CompleteComponents marks a full component inventory; only then may a
+	// component not reported be closed (left or removed).
+	CompleteComponents bool `json:"complete_components,omitempty"`
 }
 
 // Key is a strong identity key.
@@ -108,6 +116,21 @@ func (o Observation) Validate() error {
 		}
 		if len(itf.Name) > 128 {
 			return fmt.Errorf("interface name too long")
+		}
+		if len(itf.Component) > 80 {
+			return fmt.Errorf("interface component reference too long")
+		}
+	}
+	if err := validateComponents(o); err != nil {
+		return err
+	}
+	ids := map[string]bool{}
+	for _, c := range o.Components {
+		ids[c.ID()] = true
+	}
+	for _, itf := range o.Interfaces {
+		if itf.Component != "" && !ids[itf.Component] {
+			return fmt.Errorf("interface %q references an unknown component", itf.Name)
 		}
 	}
 	return nil
@@ -183,6 +206,11 @@ type View struct {
 	AddressHolder string               // device holding the observation's address actively, if any
 	HostnameMatch []string             // devices whose current hostname equals the observation's
 	Devices       map[string]Candidate // every device referenced above
+	// MemberOwners maps a scoped serial to the devices holding it as an
+	// active stack member (B0-3).
+	MemberOwners map[ComponentKey][]string
+	// StackMembers lists each referenced device's active member serials.
+	StackMembers map[string][]string
 }
 
 // Action is the resolver outcome.
@@ -263,6 +291,26 @@ func Resolve(o Observation, view View) Decision {
 		matchedIDs = append(matchedIDs, id)
 	}
 	sort.Strings(matchedIDs)
+	// B0-3: devices holding the observation's chassis serial or one of its
+	// stack member serials as an active stack member.
+	memberOwners := map[string]bool{}
+	for _, key := range o.MemberKeys() {
+		for _, id := range view.MemberOwners[key] {
+			memberOwners[id] = true
+		}
+	}
+	candidates := map[string]bool{}
+	for _, id := range matchedIDs {
+		candidates[id] = true
+	}
+	for id := range memberOwners {
+		candidates[id] = true
+	}
+	var candidateIDs []string
+	for id := range candidates {
+		candidateIDs = append(candidateIDs, id)
+	}
+	sort.Strings(candidateIDs)
 
 	if vendor := o.ResolveVendor(); vendor.Conflict && UsableSerial(o.Serial) {
 		// sysObjectID and vendor text name different vendors: the serial has
@@ -275,30 +323,49 @@ func Resolve(o Observation, view View) Decision {
 		d := review(ConflictMultipleStrong, "strong evidence matches multiple devices", matchedIDs...)
 		d.MarkConflict = matchedIDs
 		return d
-	case len(matchedIDs) == 1:
-		device := view.Devices[matchedIDs[0]]
+	case len(candidateIDs) > 1:
+		d := review(ConflictStackMember, "stack member serials belong to several devices", candidateIDs...)
+		d.MarkConflict = candidateIDs
+		return d
+	case len(candidateIDs) == 1:
+		device := view.Devices[candidateIDs[0]]
 		if device.IdentityState == "conflict" {
 			return review(ConflictDeviceInConflict, "matched device has an unresolved identity conflict", device.DeviceID)
+		}
+		stack := stackContinuity(o, view, device.DeviceID)
+		if len(matchedIDs) == 0 {
+			// Matched only through stack membership.
+			if !o.IsStack() {
+				return review(ConflictStackMember, "a standalone device reports the serial of another device's stack member", device.DeviceID)
+			}
+			if !stack {
+				return review(ConflictStackContinuity, "stack members overlap a known stack but continuity is not proven", device.DeviceID)
+			}
 		}
 		for _, held := range device.StrongKeys {
 			for _, seen := range keys {
 				// Same kind, different value or different vendor scope: e.g.
 				// chassis unchanged but serial changed (supervisor swap, stack
-				// switchover, replacement, misreport). Never auto-inherit.
-				if held.Kind == seen.Kind && (held.Value != seen.Value || held.Scope != seen.Scope) {
+				// switchover, replacement, misreport). Never auto-inherit,
+				// except a stack switchover whose continuity is proven by its
+				// members (B0-3).
+				if held.Kind == seen.Kind && (held.Value != seen.Value || held.Scope != seen.Scope) && !stack {
 					d := review(ConflictSameKind, "conflicting strong evidence of the same kind", device.DeviceID)
 					d.MarkConflict = []string{device.DeviceID}
 					return d
 				}
 			}
 		}
-		if device.SysObjectID != "" && o.SysObjectID != "" && device.SysObjectID != o.SysObjectID {
+		if device.SysObjectID != "" && o.SysObjectID != "" && device.SysObjectID != o.SysObjectID && !stack {
 			d := review(ConflictModelMismatch, "strong evidence matches a device of a different model", device.DeviceID)
 			d.MarkConflict = []string{device.DeviceID}
 			return d
 		}
 		decision := Decision{Action: ActionAttach, DeviceID: device.DeviceID, IdentityState: "verified",
 			Reason: "matched by strong evidence", Continuity: "strong"}
+		if stack && (len(matchedIDs) == 0 || stackChanged(o, device)) {
+			decision.Reason, decision.Continuity = "stack continuity proven by its members", "stack"
+		}
 		if view.AddressHolder != "" && view.AddressHolder != device.DeviceID {
 			decision.ReleaseFrom = view.AddressHolder
 			decision.Reason = "matched by strong evidence; management address moved from another device"

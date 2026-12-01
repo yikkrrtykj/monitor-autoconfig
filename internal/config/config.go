@@ -12,8 +12,10 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -86,6 +88,26 @@ type Config struct {
 	// AuditMaxRows / AuditMaxAge bound audit retention (anchored pruning).
 	AuditMaxRows int64    `json:"audit_max_rows"`
 	AuditMaxAge  Duration `json:"audit_max_age"`
+
+	// B0-2 WAL maintenance (DATA-MODEL "WAL 维护").
+	WALCheckpointInterval Duration `json:"wal_checkpoint_interval"`
+	WALTruncateBytes      int64    `json:"wal_truncate_bytes"`
+	WALHardLimitBytes     int64    `json:"wal_hard_limit_bytes"`
+	WALMaxBackoff         Duration `json:"wal_max_backoff"`
+	WALBlockedWarn        Duration `json:"wal_blocked_warn"`
+	WALJournalSizeLimit   int64    `json:"wal_journal_size_limit"`
+
+	// B0-4 Prometheus query base (COLLECTION-CONTRACT "Prometheus 查询").
+	// Empty PrometheusURL disables metric queries. The URL must name a
+	// loopback address: Prometheus is never reachable from the venue LAN.
+	PrometheusURL               string   `json:"prometheus_url"`
+	PrometheusTimeout           Duration `json:"prometheus_timeout"`
+	PrometheusMaxConcurrency    int      `json:"prometheus_max_concurrency"`
+	PrometheusMaxResponseBytes  int64    `json:"prometheus_max_response_bytes"`
+	MetricsCacheTTL             Duration `json:"metrics_cache_ttl"`
+	MetricsCacheMaxBytes        int64    `json:"metrics_cache_max_bytes"`
+	PrometheusTargetLabel       string   `json:"prometheus_target_label"`
+	PrometheusInterfaceIdxLabel string   `json:"prometheus_ifindex_label"`
 }
 
 // Default returns the defaults used for any field the file omits.
@@ -112,6 +134,21 @@ func Default() Config {
 		BackupMaxBytes:          256 << 20,
 		AuditMaxRows:            1_000_000,
 		AuditMaxAge:             Duration(400 * 24 * time.Hour),
+
+		WALCheckpointInterval: Duration(10 * time.Second),
+		WALTruncateBytes:      64 << 20,
+		WALHardLimitBytes:     1 << 30,
+		WALMaxBackoff:         Duration(5 * time.Minute),
+		WALBlockedWarn:        Duration(time.Minute),
+		WALJournalSizeLimit:   64 << 20,
+
+		PrometheusTimeout:           Duration(2 * time.Second),
+		PrometheusMaxConcurrency:    4,
+		PrometheusMaxResponseBytes:  8 << 20,
+		MetricsCacheTTL:             Duration(15 * time.Second),
+		MetricsCacheMaxBytes:        32 << 20,
+		PrometheusTargetLabel:       "instance",
+		PrometheusInterfaceIdxLabel: "ifIndex",
 	}
 }
 
@@ -178,7 +215,8 @@ func (c Config) Validate() error {
 		"kiosk_max_ttl": c.KioskMaxTTL, "kiosk_session_ttl": c.KioskSessionTTL, "login_lockout": c.LoginLockout,
 		"source_max_age": c.SourceMaxAge, "snapshot_ttl": c.SnapshotTTL,
 		"snapshot_refresh_interval": c.SnapshotRefreshInterval, "login_client_refill": c.LoginClientRefill,
-		"audit_max_age": c.AuditMaxAge,
+		"audit_max_age": c.AuditMaxAge, "wal_checkpoint_interval": c.WALCheckpointInterval, "wal_max_backoff": c.WALMaxBackoff,
+		"wal_blocked_warn": c.WALBlockedWarn, "prometheus_timeout": c.PrometheusTimeout, "metrics_cache_ttl": c.MetricsCacheTTL,
 	}
 	for name, value := range positive {
 		if value <= 0 {
@@ -225,6 +263,30 @@ func (c Config) Validate() error {
 			problems = append(problems, "the active backup key cannot be revoked")
 		}
 	}
+	if c.WALCheckpointInterval.D() < 100*time.Millisecond || c.WALCheckpointInterval.D() > 10*time.Minute || c.WALMaxBackoff < c.WALCheckpointInterval {
+		problems = append(problems, "wal_checkpoint_interval must be 100ms..10m and wal_max_backoff at least that")
+	}
+	if c.WALTruncateBytes < 1<<20 || c.WALHardLimitBytes < c.WALTruncateBytes || c.WALJournalSizeLimit < 1<<20 {
+		problems = append(problems, "wal_truncate_bytes and wal_journal_size_limit must be at least 1 MiB and wal_hard_limit_bytes at least wal_truncate_bytes")
+	}
+	if c.PrometheusURL != "" {
+		if u, err := url.Parse(c.PrometheusURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			problems = append(problems, "prometheus_url must be http(s)://host:port[/path] without credentials or query")
+		} else if addr, err := netip.ParseAddr(u.Hostname()); err != nil || !addr.IsLoopback() {
+			problems = append(problems, "prometheus_url must name a loopback IP address (Prometheus is never exposed to the venue LAN)")
+		}
+	}
+	if c.PrometheusTimeout.D() > 30*time.Second || c.PrometheusMaxConcurrency < 1 || c.PrometheusMaxConcurrency > 64 {
+		problems = append(problems, "prometheus_timeout must be <= 30s and prometheus_max_concurrency 1..64")
+	}
+	if c.PrometheusMaxResponseBytes < 64<<10 || c.PrometheusMaxResponseBytes > 256<<20 || c.MetricsCacheMaxBytes < 0 || c.MetricsCacheMaxBytes > 1<<30 {
+		problems = append(problems, "prometheus_max_response_bytes must be 64 KiB..256 MiB and metrics_cache_max_bytes 0..1 GiB")
+	}
+	for name, label := range map[string]string{"prometheus_target_label": c.PrometheusTargetLabel, "prometheus_ifindex_label": c.PrometheusInterfaceIdxLabel} {
+		if !labelName.MatchString(label) {
+			problems = append(problems, name+" must be a Prometheus label name")
+		}
+	}
 	if len(problems) > 0 {
 		return errors.New("invalid config: " + strings.Join(problems, "; "))
 	}
@@ -254,3 +316,5 @@ func validKeyID(kid string) bool {
 	}
 	return true
 }
+
+var labelName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,63}$`)

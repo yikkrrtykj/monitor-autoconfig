@@ -58,22 +58,28 @@ func entryHash(prev string, e AuditEntry, detailJSON string) string {
 // appendAudit inserts an entry inside tx, chaining it to the previous one.
 // The append-only triggers in the schema reject UPDATE and DELETE.
 func appendAudit(ctx context.Context, tx *sql.Tx, now time.Time, actor, ws, action, object, result string, detail map[string]any) error {
+	_, err := appendAuditSeq(ctx, tx, now, actor, ws, action, object, result, detail)
+	return err
+}
+
+// appendAuditSeq is appendAudit returning the new entry's sequence number.
+func appendAuditSeq(ctx context.Context, tx *sql.Tx, now time.Time, actor, ws, action, object, result string, detail map[string]any) (int64, error) {
 	switch result {
 	case "success", "denied", "failure":
 	default:
-		return fmt.Errorf("invalid audit result %q", result)
+		return 0, fmt.Errorf("invalid audit result %q", result)
 	}
 	if detail == nil {
 		detail = map[string]any{}
 	}
 	raw, err := json.Marshal(sanitize(detail))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	prev := GenesisHash
 	err = tx.QueryRowContext(ctx, `SELECT entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1`).Scan(&prev)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
+		return 0, err
 	}
 	e := AuditEntry{At: timefmt.Format(now), Actor: actor, Workspace: ws, Action: action, Object: object, Result: result}
 	hash := entryHash(prev, e, string(raw))
@@ -81,9 +87,10 @@ func appendAudit(ctx context.Context, tx *sql.Tx, now time.Time, actor, ws, acti
 	if ws != "" {
 		wsValue = ws
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO audit_log (at, actor, workspace_id, action, object, result, detail, prev_hash, entry_hash)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, e.At, actor, wsValue, action, object, result, string(raw), prev, hash)
-	return err
+	var seq int64
+	err = tx.QueryRowContext(ctx, `INSERT INTO audit_log (at, actor, workspace_id, action, object, result, detail, prev_hash, entry_hash)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq`, e.At, actor, wsValue, action, object, result, string(raw), prev, hash).Scan(&seq)
+	return seq, err
 }
 
 // Audit appends an entry in its own write transaction.
