@@ -120,6 +120,15 @@ func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observa
 		result.Decision = decision
 		now := ts(obs.ObservedAt)
 		deviceID := decision.DeviceID
+		// R-09: watermark of the observed address. If another device holds
+		// the address and was seen there after this observation, the
+		// observation is too old to move the address.
+		holder, holderSeen, err := addressHolder(ctx, tx, ws, obs.ManagementAddress)
+		if err != nil {
+			return err
+		}
+		staleAddress := holder != "" && holder != deviceID && obs.ObservedAt.Before(holderSeen)
+		skipAddress := false
 		switch decision.Action {
 		case identity.ActionReview:
 			id, overflow, err := recordReview(ctx, tx, ws, "device", decision.ConflictType, decision.Reason, decision.Candidates,
@@ -128,15 +137,31 @@ func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observa
 				return err
 			}
 			result.ReviewID, result.ReviewOverflow, result.Disposition = id, overflow, DispositionIsolated
+			// The review always keeps the evidence; a device is marked
+			// conflict only if this observation is not older than its
+			// latest accepted observation (R-09).
+			var marked, lateMarks []string
 			for _, conflicted := range decision.MarkConflict {
+				seen, err := deviceLastSeen(ctx, tx, ws, conflicted)
+				if err != nil {
+					return err
+				}
+				if obs.ObservedAt.Before(seen) {
+					lateMarks = append(lateMarks, conflicted)
+					continue
+				}
 				if _, err := tx.ExecContext(ctx, `UPDATE devices SET identity_state='conflict', updated_at=? WHERE workspace_id=? AND id=? AND identity_state <> 'conflict'`,
 					ts(received), ws, conflicted); err != nil {
 					return err
 				}
+				marked = append(marked, conflicted)
 			}
-			if err := appendEvent(ctx, tx, ws, ts(received), "identity_review", id, map[string]any{
-				"reason": decision.Reason, "conflict_type": decision.ConflictType, "candidates": decision.Candidates,
-				"mark_conflict": decision.MarkConflict}); err != nil {
+			detail := map[string]any{"reason": decision.Reason, "conflict_type": decision.ConflictType, "candidates": decision.Candidates,
+				"mark_conflict": marked}
+			if len(lateMarks) > 0 {
+				detail["late_not_marked"] = lateMarks
+			}
+			if err := appendEvent(ctx, tx, ws, ts(received), "identity_review", id, detail); err != nil {
 				return err
 			}
 			seq, err := logObservation(ctx, tx, ws, obs, received, "", id, DispositionIsolated, continuityNone)
@@ -162,13 +187,25 @@ func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observa
 				return err
 			}
 			result.Disposition = DispositionCreated
+			if staleAddress {
+				// A genuinely new identity, but the address was confirmed
+				// by another device after this observation: the device is
+				// created without taking the address (R-09).
+				skipAddress = true
+				if err := appendEvent(ctx, tx, ws, now, "late_address_not_applied", deviceID, map[string]any{
+					"address": obs.ManagementAddress, "holder": holder}); err != nil {
+					return err
+				}
+			}
 		case identity.ActionAttach, identity.ActionRefresh:
 			var lastSeen sql.NullString
 			if err := tx.QueryRowContext(ctx, `SELECT last_seen_at FROM devices WHERE workspace_id=? AND id=?`, ws, deviceID).Scan(&lastSeen); err != nil {
 				return err
 			}
-			if lastSeen.Valid && obs.ObservedAt.Before(parseTS(lastSeen.String)) {
-				// A late observation is kept but never rolls state back.
+			if (lastSeen.Valid && obs.ObservedAt.Before(parseTS(lastSeen.String))) || staleAddress {
+				// A late observation is kept but never rolls state back:
+				// neither the device's own state nor an address another
+				// device confirmed after it (R-09).
 				seq, err := logObservation(ctx, tx, ws, obs, received, deviceID, "", DispositionLate, decision.Continuity)
 				result.ObservationSeq, result.Disposition = seq, DispositionLate
 				return err
@@ -189,7 +226,7 @@ func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observa
 		default:
 			return fmt.Errorf("unknown identity action %q", decision.Action)
 		}
-		if decision.ReleaseFrom != "" {
+		if decision.ReleaseFrom != "" && !skipAddress {
 			closed, err := closeAddress(ctx, tx, ws, decision.ReleaseFrom, obs.ManagementAddress, now)
 			if err != nil {
 				return err
@@ -206,8 +243,10 @@ func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observa
 			if err := recordEvidence(ctx, tx, ws, deviceID, obs, now); err != nil {
 				return err
 			}
-			if err := recordAddress(ctx, tx, ws, deviceID, obs, now); err != nil {
-				return err
+			if !skipAddress {
+				if err := recordAddress(ctx, tx, ws, deviceID, obs, now); err != nil {
+					return err
+				}
 			}
 		}
 		// Stable ports are written only from a strong identity (attach) or
@@ -299,6 +338,35 @@ func updateLiveView(ctx context.Context, tx *sql.Tx, ws, deviceID string, obs id
 		ws, deviceID, seq, ts(obs.ObservedAt), ts(received), obs.Source, obs.BootEpoch, continuity,
 		boolInt(obs.CompleteInterfaces), interfacesJSON(obs.Interfaces))
 	return err
+}
+
+// addressHolder returns the device actively holding address and the time it
+// was last seen ("" if nobody holds it).
+func addressHolder(ctx context.Context, tx *sql.Tx, ws, address string) (string, time.Time, error) {
+	var holder string
+	var seen sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT a.device_id, d.last_seen_at FROM management_addresses a JOIN devices d
+		ON d.workspace_id=a.workspace_id AND d.id=a.device_id WHERE a.workspace_id=? AND a.address=? AND a.valid_to IS NULL`, ws, address).Scan(&holder, &seen)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", time.Time{}, nil
+	}
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	if !seen.Valid {
+		return holder, time.Time{}, nil
+	}
+	return holder, parseTS(seen.String), nil
+}
+
+// deviceLastSeen returns a device's latest accepted observation time.
+func deviceLastSeen(ctx context.Context, tx *sql.Tx, ws, id string) (time.Time, error) {
+	var seen sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT last_seen_at FROM devices WHERE workspace_id=? AND id=?`, ws, id).Scan(&seen)
+	if err != nil || !seen.Valid {
+		return time.Time{}, err
+	}
+	return parseTS(seen.String), nil
 }
 
 func requireWorkspace(ctx context.Context, tx *sql.Tx, ws string) error {
@@ -889,6 +957,20 @@ func (r *Repository) IngestLink(ctx context.Context, ws string, obs LinkObservat
 		stale, err := scanStrings(rows)
 		if err != nil {
 			return err
+		}
+		// R-09: a neighbour observation older than the newest state of a
+		// link it would replace is late: newer cabling is never undone.
+		if len(stale) > 0 {
+			var newest sql.NullString
+			if err := tx.QueryRowContext(ctx, `SELECT max(last_seen) FROM links WHERE workspace_id=? AND id IN (`+placeholders(len(stale))+`)`,
+				idArgs(ws, stale)...).Scan(&newest); err != nil {
+				return err
+			}
+			if newest.Valid && newest.String > now {
+				result.Reason = "late observation: a newer link state on these ports is kept"
+				return appendEvent(ctx, tx, ws, now, "link_observation_late", obs.LocalDeviceID, map[string]any{
+					"ports": []string{a, b}, "source": obs.Source, "newer_links": stale})
+			}
 		}
 		for _, id := range stale {
 			if _, err := tx.ExecContext(ctx, `UPDATE links SET state='expired', expires_at=? WHERE workspace_id=? AND id=?`, now, ws, id); err != nil {
