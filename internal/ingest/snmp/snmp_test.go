@@ -504,8 +504,8 @@ func TestConvertClaimsInterfacesOnlyFromCompleteSection(t *testing.T) {
 	now := time.Now()
 	for _, status := range []string{SectionTruncated, SectionTimeout, SectionError, SectionParseError, SectionComplete} {
 		r := Report{Started: now, Finished: now, SystemOK: true,
-			System:   System{SysObjectID: "1.3.6.1.4.1.9.1.65535", SysName: "edge", UptimeTicks: 100, IfNumber: 2},
-			Sections: map[string]Section{CapSystem: {Status: SectionComplete}, CapIfMIB: {Status: status, Rows: 2}},
+			System:     System{SysObjectID: "1.3.6.1.4.1.9.1.65535", SysName: "edge", UptimeTicks: 100, IfNumber: 2},
+			Sections:   map[string]Section{CapSystem: {Status: SectionComplete}, CapIfMIB: {Status: status, Rows: 2}},
 			Interfaces: []IfRow{{IfIndex: 1, Name: "GigabitEthernet1/0/1", Type: 6}, {IfIndex: 2, Name: "GigabitEthernet1/0/2", Type: 6}}}
 		conv := Convert("ws", "v2-snmp", TargetMeta{Address: "192.0.2.5", Kind: "switch", Role: "access"}, r, NewEpochTracker(10))
 		if got, want := conv.Envelope.Observation.CompleteInterfaces, status == SectionComplete; got != want {

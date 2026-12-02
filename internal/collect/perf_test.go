@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -536,12 +535,12 @@ func runScenario(t *testing.T, sc perfScenario, agents []*snmptest.Agent, tables
 	return res
 }
 
+// agentIndex returns the index of the agent serving target, or -1.
 func agentIndex(agents []*snmptest.Agent, target string) int {
-	i := sort.Search(len(agents), func(i int) bool { return false })
 	for j, a := range agents {
 		if a.Addr().IP.String() == target {
 			return j
 		}
 	}
-	return i
+	return -1
 }
