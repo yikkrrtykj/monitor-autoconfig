@@ -617,6 +617,35 @@ func TestFDBResourceBounds(t *testing.T) {
 	}
 }
 
+// Fairness: once a second Workspace holds entries, each may keep only an
+// equal share of the global bound; a Workspace over its share shrinks on
+// its next complete read, so a late Workspace is never starved.
+func TestFDBWorkspaceFairShare(t *testing.T) {
+	limits := FDBLimits{MaxDevices: 100, MaxPerDevice: 1000, MaxPerWorkspace: 1000, MaxEntries: 1000, MaxDevicesPerWork: 100}
+	c := NewFDBCache(limits, time.Hour)
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	table := func(dev, n int) []FDBEntry {
+		out := make([]FDBEntry, n)
+		for i := range out {
+			out[i] = FDBEntry{MAC: fmt.Sprintf("02:00:%02x:%02x:%02x:%02x", dev, i>>16, (i>>8)&0xff, i&0xff), IfIndex: 1}
+		}
+		return out
+	}
+	attr := func(d int) FDBAttribution {
+		return FDBAttribution{DeviceID: fmt.Sprint("d", d), Epoch: "e", Confirmed: true}
+	}
+	c.Update("ws-a", "192.0.2.1", attr(1), t0, table(1, 1000), true)
+	c.Update("ws-b", "192.0.2.2", attr(2), t0, table(2, 1000), true)
+	if st := c.Stats(); st.Workspaces["ws-a"] != 1000 || st.Workspaces["ws-b"] != 0 || st.Counters.TruncatedGlobal == 0 {
+		t.Fatalf("first round: %+v", st.Workspaces)
+	}
+	c.Update("ws-a", "192.0.2.1", attr(1), t0.Add(time.Minute), table(1, 1000), true)
+	c.Update("ws-b", "192.0.2.2", attr(2), t0.Add(time.Minute), table(2, 1000), true)
+	if st := c.Stats(); st.Workspaces["ws-a"] != 500 || st.Workspaces["ws-b"] != 500 || st.Entries != 1000 {
+		t.Fatalf("fair share not reached: %+v", st.Workspaces)
+	}
+}
+
 // Only a complete IF-MIB section can claim the full interface set, even
 // when the rows read so far happen to equal ifNumber (a walk cut right at
 // the end, or rows from a section that timed out).

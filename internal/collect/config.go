@@ -127,7 +127,38 @@ func ParseFile(r io.Reader, env Env) (Plan, error) {
 		plan.Workspaces = append(plan.Workspaces, ws)
 	}
 	sort.Slice(plan.Workspaces, func(i, j int) bool { return plan.Workspaces[i].ID < plan.Workspaces[j].ID })
+	if err := plan.Validate(); err != nil {
+		return Plan{}, err
+	}
 	return plan, nil
+}
+
+// Validate checks rules that span Workspaces. One collector reaches an
+// address as one network endpoint, so a target listed in several
+// Workspaces (duplicated configuration, different credentials or roles,
+// overlapping scopes) would be one physical device polled once per
+// Workspace with conflicting settings. B1 does not share polls across
+// Workspaces: such a plan is rejected as a whole (B1-R resources).
+// Errors name addresses and Workspaces only, never credentials.
+func (p Plan) Validate() error {
+	owner := map[netip.Addr]string{}
+	seenWS := map[string]bool{}
+	for _, w := range p.Workspaces {
+		if w.ID == "" || seenWS[w.ID] {
+			return errors.New("workspace_id missing or repeated")
+		}
+		seenWS[w.ID] = true
+		for _, t := range w.Targets {
+			if prev, ok := owner[t.Address]; ok {
+				if prev == w.ID {
+					return fmt.Errorf("workspace %s: target %s is listed twice", w.ID, t.Address)
+				}
+				return fmt.Errorf("target %s is configured in Workspaces %s and %s; a target is polled for one Workspace only", t.Address, prev, w.ID)
+			}
+			owner[t.Address] = w.ID
+		}
+	}
+	return nil
 }
 
 func resolveCredential(name string, ref CredentialRef, env Env) (snmp.Credentials, error) {

@@ -265,7 +265,14 @@ func TestWorkspaceLifecycleAndTargetRemoval(t *testing.T) {
 	r := setup(t)
 	testutil.Workspace(t, r.store, "ws-b")
 	plan := r.plan(150 * time.Millisecond)
-	planB := Workspace{ID: "ws-b", Targets: []Target{target(r.access, "access", 150*time.Millisecond)}}
+	// ws-b has its own switch (same fixture, so the same MACs) at another
+	// address: one target is never polled for two Workspaces.
+	other, err := snmptest.Listen("127.0.0.4:0", community, loadFixture(t, "synthetic-cisco-access.snmprec"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	planB := Workspace{ID: "ws-b", Targets: []Target{target(other, "access", 150*time.Millisecond)}}
 	plan.Workspaces = append(plan.Workspaces, planB)
 	if err := r.engine.Apply(context.Background(), plan); err != nil {
 		t.Fatal(err)

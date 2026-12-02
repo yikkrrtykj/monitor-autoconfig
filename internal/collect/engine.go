@@ -56,7 +56,7 @@ type Deps struct {
 	// low-write refresh path instead of a full intake observation (B1-R03).
 	// Any change (boot epoch, interfaces, identity, components, quality),
 	// any refused refresh and the end of this interval submit the full
-	// observation. Default 1h.
+	// observation. Default 15m (unchanged from B1).
 	UnchangedRefresh time.Duration
 }
 
@@ -119,7 +119,7 @@ func NewEngine(d Deps) *Engine {
 		d.SubmitTimeout = 10 * time.Second
 	}
 	if d.UnchangedRefresh <= 0 {
-		d.UnchangedRefresh = time.Hour
+		d.UnchangedRefresh = 15 * time.Minute
 	}
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
@@ -144,6 +144,9 @@ func (e *Engine) count(m map[string]int64, k string, n int64) {
 // plan can publish again. Any error keeps the previous plan entirely and
 // is reported in Status (no part-old, part-new plan).
 func (e *Engine) Apply(ctx context.Context, plan Plan) error {
+	if err := plan.Validate(); err != nil {
+		return e.planFailed(fmt.Errorf("plan rejected: %w", err))
+	}
 	want := map[string]Workspace{}
 	tasks := map[string][]sched.Task{}
 	for _, w := range plan.Workspaces {

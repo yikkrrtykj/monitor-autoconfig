@@ -15,6 +15,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect/sched"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/snmp"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/testutil"
 )
 
 // promptPeriod returns a period of at least ten minutes whose stagger for
@@ -342,5 +343,53 @@ func TestCredentialDigestIsNeverExposed(t *testing.T) {
 		if strings.Contains(out, digest) || strings.Contains(out, community) {
 			t.Fatalf("credential material exposed: %s", out)
 		}
+	}
+}
+
+// One physical target is polled for one Workspace only: duplicated
+// configuration, different credentials or roles and overlapping scopes in
+// two Workspaces reject the whole plan, at parse time and at Apply.
+func TestTargetInSeveralWorkspacesIsRejected(t *testing.T) {
+	env := OSEnv()
+	env.Getenv = func(k string) string {
+		return map[string]string{"C_A": "ws-a-secret", "C_B": "ws-b-secret"}[k]
+	}
+	ws := func(id, cidr, cred, role, addr string) string {
+		return `{"workspace_id":"` + id + `","allowed_cidrs":["` + cidr + `"],"credentials":{"c":{"version":"2c","community_env":"` + cred + `"}},
+		  "targets":[{"address":"` + addr + `","kind":"switch","role":"` + role + `","credential":"c","capabilities":["ifmib"]}]}`
+	}
+	cases := map[string]string{
+		"duplicate configuration": ws("ws-a", "192.0.2.0/24", "C_A", "core", "192.0.2.10") + "," + ws("ws-b", "192.0.2.0/24", "C_A", "core", "192.0.2.10"),
+		"different credentials":   ws("ws-a", "192.0.2.0/24", "C_A", "core", "192.0.2.10") + "," + ws("ws-b", "192.0.2.0/24", "C_B", "core", "192.0.2.10"),
+		"different roles":         ws("ws-a", "192.0.2.0/24", "C_A", "core", "192.0.2.10") + "," + ws("ws-b", "192.0.2.0/24", "C_A", "access", "192.0.2.10"),
+		"overlapping scopes":      ws("ws-a", "192.0.2.0/24", "C_A", "core", "192.0.2.10") + "," + ws("ws-b", "192.0.2.8/29", "C_B", "core", "192.0.2.10"),
+	}
+	for name, body := range cases {
+		_, err := ParseFile(strings.NewReader(`{"workspaces":[`+body+`]}`), env)
+		if err == nil || !strings.Contains(err.Error(), "polled for one Workspace only") {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if strings.Contains(err.Error(), "secret") {
+			t.Fatalf("%s: error leaks a credential: %v", name, err)
+		}
+	}
+	// Disjoint targets in two Workspaces are fine.
+	if _, err := ParseFile(strings.NewReader(`{"workspaces":[`+ws("ws-a", "192.0.2.0/24", "C_A", "core", "192.0.2.10")+","+
+		ws("ws-b", "192.0.2.0/24", "C_B", "core", "192.0.2.11")+`]}`), env); err != nil {
+		t.Fatal(err)
+	}
+	// Apply rejects the same plan and keeps the previous one.
+	r := setup(t)
+	testutil.Workspace(t, r.store, "ws-b")
+	if err := r.engine.Apply(context.Background(), r.plan(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	both := r.plan(time.Hour)
+	both.Workspaces = append(both.Workspaces, Workspace{ID: "ws-b", Targets: []Target{target(r.access, "access", time.Hour)}})
+	if err := r.engine.Apply(context.Background(), both); err == nil {
+		t.Fatal("plan with one target in two Workspaces applied")
+	}
+	if st := r.engine.Status(); st.Plan.State != "previous_kept" || len(st.Workspaces) != 1 || st.Scheduler.Workspaces["ws-b"].Tasks != 0 {
+		t.Fatalf("rejected plan changed the runtime: %+v", st.Plan)
 	}
 }

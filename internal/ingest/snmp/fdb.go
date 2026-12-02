@@ -51,9 +51,11 @@ type FDBLimits struct {
 	MaxDevicesPerWork int `json:"max_devices_per_workspace"`
 }
 
-// DefaultFDBLimits: at most 500 000 entries in all (about 100 MB at the
-// measured ~200 B per entry), 250 000 per Workspace and 50 000 per device,
-// so the 2 000 × 50 000 per-device product is never a resource target.
+// DefaultFDBLimits: at most 500 000 entries in all (about 230 MB at the
+// measured ~470 B per entry with the MAC index), 250 000 per Workspace
+// (lowered to an equal share of the global bound when several Workspaces
+// hold entries) and 50 000 per device, so the 2 000 × 50 000 per-device
+// product is never a resource target.
 func DefaultFDBLimits() FDBLimits {
 	return FDBLimits{MaxDevices: 4000, MaxPerDevice: 50000, MaxPerWorkspace: 250000, MaxEntries: 500000, MaxDevicesPerWork: 2000}
 }
@@ -189,6 +191,19 @@ func (c *FDBCache) dropDevice(key string, d *fdbDevice) {
 	delete(c.devs, key)
 }
 
+// workspaceShare is the most entries a Workspace may hold: the
+// per-Workspace bound, lowered to an equal share of the global bound among
+// the Workspaces holding devices (fairness: a Workspace over its share
+// shrinks to it on its next complete read, so the global bound cannot
+// starve a Workspace that arrives later).
+func (c *FDBCache) workspaceShare(ws string) int {
+	seen := map[string]bool{ws: true}
+	for _, d := range c.devs {
+		seen[d.ws] = true
+	}
+	return min(c.limits.MaxPerWorkspace, c.limits.MaxEntries/len(seen))
+}
+
 func (c *FDBCache) wsDevices(ws string) int {
 	n := 0
 	for _, d := range c.devs {
@@ -233,6 +248,7 @@ func (c *FDBCache) Update(ws, address string, attr FDBAttribution, readAt time.T
 		d.truncated = false
 	}
 	d.attr, d.readAt = attr, readAt
+	wsCap := c.workspaceShare(ws)
 	for _, e := range entries {
 		mac := identity.NormalizeMAC(e.MAC)
 		if mac == "" {
@@ -251,7 +267,7 @@ func (c *FDBCache) Update(ws, address string, attr FDBAttribution, readAt time.T
 		switch {
 		case len(d.entries) >= c.limits.MaxPerDevice:
 			c.stats.TruncatedDevice++
-		case c.perWS[ws] >= c.limits.MaxPerWorkspace:
+		case c.perWS[ws] >= wsCap:
 			c.stats.TruncatedWorkspace++
 		case c.total >= c.limits.MaxEntries:
 			c.stats.TruncatedGlobal++

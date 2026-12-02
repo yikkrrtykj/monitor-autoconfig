@@ -264,21 +264,36 @@ type perfResult struct {
 	Throttled       int64            `json:"throttled"`
 	Submissions     int64            `json:"intake_submissions"`
 	Suppressed      int64            `json:"intake_unchanged_suppressed"`
-	SubmitPerSecond float64          `json:"intake_per_s"`
-	Dispositions    map[string]int64 `json:"intake_dispositions"`
-	Verdicts        map[string]int64 `json:"boot_epoch_verdicts"`
-	HealthyFresh    string           `json:"healthy_fresh"`
-	WALGrowthBytes  int64            `json:"wal_growth_bytes"`
-	DBGrowthBytes   int64            `json:"db_growth_bytes"`
-	PromTimeoutMs   int64            `json:"prometheus_timeout_ms,omitempty"`
-	CancelDrainMs   int64            `json:"cancel_drain_ms,omitempty"`
-	Failed          string           `json:"failed,omitempty"`
+	// B1-R03 write cost: low-write refreshes, refused refreshes, committed
+	// write transactions, observation rows added, WAL bytes per accepted
+	// poll and the oldest live time of a healthy device at the end.
+	Refreshed    int64   `json:"observations_refreshed"`
+	RefreshStale int64   `json:"refresh_stale"`
+	WriteCommits int64   `json:"write_commits"`
+	ObsRowsAdded int64   `json:"observation_rows_added"`
+	WALPerPollB  float64 `json:"wal_bytes_per_accepted_poll"`
+	LiveAgeMaxS  float64 `json:"live_age_max_s"`
+	DupRejected  bool    `json:"duplicate_plan_rejected,omitempty"`
+	// WriteBytes is the process's write(2) byte count (/proc/self/io
+	// wchar: SQLite WAL and database writes plus SNMP requests on
+	// connected sockets), independent of WAL checkpoints.
+	WriteBytes        int64            `json:"process_write_bytes"`
+	WriteBytesPerPoll float64          `json:"write_bytes_per_accepted_poll"`
+	SubmitPerSecond   float64          `json:"intake_per_s"`
+	Dispositions      map[string]int64 `json:"intake_dispositions"`
+	Verdicts          map[string]int64 `json:"boot_epoch_verdicts"`
+	HealthyFresh      string           `json:"healthy_fresh"`
+	WALGrowthBytes    int64            `json:"wal_growth_bytes"`
+	DBGrowthBytes     int64            `json:"db_growth_bytes"`
+	PromTimeoutMs     int64            `json:"prometheus_timeout_ms,omitempty"`
+	CancelDrainMs     int64            `json:"cancel_drain_ms,omitempty"`
+	Failed            string           `json:"failed,omitempty"`
 }
 
 func (r perfResult) line() string {
-	return fmt.Sprintf("%-22s n=%-4d ws=%d cpu=%5.1f%% rss=%6.1fMB heap=%6.1fMB gor=%d/%d inflight=%d queue=%d runs=%d (%.1f/s) p95=%dms p99=%dms delay99=%dms drop=%d skip=%d thr=%d intake=%d supp=%d healthy=%s wal=%dB status=%v %s",
+	return fmt.Sprintf("%-22s n=%-4d ws=%d cpu=%5.1f%% rss=%6.1fMB heap=%6.1fMB gor=%d/%d inflight=%d queue=%d runs=%d (%.1f/s) p95=%dms p99=%dms delay99=%dms drop=%d skip=%d thr=%d intake=%d supp=%d refresh=%d stale=%d commits=%d rows=%d wal/poll=%.0fB wr/poll=%.0fB live_age=%.1fs healthy=%s wal=%dB status=%v %s",
 		r.Scenario, r.Targets, r.Workspaces, r.CPUPercent, r.RSSPeakMB, r.HeapInuseMB, r.GoroutinesPeak, r.GoroutinesAfter, r.PeakInFlight, r.PeakQueue,
-		r.Runs, r.RunsPerSecond, r.InventoryP95ms, r.InventoryP99ms, r.DelayP99ms, r.Dropped, r.SkippedOverlap, r.Throttled, r.Submissions, r.Suppressed, r.HealthyFresh,
+		r.Runs, r.RunsPerSecond, r.InventoryP95ms, r.InventoryP99ms, r.DelayP99ms, r.Dropped, r.SkippedOverlap, r.Throttled, r.Submissions, r.Suppressed, r.Refreshed, r.RefreshStale, r.WriteCommits, r.ObsRowsAdded, r.WALPerPollB, r.WriteBytesPerPoll, r.LiveAgeMaxS, r.HealthyFresh,
 		r.WALGrowthBytes, r.ByStatus, r.Failed)
 }
 
@@ -298,6 +313,20 @@ func rssKB() int64 {
 	for sc.Scan() {
 		if v, ok := strings.CutPrefix(sc.Text(), "VmRSS:"); ok {
 			n, _ := strconv.ParseInt(strings.Fields(v)[0], 10, 64)
+			return n
+		}
+	}
+	return 0
+}
+
+func wchar() int64 {
+	raw, err := os.ReadFile("/proc/self/io")
+	if err != nil {
+		return 0
+	}
+	for _, l := range strings.Split(string(raw), "\n") {
+		if v, ok := strings.CutPrefix(l, "wchar: "); ok {
+			n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 			return n
 		}
 	}
@@ -376,12 +405,30 @@ func runScenario(t *testing.T, sc perfScenario, agents []*snmptest.Agent, tables
 	baseG := runtime.NumGoroutine()
 	res.GoroutinesBase = baseG
 	walBefore, dbBefore := fileSize(dbPath+"-wal"), fileSize(dbPath)
+	commits0, _ := store.WriteCounts()
+	wchar0 := wchar()
 	cpu0, wall0 := cpuTime(), time.Now()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	e, s := perfEngine(t, store)
 	s.Start()
+	if sc.duplicate {
+		// One physical target in two Workspaces is rejected as a whole
+		// (no multiplied polling); each target then goes to one Workspace.
+		res.DupRejected = e.Apply(ctx, plan) != nil
+		if !res.DupRejected {
+			res.Failed = "plan with duplicated targets applied"
+		}
+		dedup := make([]Workspace, len(plan.Workspaces))
+		for w := range dedup {
+			dedup[w].ID = plan.Workspaces[w].ID
+		}
+		for i, tg := range plan.Workspaces[0].Targets {
+			dedup[i%len(dedup)].Targets = append(dedup[i%len(dedup)].Targets, tg)
+		}
+		plan.Workspaces = dedup
+	}
 	if err := e.Apply(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
@@ -479,6 +526,17 @@ func runScenario(t *testing.T, sc perfScenario, agents []*snmptest.Agent, tables
 		res.Submissions += v
 	}
 	res.Suppressed = st.Counters["intake_unchanged_suppressed"]
+	res.Refreshed = st.Counters["observations_refreshed"]
+	for _, v := range st.RefreshStale {
+		res.RefreshStale += v
+	}
+	var oldest string
+	if err := store.Reader().QueryRow(`SELECT ifnull(min(ifnull(last_success_at, observed_at)), '') FROM device_live_view`).Scan(&oldest); err == nil && oldest != "" {
+		if at, err := time.Parse(time.RFC3339Nano, oldest); err == nil {
+			res.LiveAgeMaxS = time.Since(at).Seconds()
+		}
+	}
+	_ = store.Reader().QueryRow(`SELECT count(*) FROM device_observations`).Scan(&res.ObsRowsAdded)
 	// Healthy targets must stay fresh whatever the unhealthy ones do.
 	if sc.cancelAt == 0 {
 		healthy, fresh := 0, 0
@@ -515,6 +573,13 @@ func runScenario(t *testing.T, sc perfScenario, agents []*snmptest.Agent, tables
 	res.GoroutinesPeak = peakG
 	res.WALGrowthBytes = fileSize(dbPath+"-wal") - walBefore
 	res.DBGrowthBytes = fileSize(dbPath) - dbBefore
+	commits1, _ := store.WriteCounts()
+	res.WriteCommits = commits1 - commits0
+	res.WriteBytes = wchar() - wchar0
+	if accepted := res.Submissions + res.Refreshed; accepted > 0 {
+		res.WALPerPollB = float64(res.WALGrowthBytes) / float64(accepted)
+		res.WriteBytesPerPoll = float64(res.WriteBytes) / float64(accepted)
+	}
 	// Goroutines must return to the baseline (agents keep theirs).
 	for i := 0; i < 50 && runtime.NumGoroutine() > baseG+2; i++ {
 		time.Sleep(20 * time.Millisecond)
