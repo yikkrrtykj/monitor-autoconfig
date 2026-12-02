@@ -88,6 +88,13 @@ def cisco_stack(out):
         (1000, 3, 1, 1, "Switch 1", "SYN0000A001", "SYN-STACK-48"),
         (2000, 3, 1, 2, "Switch 2", "SYN0000A002", "SYN-STACK-48"),
         (1001, 9, 1000, 1, "Switch 1 - Network Module", "SYN0000M001", "SYN-NM-4G"),
+        # Ports (class 10): Gi1/0/1-2 on the network module, Gi1/0/3 on
+        # switch 1, Gi2/0/1-2 on switch 2.
+        (1101, 10, 1001, 1, "GigabitEthernet1/0/1", "", ""),
+        (1102, 10, 1001, 2, "GigabitEthernet1/0/2", "", ""),
+        (1103, 10, 1000, 3, "GigabitEthernet1/0/3", "", ""),
+        (2101, 10, 2000, 1, "GigabitEthernet2/0/1", "", ""),
+        (2102, 10, 2000, 2, "GigabitEthernet2/0/2", "", ""),
     ]:
         rows += [
             ("%s.2.%d" % (ent, idx), "4", name),
@@ -98,6 +105,10 @@ def cisco_stack(out):
             ("%s.11.%d" % (ent, idx), "4", serial),
             ("%s.13.%d" % (ent, idx), "4", model),
         ]
+    # entAliasMappingIdentifier: port entity -> ifIndex (B1-R05). The
+    # logical interfaces (Po1, Vl40) have no port entity.
+    for phys, ifindex in [(1101, 10101), (1102, 10102), (1103, 10103), (2101, 20101), (2102, 20102)]:
+        rows.append(("1.3.6.1.2.1.47.1.3.2.1.2.%d.0" % phys, "6", "1.3.6.1.2.1.2.2.1.1.%d" % ifindex))
     # StackWise: indexed by entPhysicalIndex; 1 master, 4 standby.
     csw = "1.3.6.1.4.1.9.9.500"
     rows.append((csw + ".1.1.3.0", "2", "1"))

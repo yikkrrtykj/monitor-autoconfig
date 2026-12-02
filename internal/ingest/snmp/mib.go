@@ -21,17 +21,21 @@ var (
 	oidIfAlias       = mustOID("1.3.6.1.2.1.31.1.1.1.18")
 
 	// LAG evidence (V1 if_stack module, lag_ownership.py).
-	oidIfStackStatus         = mustOID("1.3.6.1.2.1.31.1.2.1.3")          // index higher.lower
-	oidDot3adAttachedAggID   = mustOID("1.2.840.10006.300.43.1.2.1.1.13") // index port ifIndex
-	oidPagpGroupIfIndex      = mustOID("1.3.6.1.4.1.9.9.98.1.1.1.1.8")    // index port ifIndex
-	oidEntLastChangeTime     = mustOID("1.3.6.1.2.1.47.1.4.1.0")
-	oidEntPhysicalDescr      = mustOID("1.3.6.1.2.1.47.1.1.1.1.2")
-	oidEntPhysicalContained  = mustOID("1.3.6.1.2.1.47.1.1.1.1.4")
-	oidEntPhysicalClass      = mustOID("1.3.6.1.2.1.47.1.1.1.1.5")
-	oidEntPhysicalRelPos     = mustOID("1.3.6.1.2.1.47.1.1.1.1.6")
-	oidEntPhysicalName       = mustOID("1.3.6.1.2.1.47.1.1.1.1.7")
-	oidEntPhysicalSerial     = mustOID("1.3.6.1.2.1.47.1.1.1.1.11")
-	oidEntPhysicalModel      = mustOID("1.3.6.1.2.1.47.1.1.1.1.13")
+	oidIfStackStatus        = mustOID("1.3.6.1.2.1.31.1.2.1.3")          // index higher.lower
+	oidDot3adAttachedAggID  = mustOID("1.2.840.10006.300.43.1.2.1.1.13") // index port ifIndex
+	oidPagpGroupIfIndex     = mustOID("1.3.6.1.4.1.9.9.98.1.1.1.1.8")    // index port ifIndex
+	oidEntLastChangeTime    = mustOID("1.3.6.1.2.1.47.1.4.1.0")
+	oidEntPhysicalDescr     = mustOID("1.3.6.1.2.1.47.1.1.1.1.2")
+	oidEntPhysicalContained = mustOID("1.3.6.1.2.1.47.1.1.1.1.4")
+	oidEntPhysicalClass     = mustOID("1.3.6.1.2.1.47.1.1.1.1.5")
+	oidEntPhysicalRelPos    = mustOID("1.3.6.1.2.1.47.1.1.1.1.6")
+	oidEntPhysicalName      = mustOID("1.3.6.1.2.1.47.1.1.1.1.7")
+	oidEntPhysicalSerial    = mustOID("1.3.6.1.2.1.47.1.1.1.1.11")
+	oidEntPhysicalModel     = mustOID("1.3.6.1.2.1.47.1.1.1.1.13")
+	// entAliasMappingIdentifier, index entPhysicalIndex.entLogicalIndexOrZero,
+	// value the ifIndex instance OID (B1-R05).
+	oidEntAliasMapping       = mustOID("1.3.6.1.2.1.47.1.3.2.1.2")
+	oidIfIndexColumn         = mustOID("1.3.6.1.2.1.2.2.1.1")
 	oidCswRingRedundant      = mustOID("1.3.6.1.4.1.9.9.500.1.1.3.0")
 	oidCswSwitchNumCurrent   = mustOID("1.3.6.1.4.1.9.9.500.1.2.1.1.1")
 	oidCswSwitchRole         = mustOID("1.3.6.1.4.1.9.9.500.1.2.1.1.3")

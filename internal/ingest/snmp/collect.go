@@ -72,6 +72,13 @@ type EntityRow struct {
 	Model       string `json:"model,omitempty"`
 }
 
+// EntityAlias is one entAliasMappingTable row whose target is an ifIndex:
+// the physical entity (a port) that the interface is.
+type EntityAlias struct {
+	Physical int `json:"physical"`
+	IfIndex  int `json:"if_index"`
+}
+
 // StackMember is one CISCO-STACKWISE-MIB switch row.
 type StackMember struct {
 	EntPhysicalIndex int `json:"ent_physical_index"`
@@ -115,16 +122,21 @@ type Report struct {
 	Finished time.Time `json:"finished"`
 	// SystemOK is false when the identity GET failed: there is then no
 	// observation at all.
-	SystemOK     bool               `json:"system_ok"`
-	System       System             `json:"system"`
-	Sections     map[string]Section `json:"sections"`
-	Interfaces   []IfRow            `json:"interfaces,omitempty"`
-	Entities     []EntityRow        `json:"entities,omitempty"`
-	Stack        []StackMember      `json:"stack,omitempty"`
-	LLDP         []LLDPNeighbor     `json:"lldp,omitempty"`
-	LocalChassis LLDPChassis        `json:"local_chassis"`
-	CDP          []CDPNeighbor      `json:"cdp,omitempty"`
-	FDB          []FDBEntry         `json:"fdb,omitempty"`
+	SystemOK   bool               `json:"system_ok"`
+	System     System             `json:"system"`
+	Sections   map[string]Section `json:"sections"`
+	Interfaces []IfRow            `json:"interfaces,omitempty"`
+	Entities   []EntityRow        `json:"entities,omitempty"`
+	// EntityAliases maps port entities to ifIndex (ENTITY-MIB alias
+	// mapping); EntityAliasStatus is its walk status (a Section status;
+	// empty when ENTITY was not read).
+	EntityAliases     []EntityAlias  `json:"entity_aliases,omitempty"`
+	EntityAliasStatus string         `json:"entity_alias_status,omitempty"`
+	Stack             []StackMember  `json:"stack,omitempty"`
+	LLDP              []LLDPNeighbor `json:"lldp,omitempty"`
+	LocalChassis      LLDPChassis    `json:"local_chassis"`
+	CDP               []CDPNeighbor  `json:"cdp,omitempty"`
+	FDB               []FDBEntry     `json:"fdb,omitempty"`
 	// FDBStatusMissing and FDBNotLearned count forwarding rows left out
 	// because their status is absent/unreadable or not learned(3).
 	FDBStatusMissing int   `json:"fdb_status_missing,omitempty"`
@@ -454,6 +466,35 @@ func (c Collector) entity(ctx context.Context, s *Session, r *Report) {
 		r.Entities = append(r.Entities, e)
 	}
 	c.finish(r, CapEntity, t, len(r.Entities), bad)
+	c.entityAliases(ctx, s, r)
+}
+
+// entityAliases reads the port entity → ifIndex alias mapping (B1-R05).
+// Its status is kept apart from the ENTITY section: the mapping is
+// optional evidence, and without a complete one no interface is placed on
+// hardware.
+func (c Collector) entityAliases(ctx context.Context, s *Session, r *Report) {
+	if !r.Sections[CapEntity].Usable() {
+		return
+	}
+	t := walkColumns(ctx, s, 0, oidEntAliasMapping)
+	r.EntityAliasStatus = t.status
+	prefix := oidIfIndexColumn.String() + "."
+	for _, idx := range sortedIndexes(t.rows) {
+		o, _ := ParseOID(idx)
+		v := t.rows[idx][0]
+		if len(o) != 2 || v.Kind != KindOID || !strings.HasPrefix(v.Text, prefix) {
+			continue // not an interface alias (other MIB targets are legal)
+		}
+		n, err := strconv.Atoi(strings.TrimPrefix(v.Text, prefix))
+		if err != nil || n <= 0 || o[0] == 0 || o[0] > 1<<31-1 {
+			if r.EntityAliasStatus == SectionComplete {
+				r.EntityAliasStatus = SectionParseError
+			}
+			continue
+		}
+		r.EntityAliases = append(r.EntityAliases, EntityAlias{Physical: int(o[0]), IfIndex: n})
+	}
 }
 
 func (c Collector) stackwise(ctx context.Context, s *Session, r *Report) {

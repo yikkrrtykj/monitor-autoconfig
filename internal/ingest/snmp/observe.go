@@ -36,7 +36,17 @@ const (
 	GapIfNumberMismatch   = "if_number_mismatch"
 	GapStackSerial        = "stack_member_serial_missing"
 	GapEntityChassisCount = "entity_chassis_ambiguous"
+	// B1-R05 hardware port evidence.
+	GapEntityAliasUnavailable  = "entity_alias_unavailable"     // stack without an alias mapping
+	GapEntityAliasIncomplete   = "entity_alias_incomplete"      // mapping or ENTITY tree not fully read
+	GapPortContainment         = "port_containment_unproven"    // alias entity not under exactly one member
+	GapEntityAliasConflict     = "entity_alias_conflict"        // one ifIndex on several members
+	GapInterfaceComponentUnmap = "interface_component_unmapped" // physical interface without evidence
 )
+
+// maxContainmentDepth bounds the ENTITY containment walk (loops and
+// absurd trees are unproven, never followed).
+const maxContainmentDepth = 16
 
 // Quality derives the intake quality of a run from its sections:
 // complete only when every requested section is a full statement.
@@ -89,10 +99,17 @@ func Convert(ws, collector string, meta TargetMeta, r Report, epochs *EpochTrack
 		obs.Serial = chassisSerial(r, conv.Gaps)
 	}
 	obs.Components = components
+	placed := interfaceComponents(r, components, conv.Gaps)
 	for _, itf := range r.Interfaces {
 		row := identity.Interface{IfIndex: itf.IfIndex, Name: itf.Name, Type: itf.Type}
 		if p, ok := byIndex[itf.LagParent]; ok && itf.LagParent > 0 {
 			row.LagParent = p.Name
+		}
+		if placed != nil {
+			row.Component = placed[itf.IfIndex]
+			if row.Component == "" && physicalIfType(itf.Type) {
+				conv.Gaps[GapInterfaceComponentUnmap]++
+			}
 		}
 		obs.Interfaces = append(obs.Interfaces, row)
 	}
@@ -171,4 +188,112 @@ func stackComponents(r Report, gaps map[string]int) []identity.Component {
 		return nil
 	}
 	return out
+}
+
+// interfaceComponents places interfaces on stack members from verified
+// hardware evidence only (B1-R05): the ENTITY alias mapping names the port
+// entity of an ifIndex, and the containment tree must lead from it to
+// exactly one StackWise member's entity. Names and stack numbers are never
+// used. Without a complete ENTITY tree and alias mapping nothing is placed
+// (nil); an ifIndex whose evidence is missing, broken or contradictory
+// stays unplaced, which B0 treats as missing hardware evidence.
+func interfaceComponents(r Report, components []identity.Component, gaps map[string]int) map[int]string {
+	if len(components) == 0 {
+		return nil
+	}
+	if r.Sections[CapEntity].Status != SectionComplete {
+		gaps[GapEntityAliasIncomplete]++
+		return nil
+	}
+	switch r.EntityAliasStatus {
+	case SectionComplete:
+	case SectionEmpty, SectionUnsupported, "":
+		gaps[GapEntityAliasUnavailable]++
+		return nil
+	default:
+		gaps[GapEntityAliasIncomplete]++
+		return nil
+	}
+	emitted := map[string]bool{}
+	for _, c := range components {
+		emitted[c.ID()] = true
+	}
+	member := map[int]string{}
+	ambiguous := map[int]bool{}
+	for _, m := range r.Stack {
+		id := identity.Component{Class: identity.ComponentStackMember, Slot: strconv.Itoa(m.Number)}.ID()
+		if !emitted[id] || m.EntPhysicalIndex <= 0 {
+			continue
+		}
+		if prev, dup := member[m.EntPhysicalIndex]; dup && prev != id {
+			ambiguous[m.EntPhysicalIndex] = true
+		}
+		member[m.EntPhysicalIndex] = id
+	}
+	parent := map[int]int{}
+	for _, e := range r.Entities {
+		parent[e.Index] = e.ContainedIn
+	}
+	// The whole chain up to the root must contain exactly one member: a
+	// member nested in another member is contradictory evidence.
+	memberOf := func(idx int) (string, bool) {
+		found := ""
+		for depth := 0; depth < maxContainmentDepth; depth++ {
+			if ambiguous[idx] {
+				return "", false
+			}
+			if id, ok := member[idx]; ok {
+				if found != "" {
+					return "", false
+				}
+				found = id
+			}
+			up, ok := parent[idx]
+			if !ok {
+				return "", false
+			}
+			if up <= 0 {
+				return found, found != ""
+			}
+			idx = up
+		}
+		return "", false
+	}
+	// Every alias of an ifIndex must agree: one unproven or different
+	// member makes the placement contradictory (order-independent).
+	verdicts := map[int]map[string]bool{}
+	for _, a := range r.EntityAliases {
+		id, ok := memberOf(a.Physical)
+		if !ok {
+			gaps[GapPortContainment]++
+		}
+		if verdicts[a.IfIndex] == nil {
+			verdicts[a.IfIndex] = map[string]bool{}
+		}
+		verdicts[a.IfIndex][id] = true
+	}
+	placed := map[int]string{}
+	for idx, ids := range verdicts {
+		if len(ids) > 1 {
+			gaps[GapEntityAliasConflict]++
+			continue
+		}
+		for id := range ids {
+			if id != "" {
+				placed[idx] = id
+			}
+		}
+	}
+	return placed
+}
+
+// physicalIfType reports interface types that sit on hardware (logical
+// interfaces such as VLANs, LAGs and loopbacks are not expected to have a
+// port entity).
+func physicalIfType(t int) bool {
+	switch t {
+	case 6, 62, 69, 117: // ethernetCsmacd, fastEther, fastEtherFX, gigabitEthernet
+		return true
+	}
+	return false
 }

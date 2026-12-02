@@ -51,6 +51,16 @@ func TestRealSNMPSim(t *testing.T) {
 			if !real.SystemOK || real.Usage.Requests == 0 {
 				t.Fatalf("no data from snmpsim: %+v", real)
 			}
+			if name == "synthetic-cisco-stack" {
+				// B1-R05: hardware placement from a real agent's ENTITY alias
+				// mapping and containment tree.
+				got, gaps := placement(t, real)
+				want := map[int]string{10101: "stack_member:1", 10102: "stack_member:1", 10103: "stack_member:1", 20101: "stack_member:2", 20102: "stack_member:2"}
+				if !reflect.DeepEqual(got, want) || len(real.EntityAliases) != 5 || real.EntityAliasStatus != SectionComplete {
+					t.Fatalf("B1-R05 placement from snmpsim: %v gaps %v aliases %+v (%s)", got, gaps, real.EntityAliases, real.EntityAliasStatus)
+				}
+				t.Logf("B1-R05 placement from snmpsim: %v", got)
+			}
 			t.Logf("%s: sections=%v requests=%d bytes=%d", name, real.Sections, real.Usage.Requests, real.Usage.BytesReceived)
 		})
 	}
