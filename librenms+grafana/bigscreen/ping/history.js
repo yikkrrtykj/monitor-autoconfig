@@ -89,12 +89,17 @@
     return sample && Math.abs(sample.t - time) <= interval * 0.75 ? sample : null;
   }
 
+  function tr(key, fallback) {
+    const mod = (typeof window !== "undefined" && window.BSI18n) || (typeof globalThis !== "undefined" && globalThis.BSI18n);
+    return mod && typeof mod.t === "function" ? mod.t(key) : fallback;
+  }
+
   function sampleStatus(sample) {
-    if (!sample) return "此处无原始样本";
-    if (sample.scrape === 0) return "抓取失败";
-    if (sample.success === 0) return "ICMP 丢包（DOWN）";
-    if (sample.success === 1) return Number.isFinite(sample.rtt) ? "成功（UP）" : "探测成功 · RTT 缺样";
-    return "缺样（UNKNOWN）";
+    if (!sample) return tr("ping.sample.none", "此处无原始样本");
+    if (sample.scrape === 0) return tr("ping.sample.scrapeFailed", "抓取失败");
+    if (sample.success === 0) return tr("ping.sample.loss", "ICMP 丢包（DOWN）");
+    if (sample.success === 1) return Number.isFinite(sample.rtt) ? tr("ping.sample.up", "成功（UP）") : tr("ping.sample.upNoRtt", "探测成功 · RTT 缺样");
+    return tr("ping.sample.missing", "缺样（UNKNOWN）");
   }
 
   function bucketSelection({ target, points, samples = points }, bucket, aggregated) {

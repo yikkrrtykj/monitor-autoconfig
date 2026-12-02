@@ -43,23 +43,32 @@
     return `${formatted.value} ${formatted.unit}`;
   }
 
+  function i18n() {
+    return (typeof window !== "undefined" && window.BSI18n) || (typeof globalThis !== "undefined" && globalThis.BSI18n) || null;
+  }
+
+  function tr(key, fallback) {
+    const mod = i18n();
+    return mod && typeof mod.t === "function" ? mod.t(key) : fallback;
+  }
+
   function formatUptime(seconds) {
     if (seconds < 3600) {
-      return { value: Math.max(1, Math.round(seconds / 60)), unit: "分钟" };
+      return { value: Math.max(1, Math.round(seconds / 60)), unit: tr("unit.minute", "分钟") };
     }
     if (seconds < 86400) {
-      return { value: (seconds / 3600).toFixed(2), unit: "小时" };
+      return { value: (seconds / 3600).toFixed(2), unit: tr("unit.hour", "小时") };
     }
     // 超过 90 天后 "184.79 天" 这种数不直观，先按 30 天换算成月；
     // 超过 12 个月再按年显示，避免出现 "16.6 月" 这类读数。
     if (seconds < 90 * 86400) {
-      return { value: (seconds / 86400).toFixed(2), unit: "天" };
+      return { value: (seconds / 86400).toFixed(2), unit: tr("unit.day", "天") };
     }
     const months = seconds / (30 * 86400);
     if (months <= 12) {
-      return { value: months.toFixed(1), unit: "月" };
+      return { value: months.toFixed(1), unit: tr("unit.month", "月") };
     }
-    return { value: (months / 12).toFixed(1), unit: "年" };
+    return { value: (months / 12).toFixed(1), unit: tr("unit.year", "年") };
   }
 
   function formatBits(value) {
@@ -91,6 +100,11 @@
     const sameDay = date.getFullYear() === now.getFullYear()
       && date.getMonth() === now.getMonth()
       && date.getDate() === now.getDate();
+    const mod = i18n();
+    if (mod && typeof mod.fmt === "function") {
+      const formatters = mod.fmt();
+      return (sameDay ? formatters.timeOnly : formatters.shortDateTime).format(date);
+    }
     return (sameDay ? timeOnlyFormat : dateTimeFormat).format(date);
   }
 
@@ -149,9 +163,9 @@
   }
 
   function networkLabel(network) {
-    if (network === "wired") return "有线";
-    if (network === "wireless") return "无线";
-    if (network === "all") return "全部";
+    if (network === "wired") return tr("net.wired", "有线");
+    if (network === "wireless") return tr("net.wireless", "无线");
+    if (network === "all") return tr("net.all", "全部");
     return network || "-";
   }
 

@@ -7,8 +7,30 @@
   const { createHistoryPanel, localInput } = window.BSPingDetail;
   const { createTrendLoader, refreshSeconds } = window.BSPingTrends;
   const { queryError } = window.BSPingData;
-  const states = { UP: "在线", DOWN: "离线", DEGRADED: "质量异常", UNKNOWN: "未知" };
+  const stateFallbacks = { UP: "在线", DOWN: "离线", DEGRADED: "质量异常", UNKNOWN: "未知" };
   const now = () => Math.floor(Date.now() / 1000);
+
+  function i18n() {
+    return typeof window !== "undefined" ? window.BSI18n : null;
+  }
+
+  function tr(key, fallback, params) {
+    const mod = i18n();
+    if (mod && typeof mod.t === "function") return mod.t(key, params);
+    if (!params) return fallback;
+    return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (params[k] != null ? String(params[k]) : m));
+  }
+
+  function trEnum(group, value) {
+    if (!value) return "";
+    const mod = i18n();
+    if (mod && typeof mod.translateEnum === "function") return mod.translateEnum(group, value);
+    return value;
+  }
+
+  function stateLabel(key) {
+    return tr(`ping.status.${key}`, stateFallbacks[key] || key);
+  }
 
   function createPingPanel(root, data, settings) {
     const firewall = window.BSOverviewModel.firewallExpectations(window.BIGSCREEN_CONFIG?.firewallPing);
@@ -32,6 +54,8 @@
     let lastSuccess = null;
     let dataState = "loading";
     let dataError = "";
+    let dataErrorReason = null;
+    let snapshotError = false;
     let snapshotAt = null;
     let restore = null;
     let restoreFrame = null;
@@ -57,6 +81,18 @@
       } });
     const customManager = window.BSPingCustomManager.createManager({ byId, client, monitor: customMonitor, auth: window.BSApi });
 
+    function renderPolicy() {
+      byId("Policy").textContent = tr(
+        "ping.policyText",
+        "内置目标依据最近 {minutes} 分钟的抓取记录，超出窗口后移出列表。自定义目标来自已保存的启用清单。质量异常阈值为 Loss ≥ {loss}% 或当前 RTT ≥ {rtt} ms。统计覆盖至少 80%，P50 / P95 / STDDEV 至少 30 个有效 RTT。",
+        {
+          minutes: model.inventorySeconds / 60,
+          loss: settings.lossThreshold,
+          rtt: settings.rttThreshold
+        }
+      );
+    }
+
     function cancel(name) {
       requests.get(name)?.abort();
       requests.delete(name);
@@ -80,7 +116,7 @@
       }
     }
 
-    function list() {
+    function list({ skipTrendFetch = false } = {}) {
       const term = search.value.trim().toLowerCase();
       const filtered = targets.filter((target) =>
         (!category.value || category.value === target.category || category.value === target.group ||
@@ -88,17 +124,27 @@
         (!status.value || (status.value === "abnormal" ? target.status !== "UP" : status.value === target.status)) &&
         (!term || [target.name, target.ip, target.subtitle, target.group, model.groupLabel(target)].some((value) => String(value || "").toLowerCase().includes(term))));
       visible = new Map(filtered.map((target) => [target.key, target]));
-      wall.render(visible, selected);
-      const empty = dataState === "loading" ? "正在读取监控目标…" :
-        dataState === "unavailable" ? "Monitoring Unavailable · 监控数据不可用" : "没有符合条件的目标";
+      if (skipTrendFetch) wall.redraw(visible, selected);
+      else wall.render(visible, selected);
+      const empty = dataState === "loading"
+        ? tr("ping.empty.loading", "正在读取监控目标…")
+        : dataState === "unavailable"
+          ? tr("ping.empty.unavailable", "Monitoring Unavailable · 监控数据不可用")
+          : tr("ping.empty.noMatch", "没有符合条件的目标");
       byId("Empty").textContent = visible.size ? "" : empty;
-      byId("VisibleCount").textContent = `显示 ${visible.size} / ${targets.length} 个目标`;
+      byId("VisibleCount").textContent = tr("ping.visibleCount", "显示 {visible} / {total} 个目标", {
+        visible: visible.size,
+        total: targets.length
+      });
       byId("Comparison").disabled = !selected.size;
-      byId("Comparison").textContent = `查看历史 / 对比（${selected.size}/${model.maxCompared}）`;
-      refreshTrends();
+      byId("Comparison").textContent = tr("ping.compareBtn", "查看历史 / 对比（{count}/{max}）", {
+        count: selected.size,
+        max: model.maxCompared
+      });
+      if (!skipTrendFetch) refreshTrends();
     }
 
-    function renderSnapshot() {
+    function renderSnapshot({ skipTrendFetch = false } = {}) {
       const live = snapshotAt === null;
       const customItems = live ? custom.items : [];
       targets = [...baseTargets, ...customItems];
@@ -111,8 +157,13 @@
         }
       }
       byId("CustomActions").hidden = !live;
-      const customNotice = live ? custom.notice ||
-        (custom.catalog && custom.sync !== "已发现" ? "自定义目标 · " + custom.sync : "") : "";
+      const customNotice = live
+        ? (custom.notice
+          ? trEnum("customNotice", custom.notice)
+          : (custom.catalog && custom.sync !== "已发现"
+            ? tr("ping.customNoticePrefix", "自定义目标 · {sync}", { sync: trEnum("customSync", custom.sync) })
+            : ""))
+        : "";
       byId("CustomNotice").textContent = customNotice;
       customManager.update(custom);
       const counts = { UP: 0, DOWN: 0, DEGRADED: 0, UNKNOWN: 0 };
@@ -121,22 +172,37 @@
       const missing = dataState === "ready" ? model.missingFirewall(targets, firewall.ips) : [];
       const partial = counts.UNKNOWN > 0 || agedOut > 0 || missing.length > 0 || firewall.invalid ||
         dataState === "unavailable" || !!customNotice;
-      const mode = snapshotAt === null ? "实时监控" : "历史快照 · " + localInput(snapshotAt).replace("T", " ");
+      const mode = snapshotAt === null
+        ? tr("ping.mode.live", "实时监控")
+        : tr("ping.mode.snapshot", "历史快照 · {time}", { time: localInput(snapshotAt).replace("T", " ") });
       const source = byId("Source");
       const state = !available ? "UNKNOWN" : partial ? "DEGRADED" : "UP";
       if (source.dataset.state !== state) source.dataset.state = state;
-      source.textContent = dataState === "loading" ? "正在读取" :
-        !available ? ["Monitoring Unavailable", dataError].filter(Boolean).join(" · ") : partial ? `${mode} · 部分不可用` : mode;
-      byId("Counts").textContent = Object.entries(states).map(([key, label]) => `${label} ${counts[key]}`).join(" · ");
+      const resolvedDataError = dataErrorReason
+        ? tr("ping.monitorQueryError", "监控{err}", { err: queryError(dataErrorReason) })
+        : trEnum("pingReason", dataError);
+      source.textContent = dataState === "loading"
+        ? tr("ping.source.loading", "正在读取")
+        : !available
+          ? [tr("ping.source.unavailable", "Monitoring Unavailable"), resolvedDataError].filter(Boolean).join(" · ")
+          : partial
+            ? tr("ping.source.partial", "{mode} · 部分不可用", { mode })
+            : mode;
+      byId("Counts").textContent = Object.keys(stateFallbacks).map((key) => `${stateLabel(key)} ${counts[key]}`).join(" · ");
       const coverage = byId("Coverage");
       const coverageText = [
-        firewall.invalid ? "FW VIP 配置无法完整核对" : "",
-        missing.length ? `已配置 FW VIP 缺少 ${missing.length} 个监控目标` : "",
-        agedOut ? `${agedOut} 个目标已超出 ${model.inventorySeconds / 60} 分钟观察窗口并移出列表，消失原因未知。` : ""
+        firewall.invalid ? tr("ping.coverage.invalidFw", "FW VIP 配置无法完整核对") : "",
+        missing.length ? tr("ping.coverage.missingFw", "已配置 FW VIP 缺少 {n} 个监控目标", { n: missing.length }) : "",
+        agedOut ? tr("ping.coverage.agedOut", "{n} 个目标已超出 {minutes} 分钟观察窗口并移出列表，消失原因未知。", {
+          n: agedOut,
+          minutes: model.inventorySeconds / 60
+        }) : ""
       ].filter(Boolean).join(" · ");
       if (coverage.textContent !== coverageText) coverage.textContent = coverageText;
-      byId("Updated").textContent = `最后成功更新 ${lastSuccess === null ? "—" : charts.formatTime(lastSuccess)}`;
-      list();
+      byId("Updated").textContent = tr("ping.updated", "最后成功更新 {time}", {
+        time: lastSuccess === null ? "—" : charts.formatTime(lastSuccess)
+      });
+      list({ skipTrendFetch });
       restoreWall();
     }
 
@@ -158,8 +224,10 @@
       for (const { key } of current) wall.paint(key, trends.get(key));
     }
 
-    function unavailable(reason) {
+    function unavailable(errorObj) {
       dataState = "unavailable";
+      dataErrorReason = errorObj || null;
+      const reason = tr("ping.monitorQueryError", "监控{err}", { err: queryError(errorObj) });
       dataError = reason;
       trends.stop();
       baseTargets = baseTargets.map((target) => ({ ...target, status: "UNKNOWN", rtt: null, sourceAt: null,
@@ -175,9 +243,10 @@
         baseTargets = result.targets.sort(model.wallOrder);
         dataState = baseTargets.length ? "ready" : "unavailable";
         dataError = "";
+        dataErrorReason = null;
         if (baseTargets.some((target) => target.sourceAt !== null)) lastSuccess = now();
         renderSnapshot();
-      }, (error) => unavailable(`监控${queryError(error)}`));
+      }, (error) => unavailable(error));
       if (applied && active && !requests.has("summary") && !inHistory && snapshotAt === null) {
         clearTimeout(timer);
         timer = setTimeout(refreshSnapshot, Math.max(500, 5000 - (now() - at) * 1000));
@@ -191,6 +260,7 @@
       selected.clear();
       dataState = "loading";
       dataError = "";
+      dataErrorReason = null;
       baseTargets = [];
       agedOut = 0;
       lastSuccess = null;
@@ -250,7 +320,7 @@
         list();
       }
     });
-    for (const field of [category, status, search]) field.addEventListener("input", list);
+    for (const field of [category, status, search]) field.addEventListener("input", () => list());
     byId("Comparison").addEventListener("click", (event) => showDetails([...selected.values()], event.currentTarget));
     byId("Refresh").addEventListener("click", () => {
       void refreshSnapshot();
@@ -259,17 +329,39 @@
     byId("SnapshotApply").addEventListener("click", () => {
       const at = Date.parse(byId("SnapshotAt").value) / 1000;
       if (!Number.isInteger(at) || at <= 300 || at > now()) {
-        byId("Error").textContent = "请选择有效的历史快照时间。";
+        snapshotError = true;
+        byId("Error").textContent = tr("ping.snapshotInvalid", "请选择有效的历史快照时间。");
         return;
       }
+      snapshotError = false;
       byId("Error").textContent = "";
       navigate("/ping?at=" + at);
     });
     byId("SnapshotLive").addEventListener("click", () => {
+      snapshotError = false;
       byId("Error").textContent = "";
       if (snapshotAt !== null) navigate("/ping");
     });
-    byId("Policy").textContent = `内置目标依据最近 ${model.inventorySeconds / 60} 分钟的抓取记录，超出窗口后移出列表。自定义目标来自已保存的启用清单。质量异常阈值为 Loss ≥ ${settings.lossThreshold}% 或当前 RTT ≥ ${settings.rttThreshold} ms。统计覆盖至少 80%，P50 / P95 / STDDEV 至少 30 个有效 RTT。`;
+    renderPolicy();
+
+    function redraw() {
+      renderPolicy();
+      if (!active) return;
+      if (inHistory) {
+        historyPanel.redraw();
+        return;
+      }
+      if (snapshotError) {
+        byId("Error").textContent = tr("ping.snapshotInvalid", "请选择有效的历史快照时间。");
+      }
+      if (dataState === "unavailable" && dataErrorReason) {
+        const reason = tr("ping.monitorQueryError", "监控{err}", { err: queryError(dataErrorReason) });
+        dataError = reason;
+        baseTargets = baseTargets.map((target) => ({ ...target, reason }));
+      }
+      renderSnapshot({ skipTrendFetch: true });
+      customManager.redraw();
+    }
 
     function stop() {
       active = false;
@@ -287,6 +379,7 @@
     function start(params) {
       stop();
       active = true;
+      renderPolicy();
       const route = history.parseRoute(params, now(), settings);
       inHistory = history.isHistory(params);
       wallView.hidden = inHistory;
@@ -336,7 +429,7 @@
     window.addEventListener("pageshow", (event) => {
       if (event.persisted && /^\/ping\/?$/.test(window.location.pathname)) start(new URLSearchParams(window.location.search));
     });
-    return { start, stop };
+    return { start, stop, redraw };
   }
 
   window.BSPingPanel = { createPingPanel };

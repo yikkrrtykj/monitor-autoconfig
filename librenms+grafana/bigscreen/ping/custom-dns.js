@@ -102,12 +102,14 @@
     const observed = discovery?.dnsTargets?.find((entry) => entry.id === row.id);
     const expired = row.dnsStatus === "DNS_OK" && (!stamp(row.expiresAt) || row.expiresAt <= now);
     const dnsStatus = expired ? "DNS_STALE" : row.dnsStatus;
+    const aCount = Number.isInteger(row.aCount) && row.aCount > 0 && row.aCount <= 64 ? row.aCount : null;
     const dnsLabel = "DNS：" + (stateLabels[dnsStatus] || "暂不可用") +
-      (Number.isInteger(row.aCount) && row.aCount > 0 && row.aCount <= 64 ? " · " + row.aCount + " 个 A 记录" : "");
+      (aCount !== null ? " · " + aCount + " 个 A 记录" : "");
     const withdrawalPending = observed?.withdrawalPending === true;
     const ready = verifiedEndpoint(catalog, discovery, row, now);
     const reading = ready && samples?.get(item.key);
     const common = { ...item, dnsLabel: dnsLabel + (ready ? "，当前监控 1 个" : ""), dnsStatus,
+      aCount, dnsReady: Boolean(ready),
       sampleNotBefore: ready?.sampleNotBefore ?? null, withdrawalPending };
     const sync = withdrawalPending ? "等待停止旧探测" :
       catalog?.dnsEnabled === false ? "DNS 动态解析已暂停" :

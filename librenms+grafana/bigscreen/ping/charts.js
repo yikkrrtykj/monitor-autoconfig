@@ -10,8 +10,22 @@
   const bottom = 153;
   const shortTime = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
   const dateTime = new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
-  const formatTime = (t) => shortTime.format(new Date(t * 1000));
-  const formatAxis = (t, span) => span >= 86400 ? dateTime.format(new Date(t * 1000)) : formatTime(t);
+  const i18n = () => window.BSI18n || null;
+  function tr(key, fallback, params) {
+    const mod = i18n();
+    if (mod && typeof mod.t === "function") return mod.t(key, params);
+    if (!params) return fallback;
+    return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (params[k] != null ? String(params[k]) : m));
+  }
+  const formatTime = (t) => {
+    const mod = i18n();
+    return (mod && typeof mod.fmt === "function" ? mod.fmt().clockTime : shortTime).format(new Date(t * 1000));
+  };
+  const formatAxis = (t, span) => {
+    if (span < 86400) return formatTime(t);
+    const mod = i18n();
+    return (mod && typeof mod.fmt === "function" ? mod.fmt().shortDateTime : dateTime).format(new Date(t * 1000));
+  };
   const fmt = (value) => value == null ? "N/A" : value.toFixed(value >= 1 ? 1 : 3);
 
   function line(points, x, y, gap) {
@@ -59,10 +73,12 @@
     }
     if (end - previous > gap) events.missing += `M${x(previous).toFixed(2)} 60H299`;
     const path = line(points, x, wallY, gap);
-    const label = points.length ? "最近 5 分钟 RTT，共用刻度" : "最近 5 分钟无样本";
+    const label = points.length
+      ? tr("ping.spark.aria", "最近 5 分钟 RTT，共用刻度")
+      : tr("ping.spark.emptyAria", "最近 5 分钟无样本");
     const marks = Object.entries(events).filter(([, value]) => value)
       .map(([kind, value]) => `<path class="ping-mark-${kind}" d="${value}"/>`).join("");
-    return `<svg viewBox="0 0 300 62" preserveAspectRatio="none" class="ping-sparkline" role="img" aria-label="${label}">
+    return `<svg viewBox="0 0 300 62" preserveAspectRatio="none" class="ping-sparkline" role="img" aria-label="${escapeHtml(label)}">
       <path class="ping-gridline" d="${grid}"/><path class="ping-trace" d="${path}"/>${marks}</svg>`;
   }
 
@@ -71,7 +87,7 @@
       const points = distribution ? item.buckets : item.points;
       return points.reduce((peak, value) => Math.max(peak, (distribution ? value.p95 : value.rtt) || 0), max);
     }, 0);
-    if (!limit && distribution) return `<p class="ping-empty">样本不足，无法绘制分布带</p>`;
+    if (!limit && distribution) return `<p class="ping-empty">${escapeHtml(tr("ping.chart.insufficient", "样本不足，无法绘制分布带"))}</p>`;
     const x = (t) => left + (t - start) / (end - start) * (right - left);
     const y = (value) => bottom - value / (limit || 1) * (bottom - top);
     const grid = Array.from({ length: 4 }, (_, index) => {
@@ -102,7 +118,7 @@
     const overlays = interactive ? `<rect class="ping-brush ping-plot-hidden" y="${top}" height="${bottom - top}"/>
       <path class="ping-pin ping-plot-hidden"/><path class="ping-hover-x ping-plot-hidden"/><path class="ping-hover-y ping-plot-hidden"/>` : "";
     const svg = `<svg class="ping-chart" viewBox="0 0 ${width} 186" data-chart-start="${start}" data-chart-end="${end}" data-chart-max="${limit || 1}"
-      ${interactive ? 'tabindex="0" aria-describedby="pingChartInstructions" preserveAspectRatio="none"' : ""} role="img" aria-label="RTT 时间线（毫秒）">
+      ${interactive ? 'tabindex="0" aria-describedby="pingChartInstructions" preserveAspectRatio="none"' : ""} role="img" aria-label="${escapeHtml(tr("ping.chart.aria", "RTT 时间线（毫秒）"))}">
       <text x="7" y="14">ms</text>${grid}${ticks}${paths}${marker}${overlays}</svg>`;
     return interactive ? `<div class="ping-plot">${svg}<div class="ping-tooltip" role="tooltip" hidden></div></div>` : svg;
   }
@@ -123,8 +139,13 @@
       <div class="ping-heat-track">${buckets.map((bucket, bucketIndex) => {
         const state = bucket.loss === null ? "unknown" : bucket.failed === 0 ? "clear" : bucket.loss >= 50 ? "high" : "loss";
         const time = formatAxis(bucket.to, buckets.at(-1).to - buckets[0].from);
-        const title = `${time} · ${bucket.loss === null ? "N/A" : bucket.loss.toFixed(1) + "%"} · ${bucket.failed} 失败 / ${bucket.total} 有效`;
-        return `<button type="button" tabindex="-1" class="ping-heat-cell ${state}" title="${title}" aria-label="${title}" data-bucket-index="${bucketIndex}" style="flex-grow:${bucket.to - bucket.from}"></button>`;
+        const title = tr("ping.heat.title", "{time} · {loss} · {failed} 失败 / {total} 有效", {
+          time,
+          loss: bucket.loss === null ? "N/A" : bucket.loss.toFixed(1) + "%",
+          failed: bucket.failed,
+          total: bucket.total
+        });
+        return `<button type="button" tabindex="-1" class="ping-heat-cell ${state}" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}" data-bucket-index="${bucketIndex}" style="flex-grow:${bucket.to - bucket.from}"></button>`;
       }).join("")}</div></div>`).join("");
   }
 

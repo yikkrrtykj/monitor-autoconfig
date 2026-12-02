@@ -62,6 +62,13 @@
     });
   }
 
+  function tr(key, fallback, params) {
+    const mod = (typeof window !== "undefined" && window.BSI18n) || (typeof globalThis !== "undefined" && globalThis.BSI18n);
+    if (mod && typeof mod.t === "function") return mod.t(key, params);
+    if (!params) return fallback;
+    return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (params[k] != null ? String(params[k]) : m));
+  }
+
   function createTopologyTargetCache() {
     let structure = null;
     return {
@@ -72,7 +79,11 @@
         return targets;
       },
       recover() {
-        if (!structure) throw new Error("拓扑数据暂不可用");
+        if (!structure) {
+          const err = new Error(tr("topo.error.unavailable", "拓扑数据暂不可用"));
+          err.i18nKey = "topo.error.unavailable";
+          throw err;
+        }
         return structure.map((target) => ({ ...target }));
       }
     };
@@ -131,14 +142,25 @@
   }
 
   function networkIssueNotice(domains) {
-    const labels = { devices: "设备", topology: "拓扑", isp: "ISP" };
-    const states = { degraded: "数据降级", stale: "快照陈旧", unavailable: "不可用" };
+    const labels = {
+      devices: tr("netRead.domain.devices", "设备"),
+      topology: tr("netRead.domain.topology", "拓扑"),
+      isp: tr("netRead.domain.isp", "ISP")
+    };
+    const states = {
+      degraded: tr("netRead.state.degraded", "数据降级"),
+      stale: tr("netRead.state.stale", "快照陈旧"),
+      unavailable: tr("netRead.state.unavailable", "不可用")
+    };
     const issues = Object.entries(domains || {}).filter(([, domain]) => domain && states[domain.state]);
     if (!issues.length) return null;
     const severity = ["unavailable", "stale", "degraded"].find((state) => issues.some(([, domain]) => domain.state === state));
     return {
       state: severity,
-      text: issues.map(([name, domain]) => `${labels[name] || name}${states[domain.state]}`).join(" · ")
+      text: issues.map(([name, domain]) => tr("netRead.item", "{domain}{state}", {
+        domain: labels[name] || name,
+        state: states[domain.state]
+      })).join(" · ")
     };
   }
 

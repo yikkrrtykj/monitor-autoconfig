@@ -160,12 +160,23 @@
           return `${areaPath ? `<path class="chart-area" d="${areaPath}" style="fill:${color}" />` : ""}<path class="chart-line" d="${linePath}" style="stroke:${color}" />`;
         }).join("");
       }).join("");
+      const tr = (key, fallback, params) => {
+        const mod = (typeof window !== "undefined" && window.BSI18n) || (typeof globalThis !== "undefined" && globalThis.BSI18n);
+        if (mod && typeof mod.t === "function") return mod.t(key, params);
+        if (!params) return fallback;
+        return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (params[k] != null ? String(params[k]) : m));
+      };
+      const formatFallbackName = (name, meta) => {
+        const mod = (typeof window !== "undefined" && window.BSI18n) || (typeof globalThis !== "undefined" && globalThis.BSI18n);
+        return mod && typeof mod.formatFallbackName === "function" ? mod.formatFallbackName(name, meta) : name;
+      };
       const failureMarkerY = height - pad.bottom - 6;
       const failureMarkers = series.map((item) => {
+        const label = formatFallbackName(item.name, item.syntheticName);
         return lineFailurePoints(item.values).map((point) => {
           const x = xOf(point.t);
           const arm = 4;
-          const title = `${item.name} 探测失败 ${formatTime(point.t)}`;
+          const title = tr("chart.probeFailed", "{name} 探测失败 {time}", { name: label, time: formatTime(point.t) });
           const markerStyle = "stroke:#ff4d66;stroke-width:2.4;stroke-linecap:round";
           return `
             <g class="chart-failure-marker" role="img" aria-label="${escapeHtml(title)}">
@@ -179,7 +190,12 @@
       const currentStatusLegend = !!options.currentStatusLegend;
       const calcs = options.calcs || (currentStatusLegend ? ["last", "max"] : ["mean", "max"]);
       const calcsExplicit = !!options.calcs;
-      const calcLabels = { last: "最近", max: "最高", mean: "平均", min: "最低" };
+      const calcLabels = {
+        last: tr("chart.calc.last", "最近"),
+        max: tr("chart.calc.max", "最高"),
+        mean: tr("chart.calc.mean", "平均"),
+        min: tr("chart.calc.min", "最低")
+      };
       const seriesColor = new Map(series.map((item, index) => [
         item,
         item.color || seriesColors[index % seriesColors.length]
@@ -194,6 +210,7 @@
         })
         : series;
       const legend = legendSeries.map((item) => {
+        const label = formatFallbackName(item.name, item.syntheticName);
         const color = seriesColor.get(item);
         const stats = statsBySeries.get(item);
         const currentDisplay = currentStatusLegend
@@ -223,9 +240,9 @@
           ? '<span class="legend-current-status legend-status-offline">OFFLINE</span>'
           : "";
         return `
-          <div class="legend-row" title="${escapeHtml(item.name)}">
+          <div class="legend-row" title="${escapeHtml(label)}">
             <span class="legend-swatch" style="background:${color}"></span>
-            <span class="legend-name">${escapeHtml(item.name)}</span>
+            <span class="legend-name">${escapeHtml(label)}</span>
             ${namesOnlyStatus}
             ${cells}
           </div>
@@ -234,7 +251,7 @@
       const headerCells = calcs.map((calc) => `<span>${escapeHtml(calcLabels[calc] || calc)}</span>`).join("");
       const legendHeader = options.legendNamesOnly
         ? ""
-        : `<div class="legend-row legend-head"><span></span><span>名称</span>${headerCells}</div>`;
+        : `<div class="legend-row legend-head"><span></span><span>${escapeHtml(tr("chart.legend.name", "名称"))}</span>${headerCells}</div>`;
       chartSlot.innerHTML = `
         <svg class="line-chart" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" focusable="false">
           ${timeGridLines}

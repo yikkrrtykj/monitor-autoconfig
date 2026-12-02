@@ -767,7 +767,7 @@ def test_bigscreen_config_editor_is_loaded_before_app_and_owns_editor_state_and_
         assert token not in app
     assert "config/config-editor.js?v=20261126a" in index
     assert index.index("config/config-model.js?v=20261125bc") < index.index("config/config-editor.js?v=20261126a")
-    assert index.index("config/config-editor.js?v=20261126a") < index.index("app.js?v=20261124a")
+    assert index.index("config/config-editor.js?v=20261126a") < index.index("app.js?v=20261202i18n")
 
 
 def test_bigscreen_dhcp_model_is_loaded_before_app_and_owns_only_pure_helpers():
@@ -807,7 +807,7 @@ def test_bigscreen_dhcp_model_is_loaded_before_app_and_owns_only_pure_helpers():
     ):
         assert token not in dhcp_model
     assert "dhcp/dhcp-model.js?v=20260827a" in index
-    assert index.index("dhcp/dhcp-model.js?v=20260827a") < index.index("dhcp/dhcp-panel.js?v=20260911a")
+    assert index.index("dhcp/dhcp-model.js?v=20260827a") < index.index("dhcp/dhcp-panel.js?v=20261202i18n")
 
 
 def test_bigscreen_dhcp_panel_owns_page_state_dom_api_and_refresh_lifecycle():
@@ -817,7 +817,7 @@ def test_bigscreen_dhcp_panel_owns_page_state_dom_api_and_refresh_lifecycle():
 
     assert "const { createDhcpPanel } = window.BSDhcpPanel;" in app
     assert "const dhcpPanel = createDhcpPanel({" in app
-    assert "return { start, stop, hasScheduledRefresh };" in panel
+    assert "return { start, stop, redraw, hasScheduledRefresh };" in panel
     assert "dhcpPanel.start()" in app
     assert "dhcpPanel.stop()" in app
     assert "dhcpPanel.hasScheduledRefresh()" in app
@@ -870,9 +870,9 @@ def test_bigscreen_dhcp_panel_owns_page_state_dom_api_and_refresh_lifecycle():
     assert 'document.addEventListener("visibilitychange"' not in app
     assert "Math.max(30, Number(seconds || 60)) * 1000" in panel
     assert "seq !== dhcpSeq" in panel
-    assert "dhcp/dhcp-panel.js?v=20260911a" in index
-    assert index.index("dhcp/dhcp-model.js?v=20260827a") < index.index("dhcp/dhcp-panel.js?v=20260911a")
-    assert index.index("dhcp/dhcp-panel.js?v=20260911a") < index.index("app.js?v=20261124a")
+    assert "dhcp/dhcp-panel.js?v=20261202i18n" in index
+    assert index.index("dhcp/dhcp-model.js?v=20260827a") < index.index("dhcp/dhcp-panel.js?v=20261202i18n")
+    assert index.index("dhcp/dhcp-panel.js?v=20261202i18n") < index.index("app.js?v=20261202i18n")
 
 
 def test_control_number_inputs_do_not_expose_or_react_to_wheel_spinners():
@@ -927,8 +927,8 @@ def test_all_bigscreen_pages_have_mobile_layout_contracts():
     assert ".ap-placement" in css
     assert 'data-label="IP"' in wireless_panel
     assert 'window.scrollTo({ top: 0, left: 0, behavior: "auto" })' in app
-    assert "platform.css?v=20261122a" in html
-    assert "app.js?v=20261124a" in html
+    assert "platform.css?v=20261202i18n" in html
+    assert "app.js?v=20261202i18n" in html
     assert 'id="apPlacementSection"' in html
 
 
@@ -944,9 +944,9 @@ def test_bigscreen_ap_placement_b1_contract():
     # after the board and before the inspector, and loaded before app.js.
     assert index.index('id="wirelessBoard"') < index.index('id="apPlacementSection"')
     assert index.index('id="apPlacementSection"') < index.index('id="wirelessInspector"')
-    assert index.index("wireless/wireless-panel.js") < index.index("ap-placement.js?v=20261122a")
-    assert index.index("ap-placement.js?v=20261122a") < index.index("app.js?v=20261124a")
-    assert "ap-placement.js?v=20261122a" in index
+    assert index.index("wireless/wireless-panel.js") < index.index("ap-placement.js?v=20261202i18n")
+    assert index.index("ap-placement.js?v=20261202i18n") < index.index("app.js?v=20261202i18n")
+    assert "ap-placement.js?v=20261202i18n" in index
 
     # The data path stays authenticated and never reads the raw shadow file.
     assert 'platformApi("/network/ap-placement"' in api
@@ -1167,8 +1167,8 @@ def test_loss_heatmap_splits_large_device_lists_into_two_columns():
     assert "series.slice(splitAt)" in heatmap
     assert "const bucketCount = 60" in heatmap
     assert 'point.v > 0.5 ? "bad" : point.v > 0.01 ? "warn" : "good"' in heatmap
-    assert "charts/loss-heatmap.js?v=20260826a" in index
-    assert index.index("charts/loss-heatmap.js?v=20260826a") < index.index("app.js?v=20261124a")
+    assert "charts/loss-heatmap.js?v=20261202i18n" in index
+    assert index.index("charts/loss-heatmap.js?v=20261202i18n") < index.index("app.js?v=20261202i18n")
     assert ".heatmap.heatmap-split" in css
     assert "grid-template-columns: repeat(2, minmax(0, 1fr))" in css
     assert ".heatmap-axis-times > span" in css
@@ -1201,14 +1201,14 @@ def test_isp_and_evidence_use_business_specific_line_chart_facades():
     assert "const successGap = Math.max(5, estimateStepSeconds(successSeries) * 3)" in evidence_chart
     assert 'calcs: ["last", "min"]' in evidence_chart
     assert 'color: "#73d17a"' in evidence_chart
-    assert "charts/isp-chart.js?v=20260905a" in index
-    assert "charts/evidence-chart.js?v=20260826a" in index
-    assert "evidence/evidence-panel.js?v=20260911a" in index
-    assert index.index("charts/line-chart.js?v=20260908a") < index.index("charts/isp-chart.js?v=20260905a")
-    assert index.index("charts/line-chart.js?v=20260908a") < index.index("charts/evidence-chart.js?v=20260826a")
-    assert index.index("charts/isp-chart.js?v=20260905a") < index.index("app.js?v=20261124a")
-    assert index.index("charts/evidence-chart.js?v=20260826a") < index.index("evidence/evidence-panel.js?v=20260911a")
-    assert index.index("evidence/evidence-panel.js?v=20260911a") < index.index("app.js?v=20261124a")
+    assert "charts/isp-chart.js?v=20261202i18n" in index
+    assert "charts/evidence-chart.js?v=20261202i18n" in index
+    assert "evidence/evidence-panel.js?v=20261202i18n" in index
+    assert index.index("charts/line-chart.js?v=20261202i18n") < index.index("charts/isp-chart.js?v=20261202i18n")
+    assert index.index("charts/line-chart.js?v=20261202i18n") < index.index("charts/evidence-chart.js?v=20261202i18n")
+    assert index.index("charts/isp-chart.js?v=20261202i18n") < index.index("app.js?v=20261202i18n")
+    assert index.index("charts/evidence-chart.js?v=20261202i18n") < index.index("evidence/evidence-panel.js?v=20261202i18n")
+    assert index.index("evidence/evidence-panel.js?v=20261202i18n") < index.index("app.js?v=20261202i18n")
 
 
 def test_wireless_panel_is_loaded_after_players_and_owns_page_controller():
@@ -1221,7 +1221,7 @@ def test_wireless_panel_is_loaded_after_players_and_owns_page_controller():
     assert "wirelessPanel.start(page)" in app
     assert "wirelessPanel.stop()" in app
     assert "wirelessPanel.hasScheduledRefresh()" in app
-    assert "return { start, stop, hasScheduledRefresh, clearInspector, fetchApStatus };" in panel
+    assert "return { start, stop, redraw, hasScheduledRefresh, clearInspector, fetchApStatus };" in panel
     for token in (
         "let wirelessTimer = null;",
         "function renderWirelessKpis(",
@@ -1240,10 +1240,10 @@ def test_wireless_panel_is_loaded_after_players_and_owns_page_controller():
         assert token not in app
     assert "function showWireless(page)" in app
     assert "triggerRescan," in app
-    assert "players.js?v=20260802a" in index
-    assert "wireless/wireless-panel.js?v=20261001c" in index
-    assert index.index("players.js?v=20260802a") < index.index("wireless/wireless-panel.js?v=20261001c")
-    assert index.index("wireless/wireless-panel.js?v=20261001c") < index.index("app.js?v=20261124a")
+    assert "players.js?v=20261202i18n" in index
+    assert "wireless/wireless-panel.js?v=20261202i18n" in index
+    assert index.index("players.js?v=20261202i18n") < index.index("wireless/wireless-panel.js?v=20261202i18n")
+    assert index.index("wireless/wireless-panel.js?v=20261202i18n") < index.index("app.js?v=20261202i18n")
 
 
 def test_tournament_panel_is_loaded_after_players_and_owns_page_controller():
@@ -1257,7 +1257,7 @@ def test_tournament_panel_is_loaded_after_players_and_owns_page_controller():
     assert "tournamentPanel.stop()" in app
     assert "tournamentPanel.refresh(current)" in app
     assert "tournamentPanel.hasScheduledRefresh()" in app
-    assert "return { start, stop, refresh, hasScheduledRefresh };" in panel
+    assert "return { start, stop, refresh, redraw, hasScheduledRefresh };" in panel
     for token in (
         "let tournamentTimer = null;",
         "let tournamentSeq = 0;",
@@ -1291,10 +1291,10 @@ def test_tournament_panel_is_loaded_after_players_and_owns_page_controller():
     assert "startInfraRefresh" not in app
     assert "ispCarousel" not in panel
     assert "controlPanel" not in panel
-    assert "players.js?v=20260802a" in index
-    assert "tournament/tournament-panel.js?v=20260828a" in index
-    assert index.index("players.js?v=20260802a") < index.index("tournament/tournament-panel.js?v=20260828a")
-    assert index.index("tournament/tournament-panel.js?v=20260828a") < index.index("app.js?v=20261124a")
+    assert "players.js?v=20261202i18n" in index
+    assert "tournament/tournament-panel.js?v=20261202i18n" in index
+    assert index.index("players.js?v=20261202i18n") < index.index("tournament/tournament-panel.js?v=20261202i18n")
+    assert index.index("tournament/tournament-panel.js?v=20261202i18n") < index.index("app.js?v=20261202i18n")
 
 
 def test_infra_controller_owns_refresh_rendering_and_isp_lifecycle():
@@ -1311,7 +1311,7 @@ def test_infra_controller_owns_refresh_rendering_and_isp_lifecycle():
     assert "infraController.hasScheduledRefresh()" in app
     assert "infraController.refreshForResize();" in app
     assert "return { createInfraController };" in controller
-    assert "return {\n      start,\n      stop,\n      enterInfraMode,\n      enterTournamentMode,\n      hasScheduledRefresh,\n      refreshForResize\n    };" in controller
+    assert "return {\n      start,\n      stop,\n      redraw,\n      enterInfraMode,\n      enterTournamentMode,\n      hasScheduledRefresh,\n      refreshForResize\n    };" in controller
     for token in (
         "let gaugeTimer = null;",
         "let chartTimer = null;",
@@ -1354,9 +1354,9 @@ def test_infra_controller_owns_refresh_rendering_and_isp_lifecycle():
     assert "isStageFilterActive: () => Boolean(activePage().kind)" in app
     assert "onDataSuccess: () => { lastDataSuccessAt = Date.now(); }" in app
     assert "clearRenderSignatures: () => renderSignatures.clear()" in app
-    assert "infra/infra-controller.js?v=20260828a" in index
-    assert index.index("isp-carousel.js?v=20260731a") < index.index("infra/infra-controller.js?v=20260828a")
-    assert index.index("infra/infra-controller.js?v=20260828a") < index.index("app.js?v=20261124a")
+    assert "infra/infra-controller.js?v=20261202i18n" in index
+    assert index.index("isp-carousel.js?v=20260731a") < index.index("infra/infra-controller.js?v=20261202i18n")
+    assert index.index("infra/infra-controller.js?v=20261202i18n") < index.index("app.js?v=20261202i18n")
 
 
 def test_iperf_controller_is_loaded_after_pure_helpers_and_owns_browser_state_machine():
@@ -1392,7 +1392,7 @@ def test_iperf_controller_is_loaded_after_pure_helpers_and_owns_browser_state_ma
     assert "control/iperf-controller.js?v=20260912a" in index
     assert index.index("iperf.js?v=20260912a") < index.index("control/iperf-controller.js?v=20260912a")
     assert index.index("control/iperf-controller.js?v=20260912a") < index.index("control/delivery-panel.js?v=20260912b")
-    assert index.index("control/delivery-panel.js?v=20260912b") < index.index("app.js?v=20261124a")
+    assert index.index("control/delivery-panel.js?v=20260912b") < index.index("app.js?v=20261202i18n")
 
 
 def test_delivery_panel_owns_operator_actions_and_mounts_existing_iperf_controller_once():
@@ -1436,7 +1436,7 @@ def test_delivery_panel_owns_operator_actions_and_mounts_existing_iperf_controll
     assert "control/delivery-panel.js?v=20260912b" in index
     assert index.index("control/iperf-controller.js?v=20260912a") < index.index("control/delivery-panel.js?v=20260912b")
     assert index.index("control/delivery-panel.js?v=20260912b") < index.index("control/auth-controller.js?v=20260908a")
-    assert index.index("control/auth-controller.js?v=20260908a") < index.index("app.js?v=20261124a")
+    assert index.index("control/auth-controller.js?v=20260908a") < index.index("app.js?v=20261202i18n")
 
 
 def test_auth_controller_owns_control_auth_ui_actions_and_reliable_status_cache():
@@ -1521,7 +1521,7 @@ def test_auth_controller_owns_control_auth_ui_actions_and_reliable_status_cache(
         assert removed_token not in app
         assert removed_token not in api
     assert "control/auth-controller.js?v=20260908a" in index
-    assert index.index("control/auth-controller.js?v=20260908a") < index.index("app.js?v=20261124a")
+    assert index.index("control/auth-controller.js?v=20260908a") < index.index("app.js?v=20261202i18n")
 
 
 def test_incident_registry_owns_control_record_rendering_and_write_actions():
@@ -1560,7 +1560,7 @@ def test_incident_registry_owns_control_record_rendering_and_write_actions():
         assert app_token not in registry
     assert "control/incident-registry.js?v=20260828a" in index
     assert index.index("control/auth-controller.js?v=20260908a") < index.index("control/incident-registry.js?v=20260828a")
-    assert index.index("control/incident-registry.js?v=20260828a") < index.index("app.js?v=20261124a")
+    assert index.index("control/incident-registry.js?v=20260828a") < index.index("app.js?v=20261202i18n")
 
 
 def test_topology_browser_controller_is_extracted_without_owning_refresh_or_data_fetch():
@@ -1592,11 +1592,11 @@ def test_topology_browser_controller_is_extracted_without_owning_refresh_or_data
     assert "topologySeq" not in panel
     assert "topologySignature" not in panel
     assert "shouldRender" not in panel
-    assert "charts/port-panel.js?v=20260930a" in index
-    assert "charts/topology-panel.js?v=20261001e" in index
-    assert index.index("topology.js?v=20261001e") < index.index("charts/port-panel.js?v=20260930a")
-    assert index.index("charts/port-panel.js?v=20260930a") < index.index("charts/topology-panel.js?v=20261001e")
-    assert index.index("charts/topology-panel.js?v=20261001e") < index.index("app.js?v=20261124a")
+    assert "charts/port-panel.js?v=20261202i18n" in index
+    assert "charts/topology-panel.js?v=20261202i18n" in index
+    assert index.index("topology.js?v=20261202i18n") < index.index("charts/port-panel.js?v=20261202i18n")
+    assert index.index("charts/port-panel.js?v=20261202i18n") < index.index("charts/topology-panel.js?v=20261202i18n")
+    assert index.index("charts/topology-panel.js?v=20261202i18n") < index.index("app.js?v=20261202i18n")
 
 
 def test_grafana_device_names_survive_low_frequency_snmp_scrapes():
@@ -1814,17 +1814,17 @@ def test_bigscreen_ping_trend_uses_job_aware_rtt_presentation():
     assert pages.count("quantile_over_time(0.5, probe_icmp_duration_seconds") == 2
     assert pages.count("[30s]") == 3
     assert "pages.js?v=20261116a" in index
-    assert "players.js?v=20260802a" in index
-    assert "api.js?v=20261122a" in index
-    assert "app.js?v=20261124a" in index
-    assert "utils.js?v=20260904a" in index
-    assert "charts/line-chart.js?v=20260908a" in index
+    assert "players.js?v=20261202i18n" in index
+    assert "api.js?v=20261202i18n" in index
+    assert "app.js?v=20261202i18n" in index
+    assert "utils.js?v=20261202i18n" in index
+    assert "charts/line-chart.js?v=20261202i18n" in index
     assert "charts/ping-chart.js?v=20260826a" in index
     assert "metrics/ping-transform.js?v=20260826b" in index
-    assert index.index("utils.js?v=20260904a") < index.index("charts/line-chart.js?v=20260908a")
-    assert index.index("charts/line-chart.js?v=20260908a") < index.index("charts/ping-chart.js?v=20260826a")
-    assert index.index("charts/ping-chart.js?v=20260826a") < index.index("app.js?v=20261124a")
-    assert index.index("metrics/ping-transform.js?v=20260826b") < index.index("app.js?v=20261124a")
+    assert index.index("utils.js?v=20261202i18n") < index.index("charts/line-chart.js?v=20261202i18n")
+    assert index.index("charts/line-chart.js?v=20261202i18n") < index.index("charts/ping-chart.js?v=20260826a")
+    assert index.index("charts/ping-chart.js?v=20260826a") < index.index("app.js?v=20261202i18n")
+    assert index.index("metrics/ping-transform.js?v=20260826b") < index.index("app.js?v=20261202i18n")
     assert "step: true" in evidence_chart
     assert "breakGapSeconds" in evidence_chart
     assert 'if (player.ip) params.set("ip", player.ip)' in app
@@ -1878,9 +1878,9 @@ def test_bigscreen_ping_legend_uses_authoritative_series_status():
     assert 'label: "OFFLINE"' in utils
     assert 'label: "--"' in utils
     assert 'const currentStatus = item.currentStatus === undefined ? "" : `#${item.currentStatus}`;' in utils
-    assert "style.css?v=20261116a" in index
-    assert "utils.js?v=20260904a" in index
-    assert "app.js?v=20261124a" in index
+    assert "style.css?v=20261202i18n" in index
+    assert "utils.js?v=20261202i18n" in index
+    assert "app.js?v=20261202i18n" in index
 
 
 def test_player_targets_keep_recently_offline_seats_visible_for_five_minutes():
@@ -1905,7 +1905,7 @@ def test_tournament_isp_carousel_is_isolated_from_normal_infrastructure_view():
     assert 'screen.className = `screen tournament-mode' in app
     assert '.screen.tournament-mode .isp-grid.isp-paged' in css
     assert "isp-carousel.js?v=20260731a" in index
-    assert "platform.css?v=20261122a" in index
+    assert "platform.css?v=20261202i18n" in index
 
 
 def test_topology_isp_discovery_can_read_librenms_interface_inventory():
@@ -1962,8 +1962,8 @@ def test_large_ping_trend_keeps_every_switch_identifiable():
     assert ".compact-series .side-legend" in css
     assert ".ultra-series .side-legend" in css
     assert "grid-template-columns: repeat(3, minmax(0, 1fr))" in css
-    assert "style.css?v=20261116a" in index
-    assert "app.js?v=20261124a" in index
+    assert "style.css?v=20261202i18n" in index
+    assert "app.js?v=20261202i18n" in index
 
 
 def test_feishu_bridge_does_not_create_librenms_transport():
@@ -2310,3 +2310,34 @@ def test_topology_collector_local_imports_and_config_are_stable():
         assert f"{name}={default}" in read(".env.example")
     assert "留空不画核心 AP" not in read(".env.example")
     assert "python3 /generate-topology-edges.py" in collector
+
+
+def test_bigscreen_bilingual_i18n_contract():
+    index = read("bigscreen/index.html")
+    i18n_js = read("bigscreen/i18n.js")
+    app = read("bigscreen/app.js")
+
+    # Lightweight vanilla JS dictionary loaded after config.js and before UI modules.
+    assert "i18n.js?v=20261202i18n" in index
+    assert index.index("config.js") < index.index("i18n.js?v=20261202i18n")
+    assert index.index("i18n.js?v=20261202i18n") < index.index("utils.js?v=20261202i18n")
+    assert index.index("i18n.js?v=20261202i18n") < index.index("api.js?v=20261202i18n")
+    assert index.index("i18n.js?v=20261202i18n") < index.index("app.js?v=20261202i18n")
+
+    # Global switcher in header; zero external CDN dependencies in index.html.
+    assert 'id="langSwitch"' in index
+    assert 'data-lang="zh-CN"' in index
+    assert 'data-lang="en"' in index
+    assert "https://" not in index
+    assert "http://" not in index
+    assert "//cdn" not in index.lower()
+
+    # Forbidden patterns: no MutationObserver scanning, no navigator.language override.
+    assert "MutationObserver" not in i18n_js
+    assert "navigator.language" not in i18n_js
+    assert 'DEFAULT_LOCALE = "zh-CN"' in i18n_js
+    assert 'STORAGE_KEY = "bigscreen.lang.v1"' in i18n_js
+
+    # Route key strips lang param so language switch never restarts timers or polling.
+    assert "stripLangParam" in app
+    assert "i18n.onChange(" in app

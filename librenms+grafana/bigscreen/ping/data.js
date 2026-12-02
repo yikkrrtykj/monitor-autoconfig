@@ -296,7 +296,11 @@
       dnsOverview: (targets, start, end, signal) => overview(targets, start, end, signal, true) };
   }
 
-  const queryError = (error) => error?.name === "TimeoutError" ? "查询超时" : "查询失败";
+  const queryError = (error) => {
+    const mod = (typeof window !== "undefined" && window.BSI18n) || (typeof globalThis !== "undefined" && globalThis.BSI18n);
+    const t = (key, fallback) => (mod && typeof mod.t === "function" ? mod.t(key) : fallback);
+    return error?.name === "TimeoutError" ? t("app.queryTimeout", "查询超时") : t("app.queryFailed", "查询失败");
+  };
   if (common) module.exports = { createPingData, queryError };
   else window.BSPingData = { createPingData, queryError };
 })();

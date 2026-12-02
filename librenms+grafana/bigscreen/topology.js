@@ -90,6 +90,7 @@
       isps.push({
         kind: "isp",
         name: target.displayName,
+        ...(target.syntheticName ? { syntheticName: target.syntheticName } : {}),
         ip: target.wanIp || target.targetIp,
         probeIp: target.targetIp,
         level: topologyNodeLevel(target),
@@ -108,6 +109,7 @@
     const firewalls = firewallTargets.map((t) => ({
       kind: "firewall",
       name: t.displayName,
+      ...(t.syntheticName ? { syntheticName: t.syntheticName } : {}),
       ip: t.targetIp,
       level: topologyNodeLevel(t),
       latency: t.latency,
@@ -118,6 +120,7 @@
     const cores = targets.filter((t) => t.job === "infra-core-ping").map((t) => ({
       kind: "core",
       name: t.displayName,
+      ...(t.syntheticName ? { syntheticName: t.syntheticName } : {}),
       ip: t.targetIp,
       level: topologyNodeLevel(t),
       latency: t.latency,
@@ -128,6 +131,7 @@
     const dists = targets.filter((t) => t.job === "infra-dist-ping" || !t.job).map((t) => ({
       kind: t.job ? "dist" : "device",
       name: t.displayName,
+      ...(t.syntheticName ? { syntheticName: t.syntheticName } : {}),
       ip: t.targetIp,
       level: topologyNodeLevel(t),
       latency: t.latency,
@@ -148,6 +152,7 @@
     const servers = Array.from(serversByName.values()).map((t) => ({
         kind: "server",
         name: t.displayName,
+        ...(t.syntheticName ? { syntheticName: t.syntheticName } : {}),
         ip: t.targetIp,
         level: topologyNodeLevel(t),
         latency: t.latency,
@@ -745,12 +750,35 @@
     };
   }
 
+  function getI18n() {
+    if (typeof window !== "undefined" && window.BSI18n) return window.BSI18n;
+    if (typeof globalThis !== "undefined" && globalThis.BSI18n) return globalThis.BSI18n;
+    return null;
+  }
+
+  function tr(key, fallback, params) {
+    const mod = getI18n();
+    if (mod && typeof mod.t === "function") return mod.t(key, params);
+    if (!params) return fallback;
+    return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (params[k] != null ? String(params[k]) : m));
+  }
+
   function topologyNodeIcon(kind) {
     return { isp: "🌐", firewall: "🛡", core: "★", dist: "▦", device: "◇", ap: "◉", server: "⚙" }[kind] || "?";
   }
 
   function topologyNodeKindLabel(kind) {
-    return { isp: "ISP", firewall: "防火墙", core: "核心", dist: "接入", device: "设备 · 类型未确认", ap: "AP", server: "服务器" }[kind] || kind;
+    const defaults = {
+      isp: "ISP",
+      firewall: "防火墙",
+      core: "核心",
+      dist: "接入",
+      device: "设备 · 类型未确认",
+      ap: "AP",
+      server: "服务器"
+    };
+    if (!Object.prototype.hasOwnProperty.call(defaults, kind)) return kind;
+    return tr(`topo.kind.${kind}`, defaults[kind]);
   }
 
   function topologyTextWidth(text) {
@@ -778,20 +806,35 @@
           ${fitted(node.name || node.ip, 70, "topology-node-name")}
         </g>`;
       }
-      const latencyText = node.kind === "ap" ? (node.success === true ? "在线" : node.success === false ? "离线" : "未知") : node.success === null ? "状态未知" : Number.isFinite(node.latency)
-        ? formatPingText(node.latency)
-        : (node.kind === "isp" && node.success === true ? "在线" : "");
+      const latencyText = node.kind === "ap"
+        ? (node.success === true ? tr("app.online", "在线") : node.success === false ? tr("app.offline", "离线") : tr("app.unknown", "未知"))
+        : node.success === null
+          ? tr("app.statusUnknown", "状态未知")
+          : Number.isFinite(node.latency)
+            ? formatPingText(node.latency)
+            : (node.kind === "isp" && node.success === true ? tr("app.online", "在线") : "");
       const dataAttrs = `data-idx="${idx}" data-kind="${escapeHtml(node.kind)}" data-name="${escapeHtml(node.name)}" data-ip="${escapeHtml(node.ip || "")}" data-level="${escapeHtml(node.level)}"`;
       const subline = node.ip
-        ? `<text class="topology-node-ip" x="14" y="${node.h - 8}">${escapeHtml(node.kind === "ap" ? `${node.model || "型号未知"} · ${Number.isFinite(node.clients) ? node.clients : "?"} 客户端` : node.ip)}</text>`
+        ? `<text class="topology-node-ip" x="14" y="${node.h - 8}">${escapeHtml(
+          node.kind === "ap"
+            ? tr("topo.apClients", "{model} · {clients} 客户端", {
+                model: node.model || tr("topo.apModelUnknown", "型号未知"),
+                clients: Number.isFinite(node.clients) ? node.clients : "?"
+              })
+            : node.ip
+        )}</text>`
         : "";
-      const nodeName = String(node.name || "?");
+      const rawNodeName = String(node.name || "?");
+      const i18nMod = (typeof window !== "undefined" && window.BSI18n) || (typeof globalThis !== "undefined" && globalThis.BSI18n);
+      const nodeName = i18nMod && typeof i18nMod.formatFallbackName === "function"
+        ? i18nMod.formatFallbackName(rawNodeName, node.syntheticName)
+        : rawNodeName;
       const nameMaxW = node.w - 42;
       const nameFitAttr = topologyTextWidth(nodeName) > nameMaxW
         ? ` textLength="${nameMaxW}" lengthAdjust="spacingAndGlyphs"`
         : "";
       const nodeKindLabel = node.kind === "server" && node.unlocated
-        ? "服务器 · 未定位"
+        ? tr("topo.serverUnlocated", "服务器 · 未定位")
         : topologyNodeKindLabel(node.kind);
       const minimal = ["core", "dist", "device"].includes(node.kind);
       return `

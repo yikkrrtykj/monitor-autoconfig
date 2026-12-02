@@ -1,4 +1,4 @@
-﻿:root {
+:root {
   color-scheme: dark;
   --bg: #000;
   --panel: #000;
@@ -40,7 +40,7 @@ body {
 
 .topbar {
   display: grid;
-  grid-template-columns: clamp(190px, 17vw, 420px) minmax(0, 1fr) clamp(190px, 17vw, 420px);
+  grid-template-columns: clamp(190px, 17vw, 420px) minmax(0, 1fr) clamp(240px, 20vw, 460px);
   align-items: center;
   min-width: 0;
   border: 0;
@@ -114,10 +114,60 @@ body {
   white-space: nowrap;
 }
 
+.topbar-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: clamp(8px, 0.7vw, 14px);
+  min-width: 0;
+}
+
+.lang-switch {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 2px;
+  border: 1px solid rgba(148, 179, 214, 0.28);
+  border-radius: 8px;
+  background: rgba(15, 23, 38, 0.72);
+  gap: 2px;
+}
+
+.lang-switch-btn {
+  border: 0;
+  border-radius: 6px;
+  padding: 4px 8px;
+  min-height: 24px;
+  background: transparent;
+  color: #9cb2cc;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.1;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.lang-switch-btn:hover {
+  color: #e6f0ff;
+}
+
+.lang-switch-btn.is-active,
+.lang-switch-btn[aria-pressed="true"] {
+  background: rgba(91, 160, 255, 0.24);
+  color: #eef5ff;
+}
+
+.lang-switch-btn:focus-visible {
+  outline: 2px solid #7ab3ff;
+  outline-offset: 1px;
+}
+
 .clock {
   display: grid;
   justify-items: end;
   gap: clamp(3px, 0.3vh, 6px);
+  min-width: 0;
   color: var(--text);
 }
 
@@ -125,6 +175,7 @@ body {
   color: #d9e6ff;
   font-size: clamp(16px, 1.05vw, 26px);
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .clock strong {
@@ -849,7 +900,7 @@ body {
   }
 
   .topbar {
-    grid-template-columns: 180px 1fr 180px;
+    grid-template-columns: 160px 1fr 230px;
     padding: 12px;
   }
 
@@ -1323,6 +1374,12 @@ body {
 
   .headline h1 {
     font-size: 20px;
+  }
+
+  .topbar-right {
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 6px 10px;
   }
 
   .clock {

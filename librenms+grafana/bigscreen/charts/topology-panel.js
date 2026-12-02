@@ -1,26 +1,63 @@
 ;(function () {
   'use strict';
 
+  function getI18n() {
+    if (typeof window !== 'undefined' && window.BSI18n) return window.BSI18n;
+    if (typeof globalThis !== 'undefined' && globalThis.BSI18n) return globalThis.BSI18n;
+    return null;
+  }
+
+  function tr(key, fallback, params) {
+    const mod = getI18n();
+    if (mod && typeof mod.t === 'function') return mod.t(key, params);
+    if (!params) return fallback;
+    return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (params[k] != null ? String(params[k]) : m));
+  }
+
+  function formatStatusTime(date) {
+    const mod = getI18n();
+    if (mod && typeof mod.fmt === 'function') return mod.fmt().timeSec.format(date);
+    return date.toLocaleTimeString('zh-CN', { hour12: false });
+  }
+
+  function formatFallbackName(name, meta) {
+    const mod = getI18n();
+    if (mod && typeof mod.formatFallbackName === 'function') return mod.formatFallbackName(name, meta);
+    return name;
+  }
+
+  function formatError(errOrMsg) {
+    const mod = getI18n();
+    if (mod && typeof mod.formatError === 'function') return mod.formatError(errOrMsg);
+    if (!errOrMsg) return '';
+    return typeof errOrMsg === 'object' && typeof errOrMsg.message === 'string' ? errOrMsg.message : String(errOrMsg);
+  }
+
   function haRows(inspector) {
     const ha = inspector.ha;
+    const roleLabel = tr('topo.ha.role', 'HA 角色');
+    const unknownNoSource = tr('topo.ha.unknownNoSource', '未知（暂无可信数据源）');
     if (!ha || ha.source !== 'Hillstone sysHAStatus' || !Array.isArray(ha.units) || !ha.units.length) {
-      return [['HA 角色', '未知（暂无可信数据源）']];
+      return [[roleLabel, unknownNoSource]];
     }
     const states = { none: 'None', init: 'Init', hello: 'Hello', backup: 'Backup', master: 'Master', 'AA-mode': 'AA-mode' };
     const units = ha.units.slice(0, 16).filter((unit) => unit && typeof unit === 'object');
     const stateText = (unit) => {
       const state = unit.fresh === true && Object.prototype.hasOwnProperty.call(states, unit.state) ? states[unit.state] : null;
-      return state || (unit.fresh === true && unit.state === 'vendor-unknown' ? '未知（厂商 slase / 5）' : '未知');
+      return state || (unit.fresh === true && unit.state === 'vendor-unknown'
+        ? tr('topo.ha.vendorUnknown', '未知（厂商 slase / 5）')
+        : tr('app.unknown', '未知'));
     };
-    const summary = (items) => items.map((unit) => `${unit.name || unit.ip || '单元'} ${stateText(unit)}`).join(' · ');
+    const unitFallback = tr('topo.ha.unitFallback', '单元');
+    const summary = (items) => items.map((unit) => `${unit.name || unit.ip || unitFallback} ${stateText(unit)}`).join(' · ');
     const selected = units.filter((unit) => unit.ip === inspector.ip);
     if (selected.length) {
-      const rows = [['HA 角色', selected.length === 1 ? stateText(selected[0]) : '未知']];
+      const rows = [[roleLabel, selected.length === 1 ? stateText(selected[0]) : tr('app.unknown', '未知')]];
       const peers = units.filter((unit) => unit.ip !== inspector.ip);
-      if (peers.length) rows.push(['HA 对端', summary(peers)]);
+      if (peers.length) rows.push([tr('topo.ha.peer', 'HA 对端'), summary(peers)]);
       return rows;
     }
-    return [['HA 集群', summary(units) || '未知（暂无可信数据源）']];
+    return [[tr('topo.ha.cluster', 'HA 集群'), summary(units) || unknownNoSource]];
   }
 
   function createTopologyPanel(dependencies) {
@@ -44,12 +81,21 @@
     try { apVisible = apStorage()?.getItem("topology-ap-visible") === "on"; } catch (error) {}
     const apToggle = document.getElementById("topologyApToggle");
     const apCount = document.getElementById("topologyApCount");
+    let lastApCount = null;
     const updateApControl = () => {
       if (apToggle) {
-        apToggle.textContent = apVisible ? "AP: 显示" : "AP: 隐藏";
+        apToggle.textContent = apVisible ? tr("topo.ap.shown", "AP: 显示") : tr("topo.ap.hidden", "AP: 隐藏");
         apToggle.setAttribute("aria-pressed", String(apVisible));
       }
-      if (apCount) apCount.hidden = !apVisible;
+      if (apCount) {
+        apCount.hidden = !apVisible;
+        if (apVisible && lastApCount) {
+          apCount.textContent = tr("topo.ap.located", "AP {located}/{total} 已定位", {
+            located: lastApCount.located || 0,
+            total: lastApCount.total || 0
+          });
+        }
+      }
     };
     updateApControl();
     if (apToggle) apToggle.onclick = () => {
@@ -62,6 +108,10 @@
       if (dependencies.onApVisibilityChange) dependencies.onApVisibilityChange();
     };
     let lastWiredFrame = null;
+    let lastRenderedFrame = null;
+    let lastStatus = null;
+    let lastError = null;
+    let openDetail = null;
     let topologyNodes = [];
     let inspectorRequest = 0;
     let portsRequest = 0;
@@ -81,6 +131,116 @@
 
     if (portPanel) portPanel.setCloseHandler(() => { portsRequest += 1; });
 
+    function renderDetailState(state) {
+      const detail = detailElement();
+      if (!detail || !state || !state.node) return;
+      const { mode, node, inspector } = state;
+      const syslogUrl = node.ip ? `${location.protocol}//${location.hostname}:3000/d/device-syslog?var-host=${encodeURIComponent(node.ip)}` : "";
+      const latencyIp = topologyLatencyIp(node);
+      const actions = `<div class="topology-detail-actions">
+          ${latencyIp ? `<a class="detail-link" href="/latency?ip=${encodeURIComponent(latencyIp)}">${escapeHtml(tr("topo.detail.latencyLink", "延迟"))}</a>` : ""}
+          ${syslogUrl ? `<a class="detail-link" href="${escapeHtml(syslogUrl)}">Syslog</a>` : ""}
+        </div>`;
+      const header = (name, syntheticMeta) => `<header><strong>${escapeHtml(formatFallbackName(name, syntheticMeta))}</strong><button class="topology-detail-close" type="button" aria-label="${escapeHtml(tr("topo.detail.closeAria", "关闭详情"))}">×</button></header>`;
+      const apLevelText = node.kind === "ap"
+        ? (node.placementLevel === "observed-attachment"
+          ? tr("topo.detail.apObserved", "验证转发位置（物理直连未确认）")
+          : node.placementLevel === "confirmed-direct" ? tr("topo.detail.apConfirmed", "人工确认核心直连") : "—")
+        : "";
+      const apLevelRow = node.kind === "ap"
+        ? `<dt>${escapeHtml(tr("topo.detail.placement", "定位"))}</dt><dd>${escapeHtml(apLevelText)}</dd>`
+        : "";
+      const legacyCard = `${header(node.name, node.syntheticName)}
+        <dl>
+          ${node.kind === "ap" ? `<dt>Hostname</dt><dd>${escapeHtml(node.hostname || "—")}</dd>
+          <dt>${escapeHtml(tr("topo.detail.mgmtIp", "管理 IP"))}</dt><dd>${escapeHtml(node.ip || "—")}</dd>
+          <dt>${escapeHtml(tr("topo.detail.model", "型号"))}</dt><dd>${escapeHtml(node.model || "—")}</dd>
+          <dt>${escapeHtml(tr("topo.detail.status", "状态"))}</dt><dd>${escapeHtml(node.success === true ? tr("app.online", "在线") : node.success === false ? tr("app.offline", "离线") : tr("app.unknown", "未知"))}</dd>
+          <dt>${escapeHtml(tr("topo.detail.latency", "延迟"))}</dt><dd>${Number.isFinite(node.latency) ? formatPingText(node.latency) : "—"}</dd>
+          <dt>VLAN</dt><dd>${node.vlan || "—"}</dd>
+          <dt>${escapeHtml(tr("topo.detail.uplinkPort", "上联端口"))}</dt><dd>${escapeHtml(node.switchPort || "—")}</dd>
+          ${apLevelRow}
+          <dt>${escapeHtml(tr("topo.detail.clients", "客户端"))}</dt><dd>${Number.isFinite(node.clients) ? node.clients : "—"}</dd>` : `<dt>${escapeHtml(tr("topo.detail.type", "类型"))}</dt><dd>${escapeHtml(topologyNodeKindLabel(node.kind))}</dd>
+          <dt>IP</dt><dd>${escapeHtml(node.ip || "—")}</dd>
+          <dt>${escapeHtml(tr("topo.detail.status", "状态"))}</dt><dd>${escapeHtml(node.success === null ? tr("app.statusUnknown", "状态未知") : (node.success === undefined ? tr("app.noDataShort", "无数据") : (node.success ? tr("app.online", "在线") : tr("app.offline", "离线"))))}</dd>
+          <dt>${escapeHtml(tr("topo.detail.latency", "延迟"))}</dt><dd>${Number.isFinite(node.latency) ? formatPingText(node.latency) : "—"}</dd>
+          `}
+        </dl>${actions}`;
+      const bindClose = () => {
+        const closeBtn = detail.querySelector(".topology-detail-close");
+        if (closeBtn) {
+          closeBtn.onclick = () => {
+            inspectorRequest += 1;
+            openDetail = null;
+            closePorts();
+            detail.hidden = true;
+          };
+        }
+      };
+
+      detail.hidden = false;
+      if (mode === "loading") {
+        detail.innerHTML = `${header(node.name, node.syntheticName)}<p class="topology-inspector-loading">${escapeHtml(tr("topo.detail.loading", "节点详情读取中…"))}</p>${actions}`;
+        bindClose();
+        return;
+      }
+      if (mode === "error") {
+        detail.innerHTML = `${legacyCard}<p class="topology-inspector-warnings">${escapeHtml(tr("topo.detail.unavailable", "节点详情暂不可用"))}</p>`;
+        bindClose();
+        return;
+      }
+      if (mode === "inspector" && inspector) {
+        const isAp = node.kind === "ap" || inspector.kind === "unifi-ap";
+        const ports = inspector.ports;
+        const warnings = Array.isArray(inspector.warnings) ? inspector.warnings : [];
+        const connections = inspector.connections;
+        const hasConnectionCounts = connections && Number.isInteger(connections.peers) && connections.peers >= 0
+          && Number.isInteger(connections.aggregates) && connections.aggregates >= 0;
+        const connectionSummary = hasConnectionCounts && !warnings.includes("邻接资料暂不可用")
+          ? tr("topo.detail.connectionsSummary", "邻接 {peers} 台 · 聚合链路 {aggregates} 组", {
+              peers: connections.peers,
+              aggregates: connections.aggregates
+            })
+          : "—";
+        const onlineState = inspector.online === "up"
+          ? tr("app.online", "在线")
+          : inspector.online === "down" ? tr("app.offline", "离线") : tr("app.unknown", "未知");
+        const row = (label, value, haValue = false) => `<dt>${escapeHtml(label)}</dt><dd${haValue ? ' class="topology-ha-value"' : ''}>${escapeHtml(value == null || value === "" ? "—" : String(value))}</dd>`;
+        detail.innerHTML = `
+          ${header(inspector.name || node.name, inspector.name ? null : node.syntheticName)}
+          <dl>
+            ${row("Hostname", inspector.hostname)}${row(tr("topo.detail.mgmtIp", "管理 IP"), inspector.ip)}${row(tr("topo.detail.model", "型号"), inspector.model)}
+            ${row(tr("topo.detail.status", "状态"), onlineState)}${row(tr("topo.detail.latency", "延迟"), Number.isFinite(inspector.latencySeconds) ? formatPingText(inspector.latencySeconds) : isAp && Number.isFinite(node.latency) ? formatPingText(node.latency) : null)}
+            ${isAp ? row("VLAN", node.vlan) + row(tr("topo.detail.uplinkPort", "上联端口"), node.switchPort) + row(tr("topo.detail.placement", "定位"), apLevelText) + row(tr("topo.detail.clients", "客户端"), inspector.clients)
+              : row(tr("topo.detail.ports", "端口"), ports ? tr("topo.detail.portsSummary", "在线 {up} / 离线 {down} / 未知 {unknown}", { up: ports.up, down: ports.down, unknown: ports.unknown }) : null) + row(tr("topo.detail.connections", "连接摘要"), connectionSummary)}
+            ${!isAp && inspector.kind === "hillstone" ? haRows(inspector).map(([label, value]) => row(label, value, true)).join('') : !isAp && node.kind === "firewall" ? row(tr("topo.ha.role", "HA 角色"), tr("topo.ha.unknownNoSource", "未知（暂无可信数据源）")) : ""}
+          </dl>
+          ${warnings.length ? `<div class="topology-inspector-warnings">${warnings.map((warning) => `<p>${escapeHtml(warning)}</p>`).join("")}</div>` : ""}
+          ${actions}
+          ${!isAp && fetchNodePorts && portPanel && (["hillstone", "generic-switch"].includes(inspector.kind) ||
+            (inspector.kind === "cisco" && ["core", "dist"].includes(node.kind)))
+            ? `<div class="topology-detail-actions"><button type="button" class="topology-view-ports">${escapeHtml(inspector.kind !== "cisco" ? tr("topo.detail.viewInterfaces", "查看接口") : tr("topo.detail.viewPorts", "查看端口"))}</button></div>` : ''}
+        `;
+        bindClose();
+        const viewPorts = detail.querySelector(".topology-view-ports");
+        if (viewPorts) viewPorts.onclick = () => {
+          const currentRequest = ++portsRequest;
+          portPanel.loading(node.ip, inspector.kind);
+          fetchNodePorts(node.ip).then((result) => {
+            if (currentRequest !== portsRequest || detail.hidden || !portPanel.isOpen()) return;
+            portPanel.open(result);
+          }).catch((error) => {
+            if (currentRequest !== portsRequest || detail.hidden || !portPanel.isOpen()) return;
+            if (error.status === 401 || error.status === 403) { closePorts(); return; }
+            portPanel.failure();
+          });
+        };
+        return;
+      }
+      detail.innerHTML = legacyCard;
+      bindClose();
+    }
+
     function bindTopologyNodeEvents() {
       const detail = detailElement();
       const canvas = canvasElement();
@@ -88,6 +248,7 @@
         canvas.onclick = (event) => {
           if (event.target.closest && event.target.closest(".topology-node")) return;
           inspectorRequest += 1;
+          openDetail = null;
           closePorts();
           detail.hidden = true;
         };
@@ -100,96 +261,19 @@
           if (!node) return;
           inspectorRequest += 1;
           closePorts();
-          const syslogUrl = node.ip ? `${location.protocol}//${location.hostname}:3000/d/device-syslog?var-host=${encodeURIComponent(node.ip)}` : "";
-          const latencyIp = topologyLatencyIp(node);
-          const actions = `<div class="topology-detail-actions">
-              ${latencyIp ? `<a class="detail-link" href="/latency?ip=${encodeURIComponent(latencyIp)}">延迟</a>` : ""}
-              ${syslogUrl ? `<a class="detail-link" href="${escapeHtml(syslogUrl)}">Syslog</a>` : ""}
-            </div>`;
-          const header = (name) => `<header><strong>${escapeHtml(name)}</strong><button class="topology-detail-close" type="button" aria-label="关闭详情">×</button></header>`;
-          const apLevelText = node.kind === "ap"
-            ? (node.placementLevel === "observed-attachment"
-              ? "验证转发位置（物理直连未确认）"
-              : node.placementLevel === "confirmed-direct" ? "人工确认核心直连" : "—")
-            : "";
-          const apLevelRow = node.kind === "ap" ? `<dt>定位</dt><dd>${escapeHtml(apLevelText)}</dd>` : "";
-          const legacyCard = `${header(node.name)}
-            <dl>
-              ${node.kind === "ap" ? `<dt>Hostname</dt><dd>${escapeHtml(node.hostname || "—")}</dd>
-              <dt>管理 IP</dt><dd>${escapeHtml(node.ip || "—")}</dd>
-              <dt>型号</dt><dd>${escapeHtml(node.model || "—")}</dd>
-              <dt>状态</dt><dd>${node.success === true ? "在线" : node.success === false ? "离线" : "未知"}</dd>
-              <dt>延迟</dt><dd>${Number.isFinite(node.latency) ? formatPingText(node.latency) : "—"}</dd>
-              <dt>VLAN</dt><dd>${node.vlan || "—"}</dd>
-              <dt>上联端口</dt><dd>${escapeHtml(node.switchPort || "—")}</dd>
-              ${apLevelRow}
-              <dt>客户端</dt><dd>${Number.isFinite(node.clients) ? node.clients : "—"}</dd>` : `<dt>类型</dt><dd>${escapeHtml(topologyNodeKindLabel(node.kind))}</dd>
-              <dt>IP</dt><dd>${escapeHtml(node.ip || "—")}</dd>
-              <dt>状态</dt><dd>${node.success === null ? "状态未知" : (node.success === undefined ? "无数据" : (node.success ? "在线" : "离线"))}</dd>
-              <dt>延迟</dt><dd>${Number.isFinite(node.latency) ? formatPingText(node.latency) : "—"}</dd>
-              `}
-            </dl>${actions}`;
           const hasInspector = Boolean(node.ip && ["core", "dist", "device", "firewall", "ap"].includes(node.kind) && fetchNodeInspector);
-          const bindClose = () => {
-            detail.querySelector(".topology-detail-close").onclick = () => { inspectorRequest += 1; closePorts(); detail.hidden = true; };
-          };
-          detail.hidden = false;
-          detail.innerHTML = hasInspector
-            ? `${header(node.name)}<p class="topology-inspector-loading">节点详情读取中…</p>${actions}`
-            : legacyCard;
-          bindClose();
+          openDetail = { mode: hasInspector ? "loading" : "legacy", node, inspector: null };
+          renderDetailState(openDetail);
           if (!hasInspector) return;
           const request = inspectorRequest;
           fetchNodeInspector(node.ip).then((inspector) => {
             if (request !== inspectorRequest || detail.hidden) return;
-            const isAp = node.kind === "ap" || inspector.kind === "unifi-ap";
-            const ports = inspector.ports;
-            const warnings = Array.isArray(inspector.warnings) ? inspector.warnings : [];
-            const connections = inspector.connections;
-            const hasConnectionCounts = connections && Number.isInteger(connections.peers) && connections.peers >= 0
-              && Number.isInteger(connections.aggregates) && connections.aggregates >= 0;
-            const connectionSummary = hasConnectionCounts && !warnings.includes("邻接资料暂不可用")
-              ? `邻接 ${connections.peers} 台 · 聚合链路 ${connections.aggregates} 组` : "—";
-            const state = inspector.online === "up" ? "在线" : inspector.online === "down" ? "离线" : "未知";
-            const row = (label, value, haValue = false) => `<dt>${escapeHtml(label)}</dt><dd${haValue ? ' class="topology-ha-value"' : ''}>${escapeHtml(value == null || value === "" ? "—" : String(value))}</dd>`;
-            detail.innerHTML = `
-              ${header(inspector.name || node.name)}
-              <dl>
-                ${row("Hostname", inspector.hostname)}${row("管理 IP", inspector.ip)}${row("型号", inspector.model)}
-                ${row("状态", state)}${row("延迟", Number.isFinite(inspector.latencySeconds) ? formatPingText(inspector.latencySeconds) : isAp && Number.isFinite(node.latency) ? formatPingText(node.latency) : null)}
-                ${isAp ? row("VLAN", node.vlan) + row("上联端口", node.switchPort) + row("定位", apLevelText) + row("客户端", inspector.clients)
-                  : row("端口", ports ? `在线 ${ports.up} / 离线 ${ports.down} / 未知 ${ports.unknown}` : null) + row("连接摘要", connectionSummary)}
-                ${!isAp && inspector.kind === "hillstone" ? haRows(inspector).map(([label, value]) => row(label, value, true)).join('') : !isAp && node.kind === "firewall" ? row("HA 角色", "未知（暂无可信数据源）") : ""}
-              </dl>
-              ${warnings.length ? `<div class="topology-inspector-warnings">${warnings.map((warning) => `<p>${escapeHtml(warning)}</p>`).join("")}</div>` : ""}
-              ${actions}
-              ${!isAp && fetchNodePorts && portPanel && (["hillstone", "generic-switch"].includes(inspector.kind) ||
-                (inspector.kind === "cisco" && ["core", "dist"].includes(node.kind)))
-                ? `<div class="topology-detail-actions"><button type="button" class="topology-view-ports">${inspector.kind !== "cisco" ? "查看接口" : "查看端口"}</button></div>` : ''}
-            `;
-            bindClose();
-            const viewPorts = detail.querySelector(".topology-view-ports");
-            if (viewPorts) viewPorts.onclick = () => {
-              const currentRequest = ++portsRequest;
-              portPanel.loading(node.ip, inspector.kind);
-              fetchNodePorts(node.ip).then((result) => {
-                if (currentRequest !== portsRequest || detail.hidden || !portPanel.isOpen()) return;
-                portPanel.open(result);
-              }).catch((error) => {
-                if (currentRequest !== portsRequest || detail.hidden || !portPanel.isOpen()) return;
-                if (error.status === 401 || error.status === 403) { closePorts(); return; }
-                portPanel.failure();
-              });
-            };
+            openDetail = { mode: "inspector", node, inspector };
+            renderDetailState(openDetail);
           }).catch((error) => {
             if (request !== inspectorRequest || detail.hidden) return;
-            if (error.status === 401 || error.status === 403) {
-              detail.innerHTML = legacyCard;
-              bindClose();
-              return;
-            }
-            detail.innerHTML = `${legacyCard}<p class="topology-inspector-warnings">节点详情暂不可用</p>`;
-            bindClose();
+            openDetail = { mode: (error.status === 401 || error.status === 403) ? "legacy" : "error", node, inspector: null };
+            renderDetailState(openDetail);
           });
         };
         el.addEventListener("click", handler);
@@ -340,11 +424,19 @@
       const layout = topologyLayout(layers, width, height, edges);
       lastWiredFrame = { layout, width };
       const frame = apVisible && dependencies.appendApLeaves ? dependencies.appendApLeaves(lastWiredFrame, apData) : lastWiredFrame;
-      if (apCount && apVisible) apCount.textContent = `AP ${frame.apCount?.located || 0}/${frame.apCount?.total || 0} 已定位`;
+      lastApCount = frame.apCount || { located: 0, total: 0 };
+      if (apCount && apVisible) {
+        apCount.textContent = tr("topo.ap.located", "AP {located}/{total} 已定位", {
+          located: lastApCount.located || 0,
+          total: lastApCount.total || 0
+        });
+      }
       return frame;
     }
 
     function render(frame) {
+      lastError = null;
+      lastRenderedFrame = frame;
       const canvas = canvasElement();
       topologyNodes = frame.layout.nodes;
       // Keep the original wired SVG viewport, aspect ratio, and pan/zoom. APs
@@ -371,32 +463,74 @@
         const text = el.querySelector(".topology-node-latency");
         if (!node || !text) return;
         if (node.kind === "ap") {
-          const ping = Number.isFinite(node.latency) ? formatPingText(node.latency) : node.success === true ? "在线" : node.success === false ? "离线" : "未知";
+          const ping = Number.isFinite(node.latency)
+            ? formatPingText(node.latency)
+            : node.success === true ? tr("app.online", "在线") : node.success === false ? tr("app.offline", "离线") : tr("app.unknown", "未知");
           text.textContent = `${ping}${node.vlan ? ` · VLAN ${node.vlan}` : ""}`;
           return;
         }
-        text.textContent = node.success === null ? "状态未知" : Number.isFinite(node.latency)
+        text.textContent = node.success === null ? tr("app.statusUnknown", "状态未知") : Number.isFinite(node.latency)
           ? formatPingText(node.latency)
-          : (node.kind === "isp" && node.success === true ? "在线" : "");
+          : (node.kind === "isp" && node.success === true ? tr("app.online", "在线") : "");
+      });
+    }
+
+    function renderStatusText(edges, updatedAt) {
+      const el = document.getElementById("topologyUpdated");
+      if (!el) return;
+      const lldp = edges.length
+        ? tr("topo.status.lldpCount", " · LLDP {n} 条链路", { n: edges.length })
+        : tr("topo.status.lldpNone", " · LLDP 未发现邻居");
+      el.textContent = tr("topo.status.bar", "刷新于 {time} · 拖动平移·滚轮缩放·双击复位{lldp}", {
+        time: formatStatusTime(updatedAt),
+        lldp
       });
     }
 
     function updateStatus(edges) {
-      document.getElementById("topologyUpdated").textContent = `刷新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })} · 拖动平移·滚轮缩放·双击复位${edges.length ? ` · LLDP ${edges.length} 条链路` : " · LLDP 未发现邻居"}`;
+      lastStatus = { edges: Array.isArray(edges) ? edges : [], updatedAt: new Date() };
+      renderStatusText(lastStatus.edges, lastStatus.updatedAt);
     }
 
-    function showError(message) {
+    function showError(errorOrMessage) {
       lastWiredFrame = null;
-      canvasElement().innerHTML = `<div class="topology-error">拓扑数据拉取失败: ${escapeHtml(message || "")}</div>`;
+      lastRenderedFrame = null;
+      lastError = errorOrMessage != null ? errorOrMessage : "";
+      canvasElement().innerHTML = `<div class="topology-error">${escapeHtml(tr("topo.error.fetchFailed", "拓扑数据拉取失败: {message}", { message: formatError(lastError) }))}</div>`;
     }
 
     function clearDetail(preserveWired = false) {
-      if (!preserveWired) lastWiredFrame = null;
+      if (!preserveWired) {
+        lastWiredFrame = null;
+        lastRenderedFrame = null;
+      }
       inspectorRequest += 1;
+      openDetail = null;
       closePorts();
       const detail = detailElement();
       detail.hidden = true;
-      detail.innerHTML = `<div class="topology-empty">点击任意节点查看详情</div>`;
+      detail.innerHTML = `<div class="topology-empty">${escapeHtml(tr("topo.detail.empty", "点击任意节点查看详情"))}</div>`;
+    }
+
+    function redraw() {
+      updateApControl();
+      if (lastError !== null) {
+        canvasElement().innerHTML = `<div class="topology-error">${escapeHtml(tr("topo.error.fetchFailed", "拓扑数据拉取失败: {message}", { message: formatError(lastError) }))}</div>`;
+      } else if (lastRenderedFrame) {
+        render(lastRenderedFrame);
+      }
+      if (lastStatus) {
+        renderStatusText(lastStatus.edges, lastStatus.updatedAt);
+      }
+      const detail = detailElement();
+      if (openDetail && detail && !detail.hidden) {
+        renderDetailState(openDetail);
+      } else if (detail && detail.hidden) {
+        detail.innerHTML = `<div class="topology-empty">${escapeHtml(tr("topo.detail.empty", "点击任意节点查看详情"))}</div>`;
+      }
+      if (portPanel && typeof portPanel.redraw === "function") {
+        portPanel.redraw();
+      }
     }
 
 
@@ -409,7 +543,8 @@
       updateStatus,
       showError,
       clearDetail,
-      resetView
+      resetView,
+      redraw
     };
   }
 

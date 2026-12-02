@@ -64,6 +64,13 @@
     let runSeq = 0;
     let stageDeviceRegexCache = null;
     let ispTrafficResults = [];
+    let lastGaugeState = null;
+    let lastChartState = null;
+
+    function tr(key, fallback) {
+      const mod = (typeof window !== "undefined" && window.BSI18n) || (typeof globalThis !== "undefined" && globalThis.BSI18n);
+      return mod && typeof mod.t === "function" ? mod.t(key) : fallback;
+    }
 
     const ispCarousel = createIspCarousel({
       pageSize: 2,
@@ -162,12 +169,21 @@
           byName.set(key, { ...item, values: [...(item.values || [])] });
           return;
         }
-        byName.set(key, {
+        const merged = {
           ...existing,
           values: mergePointValues(existing.values, item.values, mode || "max")
-        });
+        };
+        if (!item.syntheticName && merged.syntheticName) delete merged.syntheticName;
+        byName.set(key, merged);
       });
       return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+    }
+
+    function formatDisplayName(item) {
+      const mod = (typeof window !== "undefined" && window.BSI18n) || (typeof globalThis !== "undefined" && globalThis.BSI18n);
+      return mod && typeof mod.formatFallbackName === "function"
+        ? mod.formatFallbackName(item.name, item.syntheticName)
+        : item.name;
     }
 
     function renderGaugeGrid(containerId, items, kind, forceRows, forceColumns) {
@@ -186,15 +202,16 @@
       container.innerHTML = "";
 
       if (!items.length) {
-        container.innerHTML = '<div class="empty-state">暂无数据</div>';
+        container.innerHTML = `<div class="empty-state">${escapeHtml(tr("app.noData", "暂无数据"))}</div>`;
         return layout;
       }
 
       items.forEach((item) => {
         const formatted = formatter(item.value);
+        const label = formatDisplayName(item);
         const card = document.createElement("article");
         card.className = `gauge-item gauge-${kind}`;
-        card.title = item.name;
+        card.title = label;
         card.style.setProperty("--gauge-color", gaugeColor(kind, item.value));
         card.style.setProperty("--gauge-fill", String(gaugePercent(kind, item.value) * 100));
         card.innerHTML = `
@@ -208,7 +225,7 @@
             </svg>
             <div class="gauge-number"><strong>${formatted.value}</strong><span>${formatted.unit}</span></div>
           </div>
-          <div class="gauge-name">${escapeHtml(item.name)}</div>
+          <div class="gauge-name">${escapeHtml(label)}</div>
         `;
         container.appendChild(card);
       });
@@ -236,11 +253,11 @@
       if (compactTournamentChart && pageState.pageCount > 1) {
         const pager = document.createElement("nav");
         pager.className = "isp-pager";
-        pager.setAttribute("aria-label", "ISP 图表翻页");
+        pager.setAttribute("aria-label", tr("chart.ispPagerAria", "ISP 图表翻页"));
         pager.innerHTML = `
-          <button type="button" class="isp-page-button isp-page-previous" aria-label="上一页" ${pageState.canPrevious ? "" : "disabled"}>‹</button>
+          <button type="button" class="isp-page-button isp-page-previous" aria-label="${escapeHtml(tr("chart.prevPage", "上一页"))}" ${pageState.canPrevious ? "" : "disabled"}>‹</button>
           <span class="isp-page-status">${pageState.pageNumber} / ${pageState.pageCount}</span>
-          <button type="button" class="isp-page-button isp-page-next" aria-label="下一页" ${pageState.canNext ? "" : "disabled"}>›</button>
+          <button type="button" class="isp-page-button isp-page-next" aria-label="${escapeHtml(tr("chart.nextPage", "下一页"))}" ${pageState.canNext ? "" : "disabled"}>›</button>
         `;
         pager.querySelector(".isp-page-previous").addEventListener("click", () => ispCarousel.move(-1));
         pager.querySelector(".isp-page-next").addEventListener("click", () => ispCarousel.move(1));
@@ -317,29 +334,34 @@
         const networkPing = dedupeInfraItems(classified.network, "max");
         const serverPing = dedupeInfraItems(classified.servers, "max");
         const visibleNetworkPing = visibleInfraItems(networkPing);
-        const networkLayout = renderGaugeGrid("pingGaugeGrid", visibleNetworkPing, "ping");
-        // Servers aren't stage devices (skip the stage filter). Keep their cells
-        // the same width as the network-device cells instead of stretching one
-        // server across the entire panel.
-        renderGaugeGrid(
-          "pingServerGaugeGrid",
-          serverPing,
-          "ping",
-          1,
-          Math.max(networkLayout.columns, serverPing.length)
-        );
-        // 没有服务器 ping 数据就整段隐藏，不显示"服务器 暂无数据"。
-        setVisible("serverGaugesWrap", serverPing.length > 0);
-        renderGaugeGrid("uptimeGaugeGrid", visibleInfraItems(dedupeInfraItems(renameListWithInfraMap(uptimeItems, nameMap), "max")), "uptime");
+        const visibleUptime = visibleInfraItems(dedupeInfraItems(renameListWithInfraMap(uptimeItems, nameMap), "max"));
+        lastGaugeState = { visibleNetworkPing, serverPing, visibleUptime };
+        paintGauges(lastGaugeState);
         onDataSuccess();
       } catch (error) {
         if (seq !== gaugeSeq) return;
-        renderGaugeGrid("pingGaugeGrid", [], "ping");
-        renderGaugeGrid("pingServerGaugeGrid", [], "ping");
-        setVisible("serverGaugesWrap", false);
-        renderGaugeGrid("uptimeGaugeGrid", [], "uptime");
+        lastGaugeState = { visibleNetworkPing: [], serverPing: [], visibleUptime: [] };
+        paintGauges(lastGaugeState);
         console.error(error);
       }
+    }
+
+    function paintGauges(state) {
+      if (!state) return;
+      const networkLayout = renderGaugeGrid("pingGaugeGrid", state.visibleNetworkPing, "ping");
+      // Servers aren't stage devices (skip the stage filter). Keep their cells
+      // the same width as the network-device cells instead of stretching one
+      // server across the entire panel.
+      renderGaugeGrid(
+        "pingServerGaugeGrid",
+        state.serverPing,
+        "ping",
+        1,
+        Math.max(networkLayout.columns, state.serverPing.length)
+      );
+      // 没有服务器 ping 数据就整段隐藏，不显示"服务器 暂无数据"。
+      setVisible("serverGaugesWrap", state.serverPing.length > 0);
+      renderGaugeGrid("uptimeGaugeGrid", state.visibleUptime, "uptime");
     }
 
     async function refreshCharts() {
@@ -363,6 +385,7 @@
           successSeries: activePingSuccessSeries
         });
         const activeLossSeries = visibleInfraSeries(mergeInfraSeries(renameListWithInfraMap(filterDeployed(lossSeries, (s) => s.name), nameMap), "max"));
+        lastChartState = { displayLatencySeries, activeLossSeries, ispTraffic, failed: false };
         if (shouldRender("pingTrendChart", seriesSignature(displayLatencySeries))) {
           renderPingChart({
             containerId: "pingTrendChart",
@@ -380,6 +403,7 @@
         onDataSuccess();
       } catch (error) {
         if (seq !== chartSeq) return;
+        lastChartState = { displayLatencySeries: [], activeLossSeries: [], ispTraffic: [], failed: true };
         deleteRenderSignature("pingTrendChart");
         deleteRenderSignature("lossHeatmap");
         deleteRenderSignature("ispGrid");
@@ -387,6 +411,29 @@
         renderLossHeatmap("lossHeatmap", []);
         renderNoData(document.getElementById("ispGrid"));
         console.error(error);
+      }
+    }
+
+    function redraw() {
+      if (!hasScheduledRefresh()) return;
+      if (lastGaugeState) paintGauges(lastGaugeState);
+      if (lastChartState) {
+        deleteRenderSignature("pingTrendChart");
+        deleteRenderSignature("lossHeatmap");
+        deleteRenderSignature("ispGrid");
+        if (lastChartState.failed) {
+          renderNoData(document.getElementById("pingTrendChart"));
+          renderLossHeatmap("lossHeatmap", []);
+          renderNoData(document.getElementById("ispGrid"));
+        } else {
+          renderPingChart({
+            containerId: "pingTrendChart",
+            series: lastChartState.displayLatencySeries,
+            tournamentMode: Boolean(document.querySelector(".screen.tournament-mode"))
+          });
+          renderLossHeatmap("lossHeatmap", lastChartState.activeLossSeries);
+          renderIspPanels(lastChartState.ispTraffic);
+        }
       }
     }
 
@@ -409,6 +456,8 @@
       runSeq++;
       gaugeSeq++;
       chartSeq++;
+      lastGaugeState = null;
+      lastChartState = null;
       ispCarousel.deactivate();
       if (gaugeTimer) {
         window.clearInterval(gaugeTimer);
@@ -445,6 +494,7 @@
     return {
       start,
       stop,
+      redraw,
       enterInfraMode,
       enterTournamentMode,
       hasScheduledRefresh,

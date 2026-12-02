@@ -18,13 +18,48 @@
   const csvText = (value) => /^[\t\r\n]|^\s*[=+\-@]/.test(value) ? "'" + value : value;
   const sameRange = (a, b) => a.start === b.start && a.end === b.end;
 
+  function i18n() {
+    return typeof window !== "undefined" ? window.BSI18n : null;
+  }
+
+  function tr(key, fallback, params) {
+    const mod = i18n();
+    if (mod && typeof mod.t === "function") return mod.t(key, params);
+    if (!params) return fallback;
+    return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (params[k] != null ? String(params[k]) : m));
+  }
+
+  function displayName(target) {
+    if (target.dns && !target.address) return tr("ping.custom.domainFallback", "域名目标");
+    if (target.category === "player" && !target.metric?.display_name && (target.metric?.team || target.metric?.seat)) {
+      const { team, seat, network } = target.metric;
+      const net = network && window.BSUtils?.networkLabel ? window.BSUtils.networkLabel(network) : network;
+      return [
+        team && tr("player.seatTag", "队 {team}", { team }),
+        seat && tr("player.seatNum", "座 {seat}", { seat }),
+        net
+      ].filter(Boolean).join(" · ");
+    }
+    const mod = i18n();
+    return mod && typeof mod.formatFallbackName === "function"
+      ? mod.formatFallbackName(target.name, target.syntheticName)
+      : target.name;
+  }
+
   function duration(seconds) {
     let remaining = Math.round(seconds * 1000);
-    return [[86400000, "天"], [3600000, "小时"], [60000, "分钟"], [1000, "秒"], [1, "毫秒"]].map(([unit, label]) => {
+    const units = [
+      [86400000, tr("unit.day", "天")],
+      [3600000, tr("unit.hour", "小时")],
+      [60000, tr("unit.minute", "分钟")],
+      [1000, tr("unit.second", "秒")],
+      [1, tr("unit.millisecond", "毫秒")]
+    ];
+    return units.map(([unit, label]) => {
       const count = Math.floor(remaining / unit);
       remaining %= unit;
       return count ? count + " " + label : "";
-    }).filter(Boolean).join(" ") || "0 秒";
+    }).filter(Boolean).join(" ") || ("0 " + tr("unit.second", "秒"));
   }
 
   function createHistoryPanel({ byId, data, run, cancel, replaceUrl, back }) {
@@ -43,20 +78,41 @@
     let pin = null;
     let plot = null;
     let rawPlot = null;
+    let activeError = null;
+    let routeInvalid = false;
+    let historyState = "idle";
+    let historyFailedReason = null;
 
-    function error(message = "") { byId("HistoryError").textContent = message; }
+    function renderError() {
+      byId("HistoryError").textContent = activeError
+        ? tr(activeError.key, activeError.fallback, activeError.params)
+        : "";
+    }
+
+    function error(key = "", fallback = "", params) {
+      activeError = key ? { key, fallback: fallback || key, params } : null;
+      renderError();
+    }
 
     function identity() {
       const singleDomain = targets.length === 1 && targets[0].dns;
-      byId("HistoryTitle").textContent = singleDomain ? targets[0].name : "Ping 历史";
-      byId("Selected").innerHTML = targets.map((target, index) => `
+      byId("HistoryTitle").textContent = singleDomain
+        ? displayName(targets[0])
+        : tr("ping.history.title", "Ping 历史");
+      byId("Selected").innerHTML = targets.map((target, index) => {
+        const name = displayName(target);
+        const ipPart = target.ip
+          ? (target.dns ? tr("ping.history.currentResolved", "现解析 {ip}", { ip: target.ip }) : target.ip)
+          : "";
+        return `
         <div class="ping-history-target" style="--ping-series:${charts.colors[index]}">
-          <strong>${esc(target.name)}</strong><small>${esc(
-            [target.friendlyName, target.ip ? (target.dns ? "现解析 " : "") + target.ip : "", model.groupLabel(target)]
+          <strong>${esc(name)}</strong><small>${esc(
+            [target.friendlyName, ipPart, model.groupLabel(target)]
               .filter(Boolean).join(" · "))}</small>
           <span class="ping-badge" data-state="${target.status ?? "UNKNOWN"}">${target.status ?? "UNKNOWN"}</span>
-          ${targets.length > 1 ? `<button type="button" data-remove="${index}" aria-label="移除 ${esc(target.name)}">×</button>` : ""}
-        </div>`).join("");
+          ${targets.length > 1 ? `<button type="button" data-remove="${index}" aria-label="${esc(tr("ping.wall.removeAria", "移除 {name}", { name }))}">×</button>` : ""}
+        </div>`;
+      }).join("");
     }
 
     function renderSegments() {
@@ -64,14 +120,16 @@
       byId("DnsHistory").hidden = domains.length === 0;
       byId("DnsSegments").innerHTML = domains.map((target) => {
         const segments = dnsHistory.ranges(target, range.start, range.end);
-        return `<section><strong>${esc(target.name)}</strong>
-          <small>${segments.length} 个解析分段 · 未确认分段仅保留来源和原始记录</small>
+        return `<section><strong>${esc(displayName(target))}</strong>
+          <small>${esc(tr("ping.history.dnsSegCount", "{n} 个解析分段 · 未确认分段仅保留来源和原始记录", { n: segments.length }))}</small>
           ${segments.slice(-100).map((segment) => `<div>
-            ${esc(segment.address)} · ${esc(segment.ip)} · 代次 ${segment.generation}
-            <small>${timeline.time(segment.start)} — ${segment.end === null ? "当前" : timeline.time(segment.end)}
-            · ${segment.sampleNotBefore == null ? "未确认采样" : "采样严格晚于 " + timeline.time(segment.sampleNotBefore)}</small>
+            ${esc(segment.address)} · ${esc(segment.ip)} · ${esc(tr("ping.history.generation", "代次 {n}", { n: segment.generation }))}
+            <small>${timeline.time(segment.start)} — ${segment.end === null ? esc(tr("ping.history.current", "当前")) : timeline.time(segment.end)}
+            · ${segment.sampleNotBefore == null
+              ? esc(tr("ping.history.unverifiedSample", "未确认采样"))
+              : esc(tr("ping.history.sampleAfter", "采样严格晚于 {time}", { time: timeline.time(segment.sampleNotBefore) }))}</small>
           </div>`).join("")}
-          ${segments.length > 100 ? "<small>显示最近 100 段。缩小范围可查看更早分段。</small>" : ""}
+          ${segments.length > 100 ? `<small>${esc(tr("ping.history.dnsTruncated", "显示最近 100 段。缩小范围可查看更早分段。"))}</small>` : ""}
         </section>`;
       }).join("");
     }
@@ -94,13 +152,18 @@
       later.disabled = !forwardSpan;
       earlier.value = String(-backSpan);
       later.value = String(forwardSpan);
-      earlier.textContent = "← 前 " + duration(backSpan || span);
-      later.textContent = "后 " + duration(forwardSpan || span) + " →";
+      earlier.textContent = tr("ping.history.earlier", "← 前 {dur}", { dur: duration(backSpan || span) });
+      later.textContent = tr("ping.history.later", "后 {dur} →", { dur: duration(forwardSpan || span) });
       byId("RangeStart").value = localInput(range.start);
       byId("RangeEnd").value = localInput(range.end);
-      const mode = span > model.maxRaw ? "聚合 · RTT 为抽样趋势，丢包按完整探测分桶" : "原始样本";
-      byId("HistoryCaption").textContent =
-        `当前查询（${duration(span)}） ${timeline.time(range.start)} 至 ${timeline.time(range.end)} · ${mode}`;
+      const mode = span > model.maxRaw
+        ? tr("ping.history.modeAgg", "聚合 · RTT 为抽样趋势，丢包按完整探测分桶")
+        : tr("ping.history.modeRaw", "原始样本");
+      byId("HistoryCaption").textContent = tr(
+        "ping.history.caption",
+        "当前查询（{dur}） {start} 至 {end} · {mode}",
+        { dur: duration(span), start: timeline.time(range.start), end: timeline.time(range.end), mode }
+      );
       byId("Presets").querySelectorAll("[data-span]").forEach((button) => {
         button.setAttribute("aria-pressed", String(history.presets[button.dataset.span] === span));
       });
@@ -109,7 +172,12 @@
     function renderPins() {
       plot?.marker(pin?.time);
       rawPlot?.marker(pin?.time);
-      byId("Pinned").innerHTML = pin ? `<h4>${pin.aggregated ? "已固定聚合桶" : "已固定"} · ${timeline.time(pin.time)}</h4>${timeline.describe(pin)}` : "";
+      const pinHead = pin
+        ? (pin.aggregated
+          ? tr("ping.history.pinnedAgg", "已固定聚合桶 · {time}", { time: timeline.time(pin.time) })
+          : tr("ping.history.pinnedRaw", "已固定 · {time}", { time: timeline.time(pin.time) }))
+        : "";
+      byId("Pinned").innerHTML = pin ? `<h4>${esc(pinHead)}</h4>${timeline.describe(pin)}` : "";
       byId("ClearPin").hidden = !pin;
       byId("Cursor").value = localInput(pin?.time ?? range.end);
     }
@@ -123,14 +191,24 @@
         ) : model.rawStats(points, span, target.interval);
         const fields = [["P50", charts.fmt(stats.p50)], ["P95", charts.fmt(stats.p95)], ["Max", charts.fmt(stats.max)],
           ["STDDEV", charts.fmt(stats.stddev)], ["Loss", pct(stats.loss)]];
+        const genText = target.generation
+          ? " · " + tr("ping.history.generation", "代次 {n}", { n: target.generation })
+          : "";
         return `<article class="ping-metrics-card" style="--ping-series:${charts.colors[index % charts.colors.length]}">
-          <h4>${esc(target.name)} · ${esc(target.ip)}${target.generation ? " · 代次 " + target.generation : ""}</h4>
+          <h4>${esc(displayName(target))} · ${esc(target.ip)}${esc(genText)}</h4>
           <dl>${fields.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("")}</dl>
-          <small>${stats.success} 成功 · ${stats.failed} 失败 · 采样覆盖 ${pct(stats.coverage * 100)}（按 ${duration(span)}）<br>
-          ${target.generation ? `覆盖范围 ${timeline.time(from)} — ${timeline.time(to)}<br>` : ""}
-          ${aggregated ? "缩小至 1 小时内查看原始 RTT 统计" : `${stats.rttSamples} 个有效 RTT 样本`}</small>
+          <small>${esc(tr("ping.history.statsLine", "{success} 成功 · {failed} 失败 · 采样覆盖 {coverage}（按 {dur}）", {
+            success: stats.success,
+            failed: stats.failed,
+            coverage: pct(stats.coverage * 100),
+            dur: duration(span)
+          }))}<br>
+          ${target.generation ? `${esc(tr("ping.history.coverRange", "覆盖范围 {from} — {to}", { from: timeline.time(from), to: timeline.time(to) }))}<br>` : ""}
+          ${aggregated
+            ? esc(tr("ping.history.zoomForRaw", "缩小至 1 小时内查看原始 RTT 统计"))
+            : esc(tr("ping.history.validRtt", "{n} 个有效 RTT 样本", { n: stats.rttSamples }))}</small>
         </article>`;
-      }).join("") || '<p class="ping-empty">当前范围没有已确认的探测统计。</p>';
+      }).join("") || `<p class="ping-empty">${esc(tr("ping.history.noStats", "当前范围没有已确认的探测统计。"))}</p>`;
     }
 
     function seriesFor(rows, start, end) {
@@ -157,14 +235,23 @@
       const rows = overview.raw ? overview.data : drill.data;
       const { start, end, selected, historyClipped, loadClipped } =
         history.statisticsWindow(range, loaded, pin.time, Number(statsField.value));
-      const reasons = [historyClipped && "历史查询边界", loadClipped && "下钻加载范围不足"].filter(Boolean);
+      const reasons = [
+        historyClipped && tr("ping.history.clipHistory", "历史查询边界"),
+        loadClipped && tr("ping.history.clipLoad", "下钻加载范围不足")
+      ].filter(Boolean);
       const actual = duration(Math.max(0, end - start));
-      const limit = reasons.length ? "（受限于" + reasons.join("、") + "）" : "";
-      byId("DrillStatistics").querySelector("h4").textContent =
-        `固定点原始窗口统计 · 所选 ${duration(selected)} · 实际 ${actual}${limit} · ${timeline.time(start)} — ${timeline.time(end)}`;
+      const sep = i18n()?.isEnglish?.() ? ", " : "、";
+      const limit = reasons.length
+        ? tr("ping.history.clipPrefix", "（受限于{reasons}）", { reasons: reasons.join(sep) })
+        : "";
+      byId("DrillStatistics").querySelector("h4").textContent = tr(
+        "ping.history.drillHeader",
+        "固定点原始窗口统计 · 所选 {selected} · 实际 {actual}{limit} · {start} — {end}",
+        { selected: duration(selected), actual, limit, start: timeline.time(start), end: timeline.time(end) }
+      );
       const metrics = byId("DrillMetrics");
       if (end <= start) {
-        metrics.innerHTML = '<p class="ping-empty">固定点前没有已加载的统计区间。</p>';
+        metrics.innerHTML = `<p class="ping-empty">${esc(tr("ping.history.noLoadedBeforePin", "固定点前没有已加载的统计区间。"))}</p>`;
         return;
       }
       const series = targets.map((target) => ({
@@ -180,13 +267,16 @@
       byId("Export").disabled = !drill?.data || ![...drill.data.values()].some((rows) => rows.length);
       raw.innerHTML = "";
       renderDrillSummary();
-      byId("Events").innerHTML = '<tr><td colspan="4">该窗口没有探测记录</td></tr>';
+      byId("Events").innerHTML = `<tr><td colspan="4">${esc(tr("ping.history.noEvents", "该窗口没有探测记录"))}</td></tr>`;
       if (!drill) {
-        byId("DrillCaption").textContent = "长区间仅显示聚合统计。固定一个聚合桶可下钻原始记录。";
+        byId("DrillCaption").textContent = tr("ping.history.longRangeHint", "长区间仅显示聚合统计。固定一个聚合桶可下钻原始记录。");
         return;
       }
-      const { start, end, data: rows, failed } = drill;
-      const info = failed || (!rows ? "正在读取原始样本…" : "UTC CSV 使用此原始窗口");
+      const { start, end, data: rows, failed, failedReason } = drill;
+      const failedText = failedReason ? queryError(failedReason) : failed;
+      const info = failedText || (!rows
+        ? tr("ping.history.loadingRaw", "正在读取原始样本…")
+        : tr("ping.history.csvRangeNote", "UTC CSV 使用此原始窗口"));
       byId("DrillCaption").textContent = `${timeline.time(start)} — ${timeline.time(end)} · ${info}`;
       if (!rows) return;
       if (!overview?.raw && end > start) {
@@ -205,8 +295,11 @@
         .sort((a, b) => pin ? Math.abs(a.point.t - pin.time) - Math.abs(b.point.t - pin.time) ||
           Number(b.target.key === pin.targetKey) - Number(a.target.key === pin.targetKey) : b.point.t - a.point.t);
       byId("Events").innerHTML = events.length ? events.slice(0, 20).map(({ target, point }) => `
-        <tr><td>${esc(timeline.time(point.t))}</td><td>${esc(point.segment?.address || target.name)} · ${esc(point.ip || target.ip)}</td>
-        <td>${history.sampleStatus(point)}${target.dns ? (point.verified ? " · 代次 " + point.segment.generation : " · 未确认原始记录") : ""}</td><td>${charts.fmt(point.rtt)}</td></tr>`).join("") : '<tr><td colspan="4">该窗口没有探测记录</td></tr>';
+        <tr><td>${esc(timeline.time(point.t))}</td><td>${esc(point.segment?.address || displayName(target))} · ${esc(point.ip || target.ip)}</td>
+        <td>${esc(history.sampleStatus(point))}${target.dns ? (point.verified
+          ? " · " + esc(tr("ping.history.generation", "代次 {n}", { n: point.segment.generation }))
+          : " · " + esc(tr("ping.history.unverifiedRecord", "未确认原始记录"))) : ""}</td><td>${charts.fmt(point.rtt)}</td></tr>`).join("")
+        : `<tr><td colspan="4">${esc(tr("ping.history.noEvents", "该窗口没有探测记录"))}</td></tr>`;
     }
 
     function refreshDrill() {
@@ -229,7 +322,7 @@
       run("drill", (signal) => data.raw(targets, start, end, signal), (rows) => {
         drill = { start, end, data: rows };
         renderRaw();
-      }, (reason) => { drill = { start, end, failed: queryError(reason) }; renderRaw(); });
+      }, (reason) => { drill = { start, end, failed: queryError(reason), failedReason: reason }; renderRaw(); });
     }
 
     function clearPin() {
@@ -259,12 +352,20 @@
 
     function locate(t) {
       if (!Number.isFinite(t) || t < range.start || t > range.end || !overview) {
-        error("请选择当前图上的时间点。");
+        error("ping.history.selectValidPoint", "请选择当前图上的时间点。");
         return;
       }
       const pick = history.selection(overview.series, t, !overview.raw);
       if (pick.canPin) setPin(pick);
-      else error("此处无原始样本。");
+      else error("ping.history.noRawHere", "此处无原始样本。");
+    }
+
+    function renderOverviewFromCache() {
+      if (!overview || !range) return;
+      plot?.dispose();
+      plot = graph(main, overview.series, range.start, range.end, !overview.raw, false);
+      byId("OverviewLoss").innerHTML = charts.heatmap(overview.series);
+      statistics(byId("Metrics"), overview.series, range.start, range.end, !overview.raw);
     }
 
     function refreshHistory() {
@@ -273,7 +374,9 @@
       plot?.dispose();
       plot = null;
       overview = drill = pin = null;
-      main.textContent = "正在读取历史数据…";
+      historyState = "loading";
+      historyFailedReason = null;
+      main.textContent = tr("ping.history.loadingHistory", "正在读取历史数据…");
       byId("Metrics").innerHTML = byId("OverviewLoss").innerHTML = "";
       renderPins();
       renderRaw();
@@ -287,6 +390,7 @@
         return { resolved, rows };
       }, ({ resolved, rows }) => {
         targets = resolved;
+        historyState = "ready";
         identity();
         renderSegments();
         const series = isRaw ? seriesFor(rows, start, end) : targets.map((target) => {
@@ -294,11 +398,13 @@
           return { target, ...result, gap: result.step * 1.5 };
         });
         overview = { data: rows, series, raw: isRaw };
-        plot = graph(main, series, start, end, !isRaw, false);
-        byId("OverviewLoss").innerHTML = charts.heatmap(series);
-        statistics(byId("Metrics"), series, start, end, !isRaw);
+        renderOverviewFromCache();
         refreshDrill();
-      }, (reason) => { main.textContent = `历史${queryError(reason)}。可使用刷新重试。`; });
+      }, (reason) => {
+        historyState = "error";
+        historyFailedReason = reason;
+        main.textContent = tr("ping.history.loadFailed", "历史{err}。可使用刷新重试。", { err: queryError(reason) });
+      });
     }
 
     function apply(next, action) {
@@ -322,7 +428,10 @@
 
     function zoom(start, end) {
       const next = history.validateRange(start, end, now());
-      if (!next || end - start < history.minZoom) { error("拖选范围至少 30 秒。"); return; }
+      if (!next || end - start < history.minZoom) {
+        error("ping.history.minZoomError", "拖选范围至少 30 秒。");
+        return;
+      }
       apply(next, "remember");
     }
 
@@ -364,7 +473,10 @@
     });
     byId("HistoryApply").addEventListener("click", () => {
       const next = history.validateRange(fromInput(byId("RangeStart")), fromInput(byId("RangeEnd")), now());
-      if (!next) { error("请输入有效的起止时间，范围最长 7 天，结束时间不能晚于当前时间。"); return; }
+      if (!next) {
+        error("ping.history.invalidRange", "请输入有效的起止时间，范围最长 7 天，结束时间不能晚于当前时间。");
+        return;
+      }
       home = next;
       apply(next, "reset");
     });
@@ -386,7 +498,7 @@
       if (!bucket) return;
       const pick = history.bucketSelection(series, bucket, !overview.raw);
       if (pick) setPin(pick);
-      else error("此处无原始样本。");
+      else error("ping.history.noRawHere", "此处无原始样本。");
     });
     statsField.addEventListener("change", refreshDrill);
     byId("Failures").addEventListener("change", renderEvents);
@@ -403,10 +515,13 @@
     function start(route, known) {
       targets = route.targets;
       at = route.at;
+      routeInvalid = Boolean(route.invalid);
       const visible = targets.length > 0;
       byId("HistoryBody").hidden = !visible;
       byId("HistoryEmpty").hidden = visible;
-      byId("HistoryEmpty").textContent = route.invalid ? "无法识别链接中的设备身份。" : "请先在监控墙选择设备。";
+      byId("HistoryEmpty").textContent = routeInvalid
+        ? tr("ping.history.invalidTargetLink", "无法识别链接中的设备身份。")
+        : tr("ping.history.selectFromWall", "请先在监控墙选择设备。");
       byId("HistoryTitle").focus({ preventScroll: true });
       if (!visible) return;
       const knownKeys = new Map(known.map((target) => [target.key, target]));
@@ -416,9 +531,31 @@
       historyStack.length = 0;
       statsField.value = String(model.defaultStats);
       byId("Failures").checked = false;
-      error(route.invalid ? "链接中有无法识别的设备，已显示其余设备。" : "");
+      if (routeInvalid) error("ping.history.partialInvalidTargets", "链接中有无法识别的设备，已显示其余设备。");
+      else error();
       renderRangeControls();
       refreshHistory();
+    }
+
+    function redraw() {
+      const visible = targets.length > 0;
+      byId("HistoryEmpty").textContent = routeInvalid
+        ? tr("ping.history.invalidTargetLink", "无法识别链接中的设备身份。")
+        : tr("ping.history.selectFromWall", "请先在监控墙选择设备。");
+      if (!visible || !range) return;
+      identity();
+      renderError();
+      renderRangeControls();
+      if (historyState === "loading") {
+        main.textContent = tr("ping.history.loadingHistory", "正在读取历史数据…");
+      } else if (historyState === "error") {
+        main.textContent = tr("ping.history.loadFailed", "历史{err}。可使用刷新重试。", { err: queryError(historyFailedReason) });
+      } else if (overview) {
+        renderSegments();
+        renderOverviewFromCache();
+      }
+      renderPins();
+      renderRaw();
     }
 
     function stop() {
@@ -426,9 +563,11 @@
       rawPlot?.dispose();
       plot = rawPlot = null;
       overview = drill = pin = null;
+      historyState = "idle";
+      historyFailedReason = null;
     }
 
-    return { start, stop, snapshot };
+    return { start, stop, snapshot, redraw };
   }
 
   window.BSPingDetail = { createHistoryPanel, localInput };

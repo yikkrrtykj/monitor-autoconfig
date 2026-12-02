@@ -692,12 +692,17 @@ async function main() {
     if (baseline.size) {
       const before = await verifyBudget(browser, baseline);
       const addedBcScript = "GET script /infra/traffic-bc.js";
+      const addedI18nScript = "GET script /i18n.js";
       assert.equal(after.startupRequests.filter((x) => x === addedBcScript).length, 1,
         "exactly one B/C presentation module must be loaded");
-      // A baseline already running B/C includes this module.
-      const expectedStartup = before.startupRequests.includes(addedBcScript)
-        ? before.startupRequests
-        : [...before.startupRequests, addedBcScript].sort();
+      assert.equal(after.startupRequests.filter((x) => x === addedI18nScript).length, 1,
+        "exactly one i18n dictionary module must be loaded");
+      // A baseline already running B/C or i18n includes these modules.
+      const expectedStartup = [...before.startupRequests];
+      for (const added of [addedBcScript, addedI18nScript]) {
+        if (!expectedStartup.includes(added)) expectedStartup.push(added);
+      }
+      expectedStartup.sort();
       assert.deepEqual(after.startupRequests, expectedStartup,
         "Infrastructure startup assets unexpectedly changed");
       assert.deepEqual(after.requests, before.requests, "layout changed HTTP requests or Prometheus expressions");

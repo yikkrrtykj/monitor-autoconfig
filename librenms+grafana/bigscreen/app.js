@@ -75,6 +75,24 @@
     applyRecoveryRenderPayload
   } = window.BSPlatform;
   const { createIspCarousel } = window.BSIspCarousel;
+  const i18n = window.BSI18n || null;
+  function tr(key, fallback, params) {
+    if (i18n && typeof i18n.t === "function") return i18n.t(key, params);
+    if (!params) return fallback;
+    return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (params[k] != null ? String(params[k]) : m));
+  }
+  function pageMeta(page) {
+    if (i18n && typeof i18n.pageMeta === "function") return i18n.pageMeta(page);
+    return {
+      label: (page && page.label) || "",
+      title: (page && page.title) || "",
+      description: (page && page.description) || ""
+    };
+  }
+  if (i18n && typeof i18n.init === "function") {
+    i18n.init({ document });
+  }
+
   let controlTimer = null;
   let activePageId = "";
   let activeRoute = "";
@@ -83,6 +101,7 @@
     topologyLifecycle.invalidate();
   }
   const renderSignatures = new Map();
+  const lastNetworkStatusById = new Map();
   let lastDataSuccessAt = 0;
   let lastControlReport = null;
   const controlRefreshLifecycle = createControlRefreshLifecycle();
@@ -105,6 +124,7 @@
   }
 
   function renderNetworkStatus(id, status) {
+    lastNetworkStatusById.set(id, status || null);
     const element = document.getElementById(id);
     if (!element) return;
     renderNetworkIssue(element, status && status.domains);
@@ -119,9 +139,9 @@
       return config.title;
     }
     if (config.eventName) {
-      return `${config.eventName} 网络监控大屏`;
+      return tr("app.titleWithEvent", "{event} 网络监控大屏", { event: config.eventName });
     }
-    return "网络监控大屏";
+    return tr("app.title", "网络监控大屏");
   }
 
   function pageFromPath() {
@@ -140,7 +160,7 @@
   }
 
   function renderNoData(container, message) {
-    container.innerHTML = `<div class="no-data">${message || "暂无数据"}</div>`;
+    container.innerHTML = `<div class="no-data">${escapeHtml(message || tr("app.noData", "暂无数据"))}</div>`;
   }
 
   const renderLineChart = createLineChartRenderer({
@@ -420,10 +440,10 @@
   function teamName(page, team) {
     const teamNumber = Number(team);
     if (page.id === "match-5v5") {
-      if (teamNumber === 1) return "舞台左";
-      if (teamNumber === 2) return "舞台右";
+      if (teamNumber === 1) return tr("team.stageLeft", "舞台左");
+      if (teamNumber === 2) return tr("team.stageRight", "舞台右");
     }
-    return `第 ${teamNumber} 队`;
+    return tr("team.numbered", "第 {n} 队", { n: teamNumber });
   }
 
   function tournamentSelector(page, network = "wired") {
@@ -544,7 +564,7 @@
           value: item.value == null ? "" : item.value,
           note: item.note || ""
         })).join("")
-      : `<div class="control-empty good">当前没有需要关注的问题</div>`;
+      : `<div class="control-empty good">${escapeHtml(tr("control.empty.noIssues", "当前没有需要关注的问题"))}</div>`;
   }
 
   function renderControlTopology(targetSummary, topologyFindings, edges, networkRead) {
@@ -616,12 +636,12 @@
     const coreText = coreInput ? coreInput.value : "";
     const distText = input ? input.value : "";
     if (!coreText.trim() && !distText.trim()) {
-      result.innerHTML = `<div class="control-empty">等待配置片段</div>`;
+      result.innerHTML = `<div class="control-empty">${escapeHtml(tr("control.empty.waitSnippet", "等待配置片段"))}</div>`;
       return;
     }
     const issues = lintSwitchScene(coreText, distText);
     if (!issues.length) {
-      result.innerHTML = `<div class="control-empty good">未发现明显风险</div>`;
+      result.innerHTML = `<div class="control-empty good">${escapeHtml(tr("control.empty.noRisk", "未发现明显风险"))}</div>`;
       return;
     }
     result.innerHTML = issues.slice(0, 24).map((item) => controlItemHtml({
@@ -716,7 +736,7 @@
       if (!lastControlReport) {
         ["controlReadinessMissing", "controlTopology", "controlConfig", "controlIncidentFlow", "controlIncidentList", "controlDelivery"].forEach((id) => {
           const element = document.getElementById(id);
-          if (element) element.innerHTML = `<div class="control-empty">加载中</div>`;
+          if (element) element.innerHTML = `<div class="control-empty">${escapeHtml(tr("app.loading", "加载中"))}</div>`;
         });
       }
       try {
@@ -740,7 +760,7 @@
     }, (error) => {
       console.error("Control panel failed:", error);
       const missingHost = document.getElementById("controlReadinessMissing");
-      if (missingHost) missingHost.innerHTML = `<div class="control-empty bad">控制台加载失败</div>`;
+      if (missingHost) missingHost.innerHTML = `<div class="control-empty bad">${escapeHtml(tr("control.loadFailed", "控制台加载失败"))}</div>`;
     });
   }
 
@@ -777,11 +797,12 @@
 
   function renderHeader(page) {
     const isHome = page && page.id === "home";
-    const title = isHome ? page.title : titleText();
+    const meta = pageMeta(page);
+    const title = isHome ? meta.title : titleText();
     const logoText = config.logoText || "";
     const brand = document.getElementById("brand");
     setText("screenTitle", title);
-    setText("screenSubtitle", isHome ? page.description || "" : config.subtitle || "");
+    setText("screenSubtitle", isHome ? meta.description || "" : config.subtitle || "");
     setText("logoText", logoText);
     setText("brandMark", logoText ? logoText.slice(0, 1).toUpperCase() : "");
     brand.hidden = !logoText;
@@ -821,18 +842,25 @@
     const modeGrid = document.getElementById("modeGrid");
     modeGrid.innerHTML = pages
       .filter((page) => page.id !== "home")
-      .map((page, index) => `
+      .map((page, index) => {
+        const meta = pageMeta(page);
+        return `
         <a class="mode-card ${page.kind ? "mode-card-match" : "mode-card-network"}" href="${page.path}">
           <span>${String(index + 1).padStart(2, "0")}</span>
-          <strong>${escapeHtml(page.label)}</strong>
-          <em>${escapeHtml(page.title)}</em>
-          <b>${escapeHtml(page.description || "")}</b>
+          <strong>${escapeHtml(meta.label)}</strong>
+          <em>${escapeHtml(meta.title)}</em>
+          <b>${escapeHtml(meta.description || "")}</b>
         </a>
-      `).join("");
+      `;
+      }).join("");
     modeGrid.querySelectorAll("a").forEach((link) => {
       link.addEventListener("click", (event) => {
         event.preventDefault();
-        window.history.pushState({}, "", link.getAttribute("href"));
+        const rawHref = link.getAttribute("href");
+        const nextHref = i18n && typeof i18n.withLangParam === "function"
+          ? i18n.withLangParam(rawHref)
+          : rawHref;
+        window.history.pushState({}, "", nextHref);
         renderPage();
       });
     });
@@ -1031,7 +1059,7 @@
         invalidateTopologyEdges();
         topologyPanel.clearDetail();
         renderSignatures.delete("topology");
-        topologyPanel.showError("拓扑数据暂不可用");
+        topologyPanel.showError({ i18nKey: "topo.error.unavailable", message: tr("topo.error.unavailable", "拓扑数据暂不可用") });
         renderNetworkStatus("topologyNetworkStatus", { domains: { topology: { state: "unavailable" } } });
         return;
       }
@@ -1042,7 +1070,11 @@
       const topologyDomain = networkRead.domains.topology;
       if (!networkRead.authenticated) topologyLifecycle.clearEdges();
       const edges = networkRead.authenticated ? topologyLifecycle.readEdges(topologyDomain) : (topologyDomain.data || []);
-      if (edges === null) throw new Error("拓扑数据暂不可用");
+      if (edges === null) {
+        const err = new Error(tr("topo.error.unavailable", "拓扑数据暂不可用"));
+        err.i18nKey = "topo.error.unavailable";
+        throw err;
+      }
       // 与网络总览一致：隐藏从没上线过的设备（按 instance 名匹配 seen-up 集合）。
       const seenUp = activeSeriesNames(seenItems);
       const targets = topologyNetworkTargets({ ...networkRead.domains, authenticated: networkRead.authenticated }, enrichment, seenUp);
@@ -1063,7 +1095,11 @@
       // even when the data signature is unchanged.
       renderSignatures.delete("topology");
       console.error("Topology fetch failed:", error);
-      topologyPanel.showError(error.message || "");
+      if (error && error.i18nKey) {
+        topologyPanel.showError(error);
+      } else {
+        topologyPanel.showError(error.message || "");
+      }
       renderNetworkStatus("topologyNetworkStatus", { domains: { topology: { state: "unavailable" } } });
     }
   }
@@ -1136,7 +1172,10 @@
     const page = pageFromPath();
     renderHeader(page);
     renderNav(page);
-    const routeKey = `${page.id}${window.location.search}`;
+    const searchForRoute = i18n && typeof i18n.stripLangParam === "function"
+      ? i18n.stripLangParam(window.location.search)
+      : window.location.search;
+    const routeKey = `${page.id}${searchForRoute}`;
     if (routeKey === activeRoute) return;
     activePageId = page.id;
     activeRoute = routeKey;
@@ -1183,8 +1222,11 @@
       badge.hidden = true;
       return;
     }
-    const since = new Date(lastDataSuccessAt).toLocaleTimeString("zh-CN", { hour12: false });
-    badge.textContent = `⚠ 数据可能过期 · 上次更新 ${since}`;
+    const fmt = i18n && typeof i18n.fmt === "function" ? i18n.fmt() : null;
+    const since = fmt
+      ? fmt.timeSec.format(new Date(lastDataSuccessAt))
+      : new Date(lastDataSuccessAt).toLocaleTimeString("zh-CN", { hour12: false });
+    badge.textContent = tr("app.staleBanner", "⚠ 数据可能过期 · 上次更新 {time}", { time: since });
     badge.hidden = false;
   }
 
@@ -1206,12 +1248,51 @@
   function tick() {
     try {
       const now = new Date();
-      setText("dateText", clockDateFormat.format(now));
-      setText("timeText", clockTimeFormat.format(now));
+      const fmt = i18n && typeof i18n.fmt === "function" ? i18n.fmt() : null;
+      setText("dateText", (fmt ? fmt.clockDate : clockDateFormat).format(now));
+      setText("timeText", (fmt ? fmt.clockTime : clockTimeFormat).format(now));
       updateFreshness();
     } catch (e) {
       // ignore — will retry next second
     }
+  }
+
+  if (i18n && typeof i18n.onChange === "function") {
+    i18n.onChange(() => {
+      const current = activePage();
+      renderHeader(current);
+      tick();
+      if (activePageId === "home") {
+        renderHomeCards();
+      } else if (activePageId === "infra") {
+        overviewPanel?.redraw();
+      } else if (activePageId === "ping") {
+        pingPanel?.redraw();
+      } else if (activePageId === "topology") {
+        topologyPanel.redraw();
+        if (lastNetworkStatusById.has("topologyNetworkStatus")) {
+          renderNetworkStatus("topologyNetworkStatus", lastNetworkStatusById.get("topologyNetworkStatus"));
+        }
+      } else if (activePageId === "wireless") {
+        wirelessPanel.redraw();
+        apPlacementPanel.redraw();
+      } else if (activePageId === "evidence") {
+        evidencePanel.redraw();
+      } else if (activePageId === "dhcp") {
+        dhcpPanel.redraw();
+      } else if (activePageId === "control") {
+        renderControlLint();
+        if (lastNetworkStatusById.has("controlNetworkStatus")) {
+          renderNetworkStatus("controlNetworkStatus", lastNetworkStatusById.get("controlNetworkStatus"));
+        }
+        if (lastControlReport) {
+          renderControlReadiness(lastControlReport.readiness, lastControlReport.checks);
+        }
+      } else if (current && current.kind) {
+        infraController.redraw();
+        tournamentPanel.redraw();
+      }
+    });
   }
 
   renderPage();

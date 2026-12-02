@@ -1,6 +1,19 @@
 ;(function () {
   'use strict';
 
+  function getI18n() {
+    if (typeof window !== 'undefined' && window.BSI18n) return window.BSI18n;
+    if (typeof globalThis !== 'undefined' && globalThis.BSI18n) return globalThis.BSI18n;
+    return null;
+  }
+
+  function tr(key, fallback, params) {
+    const mod = getI18n();
+    if (mod && typeof mod.t === 'function') return mod.t(key, params);
+    if (!params) return fallback;
+    return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (params[k] != null ? String(params[k]) : m));
+  }
+
   function createEvidencePanel(dependencies) {
     const {
       document,
@@ -26,6 +39,7 @@
 
     let evidenceSeq = 0;
     let lastEvidenceExport = null;
+    let lastViewState = null;
     let active = false;
 
     function evidenceWindow() {
@@ -96,7 +110,19 @@
       const seat = metric.seat ? `S${metric.seat}` : "";
       const ip = metric.instance || "";
       const network = metric.network ? ` ${networkLabel(metric.network)}` : "";
-      return `${seat} ${ip}${network}`.trim() || "选手";
+      return `${seat} ${ip}${network}`.trim() || tr("player.default", "选手");
+    }
+
+    function localizedSeriesList(seriesList) {
+      let changed = false;
+      const next = seriesList.map((series) => {
+        if (!series || !series.metric) return series;
+        const name = evidenceSeriesName(series.metric);
+        if (name === series.name) return series;
+        changed = true;
+        return { ...series, name };
+      });
+      return changed ? next : seriesList;
     }
 
     // CSV export for the operator query page (/latency) -- raw data to attach
@@ -138,6 +164,61 @@
       return active && seq === evidenceSeq;
     }
 
+    function renderViewState(state) {
+      if (!state) return;
+      if (state.mode === "loading") {
+        renderNoData(document.getElementById("evidenceLatencyChart"), tr("app.loading", "加载中"));
+        renderNoData(document.getElementById("evidenceSuccessChart"), tr("app.loading", "加载中"));
+        return;
+      }
+      if (state.mode === "no-ip") {
+        const player = playerLabel(state.team, state.seat, state.network);
+        renderNoData(
+          document.getElementById("evidenceSummary"),
+          tr("evidence.noIp", "{player} 当前没有可查询的 IP", { player })
+        );
+        renderNoData(document.getElementById("evidenceLatencyChart"), tr("evidence.noSeatAddr", "当前座位暂无可查询的监控地址。"));
+        renderNoData(document.getElementById("evidenceSuccessChart"), tr("evidence.noSeatAddr", "当前座位暂无可查询的监控地址。"));
+        return;
+      }
+      if (state.mode === "error") {
+        renderNoData(document.getElementById("evidenceSummary"), tr("app.queryFailed", "查询失败"));
+        renderNoData(document.getElementById("evidenceLatencyChart"));
+        renderNoData(document.getElementById("evidenceSuccessChart"));
+        return;
+      }
+      if (state.mode === "ready") {
+        const sep = getI18n()?.isEnglish?.() ? ", " : "、";
+        const ipLabel = state.currentIps.join(sep);
+        const startStr = formatTime(state.queryWindow.start);
+        const endStr = formatTime(state.queryWindow.end);
+        const label = state.requestedIp
+          ? tr("evidence.specificIpLabel", "{ip} · 指定 IP · {start}-{end}", { ip: ipLabel, start: startStr, end: endStr })
+          : tr("evidence.currentIpLabel", "{player} · 当前 IP {ip} · {start}-{end}", {
+              player: playerLabel(state.team, state.seat, state.network),
+              ip: ipLabel,
+              start: startStr,
+              end: endStr
+            });
+        const latencySeries = localizedSeriesList(state.latencySeries);
+        const successSeries = localizedSeriesList(state.successSeries);
+        lastEvidenceExport = {
+          latencySeries,
+          successSeries,
+          queryWindow: state.queryWindow,
+          slug: state.requestedIp || `T${state.team}S${state.seat}`
+        };
+        renderEvidenceCharts({
+          summaryContainerId: "evidenceSummary",
+          latencyContainerId: "evidenceLatencyChart",
+          successContainerId: "evidenceSuccessChart",
+          context: { label },
+          latencySeries,
+          successSeries
+        });
+      }
+    }
+
     async function queryEvidence() {
       const seq = ++evidenceSeq;
       const team = document.getElementById("evidenceTeam").value || "1";
@@ -152,51 +233,48 @@
       if (requestedIp) params.set("ip", requestedIp);
       window.history.replaceState({}, "", `/latency?${params.toString()}`);
 
-      renderNoData(document.getElementById("evidenceLatencyChart"), "加载中");
-      renderNoData(document.getElementById("evidenceSuccessChart"), "加载中");
+      lastViewState = { mode: "loading" };
+      renderViewState(lastViewState);
 
       try {
         const currentIps = requestedIp ? [requestedIp] : await resolveEvidenceCurrentIps(team, seat, network);
         if (!isCurrent(seq)) return;
         if (!currentIps.length) {
           lastEvidenceExport = null;
-          renderNoData(document.getElementById("evidenceSummary"), `${playerLabel(team, seat, network)} 当前没有可查询的 IP`);
-          renderNoData(document.getElementById("evidenceLatencyChart"), "当前座位暂无可查询的监控地址。");
-          renderNoData(document.getElementById("evidenceSuccessChart"), "当前座位暂无可查询的监控地址。");
+          lastViewState = { mode: "no-ip", team, seat, network };
+          renderViewState(lastViewState);
           return;
         }
         const latencyQuery = evidenceLatencyQuery(team, seat, network, currentIps);
         const successQuery = evidenceSuccessQuery(team, seat, network, currentIps);
-        const ipLabel = currentIps.join("、");
-        const label = requestedIp
-          ? `${ipLabel} · 指定 IP · ${formatTime(queryWindow.start)}-${formatTime(queryWindow.end)}`
-          : `${playerLabel(team, seat, network)} · 当前 IP ${ipLabel} · ${formatTime(queryWindow.start)}-${formatTime(queryWindow.end)}`;
         const [latencySeries, successSeries] = await Promise.all([
           prometheusRangeFor(latencyQuery, queryWindow, evidenceSeriesName),
           prometheusRangeFor(successQuery, queryWindow, evidenceSeriesName)
         ]);
         if (!isCurrent(seq)) return;
-        lastEvidenceExport = {
-          latencySeries,
-          successSeries,
+        lastViewState = {
+          mode: "ready",
+          team,
+          seat,
+          network,
+          requestedIp,
+          currentIps,
           queryWindow,
-          slug: requestedIp || `T${team}S${seat}`
-        };
-        renderEvidenceCharts({
-          summaryContainerId: "evidenceSummary",
-          latencyContainerId: "evidenceLatencyChart",
-          successContainerId: "evidenceSuccessChart",
-          context: { label },
           latencySeries,
           successSeries
-        });
+        };
+        renderViewState(lastViewState);
       } catch (error) {
         if (!isCurrent(seq)) return;
-        renderNoData(document.getElementById("evidenceSummary"), "查询失败");
-        renderNoData(document.getElementById("evidenceLatencyChart"));
-        renderNoData(document.getElementById("evidenceSuccessChart"));
+        lastViewState = { mode: "error" };
+        renderViewState(lastViewState);
         console.error(error);
       }
+    }
+
+    function redraw() {
+      if (!active || !lastViewState) return;
+      renderViewState(lastViewState);
     }
 
     function bind() {
@@ -256,7 +334,7 @@
       evidenceSeq += 1;
     }
 
-    return { start, stop };
+    return { start, stop, redraw };
   }
 
   const ns = { createEvidencePanel };

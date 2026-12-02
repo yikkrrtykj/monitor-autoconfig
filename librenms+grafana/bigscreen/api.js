@@ -33,6 +33,21 @@
     return { start, end, step };
   }
 
+  function tr(key, fallback, params) {
+    const mod = (typeof window !== "undefined" && window.BSI18n) || (typeof globalThis !== "undefined" && globalThis.BSI18n);
+    if (mod && typeof mod.t === "function") return mod.t(key, params);
+    if (!params) return fallback;
+    return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (params[k] != null ? String(params[k]) : m));
+  }
+
+  function makeI18nError(key, fallback, params, domName) {
+    const message = tr(key, fallback, params);
+    const err = domName ? new DOMException(message, domName) : new Error(message);
+    err.i18nKey = key;
+    if (params) err.i18nParams = params;
+    return err;
+  }
+
   function fetchWithTimeout(url, options, timeoutMs = 15000) {
     const controller = new AbortController();
     const id = setTimeout(() => controller.abort(), timeoutMs);
@@ -43,11 +58,11 @@
     const url = `${prometheusBaseUrl()}/api/v1/query?query=${encodeURIComponent(query)}`;
     const response = await fetchWithTimeout(url, { cache: "no-store" });
     if (!response.ok) {
-      throw new Error(`监控数据查询失败（HTTP ${response.status}）`);
+      throw makeI18nError("api.queryHttpFailed", "监控数据查询失败（HTTP {status}）", { status: response.status });
     }
     const payload = await response.json();
     if (payload.status !== "success") {
-      throw new Error("监控数据查询失败，请稍后再试。");
+      throw makeI18nError("api.queryRetry", "监控数据查询失败，请稍后再试。");
     }
     return payload.data.result
       .map((item) => ({
@@ -63,11 +78,11 @@
     const url = `${prometheusBaseUrl()}/api/v1/query?query=${encodeURIComponent(query)}`;
     const response = await fetchWithTimeout(url, { cache: "no-store" });
     if (!response.ok) {
-      throw new Error(`监控数据查询失败（HTTP ${response.status}）`);
+      throw makeI18nError("api.queryHttpFailed", "监控数据查询失败（HTTP {status}）", { status: response.status });
     }
     const payload = await response.json();
     if (payload.status !== "success") {
-      throw new Error("监控数据查询失败，请稍后再试。");
+      throw makeI18nError("api.queryRetry", "监控数据查询失败，请稍后再试。");
     }
     return payload.data.result
       .map((item) => ({
@@ -84,11 +99,11 @@
     });
     const response = await fetchWithTimeout(`${base}/api/v1/query_range?${params.toString()}`, { cache: "no-store" });
     if (!response.ok) {
-      throw new Error(`历史监控数据查询失败（HTTP ${response.status}）`);
+      throw makeI18nError("api.historyHttpFailed", "历史监控数据查询失败（HTTP {status}）", { status: response.status });
     }
     const payload = await response.json();
     if (payload.status !== "success") {
-      throw new Error("历史监控数据查询失败，请稍后再试。");
+      throw makeI18nError("api.historyRetry", "历史监控数据查询失败，请稍后再试。");
     }
     if (raw) return payload.data.result;
     return payload.data.result
@@ -112,7 +127,7 @@
     const params = new URLSearchParams({ query, ...window, timeout: "7s" });
     const endpoint = ranged ? "query_range" : "query";
     const url = `${prometheusBaseUrl()}/api/v1/${endpoint}?${params}`;
-    if (url.length > 7600) throw new Error("监控查询超出长度限制");
+    if (url.length > 7600) throw makeI18nError("api.queryTooLong", "监控查询超出长度限制");
     const response = await fetch(url, {
       cache: "no-store", signal: AbortSignal.any([signal, AbortSignal.timeout(9000)])
     });
@@ -120,13 +135,13 @@
     // A mini-trend slot owns the transfer through its body, including HTTP errors.
     if (waitForErrorBody && !response.ok && !jsonUnavailable) await response.body?.pipeTo(new WritableStream());
     if (response.status === 408 || response.status === 504) {
-      throw new DOMException("监控查询超时", "TimeoutError");
+      throw makeI18nError("api.queryTimeout", "监控查询超时", null, "TimeoutError");
     }
     if (jsonUnavailable) {
       const error = await response.json();
-      if (error?.errorType === "timeout") throw new DOMException("监控查询超时", "TimeoutError");
+      if (error?.errorType === "timeout") throw makeI18nError("api.queryTimeout", "监控查询超时", null, "TimeoutError");
     }
-    if (!response.ok) throw new Error("监控数据查询失败");
+    if (!response.ok) throw makeI18nError("api.queryFailed", "监控数据查询失败");
     const payload = await response.json();
     const type = payload.data?.resultType;
     const warnings = payload.warnings || [];
@@ -135,7 +150,7 @@
       !ifMibCounterNames || typeof warning !== "string" || !counterNameInfo.test(warning));
     if (payload.status !== "success" || unsafeWarnings ||
         !["matrix", "vector"].includes(type) || (ranged && type !== "matrix") ||
-        !Array.isArray(payload.data.result)) throw new Error("监控数据不可用");
+        !Array.isArray(payload.data.result)) throw makeI18nError("api.dataUnavailable", "监控数据不可用");
     return payload.data.result;
   }
 
@@ -275,16 +290,53 @@
   let infraNameCachedAt = 0;
   const INFRA_NAME_STORAGE_KEY = "bigscreen.infraDeviceNames.v1";
 
+  function normalizeSyntheticMeta(meta) {
+    if (!meta || typeof meta !== "object") return null;
+    if (meta.key === "api.fwMember" && Number.isInteger(meta.params && meta.params.n) && meta.params.n > 0) {
+      return { key: "api.fwMember", params: { n: meta.params.n } };
+    }
+    return null;
+  }
+
+  function attachSyntheticMap(map, synthetic) {
+    Object.defineProperty(map, "_synthetic", {
+      value: synthetic instanceof Map ? synthetic : new Map(),
+      writable: false,
+      enumerable: false,
+      configurable: true
+    });
+    return map;
+  }
+
+  function cloneInfraNameMap(source) {
+    const map = new Map(source || []);
+    const synthetic = new Map(source && source._synthetic instanceof Map ? source._synthetic : []);
+    return attachSyntheticMap(map, synthetic);
+  }
+
   function readStoredInfraDeviceNames() {
+    const map = attachSyntheticMap(new Map(), new Map());
     try {
       const storage = typeof window !== "undefined" ? window.localStorage : null;
-      if (!storage) return new Map();
+      if (!storage) return map;
       const entries = JSON.parse(storage.getItem(INFRA_NAME_STORAGE_KEY) || "[]");
-      if (!Array.isArray(entries)) return new Map();
+      if (!Array.isArray(entries)) return map;
       // isMeaningfulSysName 同时清掉历史版本缓存下来的 IP/通用占位名。
-      return new Map(entries.filter(([key, value]) => key && isMeaningfulSysName(String(value || ""))));
+      // Legacy 2-tuple entries lack provenance and are NEVER guessed as synthetic.
+      entries.forEach((entry) => {
+        if (!Array.isArray(entry) || entry.length < 2) return;
+        const key = entry[0];
+        const value = entry[1];
+        if (!key || !isMeaningfulSysName(String(value || ""))) return;
+        map.set(key, value);
+        const meta = entry.length >= 3 && entry[2] && entry[2].synthetic === true
+          ? normalizeSyntheticMeta(entry[2])
+          : null;
+        if (meta) map._synthetic.set(key, meta);
+      });
+      return map;
     } catch (error) {
-      return new Map();
+      return map;
     }
   }
 
@@ -292,18 +344,30 @@
     try {
       const storage = typeof window !== "undefined" ? window.localStorage : null;
       if (!storage) return;
-      storage.setItem(INFRA_NAME_STORAGE_KEY, JSON.stringify(Array.from(map.entries()).slice(-500)));
+      const synthetic = map && map._synthetic instanceof Map ? map._synthetic : null;
+      const serialized = Array.from(map.entries()).slice(-500).map(([key, value]) => {
+        const meta = synthetic && synthetic.get(key);
+        return meta ? [key, value, { synthetic: true, key: meta.key, params: meta.params }] : [key, value];
+      });
+      storage.setItem(INFRA_NAME_STORAGE_KEY, JSON.stringify(serialized));
     } catch (error) {
       // Storage can be disabled in kiosk browsers; the in-memory cache is enough.
     }
   }
 
-  function rememberInfraName(map, metric, name) {
+  function rememberInfraName(map, metric, name, syntheticMeta = null) {
     if (!isMeaningfulSysName(String(name || ""))) return;
+    const normalizedMeta = normalizeSyntheticMeta(syntheticMeta);
+    const synthetic = map._synthetic instanceof Map ? map._synthetic : null;
     [metric.target_ip, metric.instance, metric.display_name]
       .map((value) => String(value || "").trim())
       .filter(Boolean)
-      .forEach((key) => map.set(key, name));
+      .forEach((key) => {
+        map.set(key, name);
+        if (!synthetic) return;
+        if (normalizedMeta) synthetic.set(key, normalizedMeta);
+        else synthetic.delete(key);
+      });
   }
 
   async function fetchInfraDeviceNames() {
@@ -312,7 +376,7 @@
       return infraNameCache;
     }
 
-    const map = new Map(infraNameCache || readStoredInfraDeviceNames());
+    const map = cloneInfraNameMap(infraNameCache || readStoredInfraDeviceNames());
     const queries = [
       'max_over_time(sysName{job=~"infra-switch-snmp|infra-fw-snmp|infra-fw-unit-snmp"}[12h])',
       'sysName{job=~"infra-switch-snmp|infra-fw-snmp|infra-fw-unit-snmp"}'
@@ -322,7 +386,7 @@
         const items = await prometheusInstant(query);
         items.forEach((item) => {
           const metric = item.metric || {};
-          rememberInfraName(map, metric, bestSysName(metric));
+          rememberInfraName(map, metric, bestSysName(metric), null);
         });
       } catch (error) {
         // Older deployments may not have sysName in the lightweight SNMP module yet.
@@ -339,10 +403,18 @@
           const keys = [metric.target_ip, metric.instance, metric.display_name]
             .map((value) => String(value || "").trim())
             .filter(Boolean);
-          if (keys.some((key) => map.has(key))) return;
+          const hasRealEntry = keys.some((key) => map.has(key) && !map._synthetic.has(key));
+          if (hasRealEntry) return;
           const configuredName = String(metric.display_name || "").trim();
-          const fallbackName = isMeaningfulSysName(configuredName) ? configuredName : `防火墙成员${index + 1}`;
-          rememberInfraName(map, metric, fallbackName);
+          if (isMeaningfulSysName(configuredName)) {
+            rememberInfraName(map, metric, configuredName, null);
+            return;
+          }
+          if (keys.some((key) => map.has(key))) return;
+          rememberInfraName(map, metric, `防火墙成员${index + 1}`, {
+            key: "api.fwMember",
+            params: { n: index + 1 }
+          });
         });
     } catch (error) {
       // Unit targets are optional; deployments without FireCluster keep the old name map.
@@ -353,17 +425,39 @@
     return map;
   }
 
+  function lookupInfraName(nameMap, keys) {
+    if (!nameMap || typeof nameMap.get !== "function") {
+      return { name: null, syntheticName: null };
+    }
+    const synthetic = nameMap._synthetic instanceof Map ? nameMap._synthetic : null;
+    for (const rawKey of keys) {
+      const key = String(rawKey || "").trim();
+      if (key && nameMap.has(key)) {
+        return {
+          name: nameMap.get(key),
+          syntheticName: synthetic ? (synthetic.get(key) || null) : null
+        };
+      }
+    }
+    return { name: null, syntheticName: null };
+  }
+
   function renameWithInfraMap(item, nameMap) {
     const metric = item.metric || {};
-    const mapped = nameMap.get(metric.target_ip) || nameMap.get(metric.instance) || nameMap.get(item.name);
+    const { name: mapped, syntheticName } = lookupInfraName(nameMap, [metric.target_ip, metric.instance, item.name]);
     if (!mapped || mapped === item.name) {
+      if (syntheticName && !item.syntheticName) {
+        return { ...item, syntheticName };
+      }
       return item;
     }
-    return {
+    const renamed = {
       ...item,
       originalName: item.originalName || item.name,
       name: mapped
     };
+    if (syntheticName) renamed.syntheticName = syntheticName;
+    return renamed;
   }
 
   function renameListWithInfraMap(list, nameMap) {
@@ -572,8 +666,8 @@
       const uploadValues = upload[0] ? upload[0].values : [];
       return {
         ...item,
-        download: { name: "下载", color: "#73d17a", values: downloadValues },
-        upload: { name: "上传", color: "#5b8ff9", values: uploadValues },
+        download: { name: "下载", role: "download", color: "#73d17a", values: downloadValues },
+        upload: { name: "上传", role: "upload", color: "#5b8ff9", values: uploadValues },
         hasTrafficData: Boolean(downloadValues.length || uploadValues.length)
       };
     }));
@@ -617,8 +711,9 @@
     const map = new Map();
     success.forEach((item) => {
       const key = `${item.metric.job}|${item.metric.target_ip || item.metric.instance}`;
-      const displayName = nameMap.get(item.metric.target_ip) || nameMap.get(item.metric.instance) || item.metric.display_name || item.metric.instance;
-      map.set(key, {
+      const lookup = lookupInfraName(nameMap, [item.metric.target_ip, item.metric.instance]);
+      const displayName = lookup.name || item.metric.display_name || item.metric.instance;
+      const entry = {
         job: item.metric.job,
         instance: item.metric.instance || item.metric.target_ip,
         targetIp: item.metric.target_ip || item.metric.instance,
@@ -626,7 +721,9 @@
         displayName,
         success: item.value >= 1,
         latency: null
-      });
+      };
+      if (lookup.syntheticName) entry.syntheticName = lookup.syntheticName;
+      map.set(key, entry);
     });
     latency.forEach((item) => {
       const key = `${item.metric.job}|${item.metric.target_ip || item.metric.instance}`;
@@ -642,17 +739,29 @@
         const targetIp = metric.target_ip || metric.instance;
         if (!targetIp) return;
         const key = `infra-fw-unit-snmp|${targetIp}`;
+        const lookup = lookupInfraName(nameMap, [metric.target_ip, metric.instance]);
         const configuredName = String(metric.display_name || "").trim();
-        const displayName = nameMap.get(metric.target_ip) || nameMap.get(metric.instance) ||
-          (isMeaningfulSysName(configuredName) ? configuredName : `防火墙成员${index + 1}`);
-        map.set(key, {
+        let displayName;
+        let syntheticName = null;
+        if (lookup.name) {
+          displayName = lookup.name;
+          syntheticName = lookup.syntheticName;
+        } else if (isMeaningfulSysName(configuredName)) {
+          displayName = configuredName;
+        } else {
+          displayName = `防火墙成员${index + 1}`;
+          syntheticName = { key: "api.fwMember", params: { n: index + 1 } };
+        }
+        const entry = {
           job: "infra-fw-unit-snmp",
           instance: metric.instance || targetIp,
           targetIp,
           displayName,
           success: item.value >= 1,
           latency: null
-        });
+        };
+        if (syntheticName) entry.syntheticName = syntheticName;
+        map.set(key, entry);
       });
     return Array.from(map.values());
   }
@@ -717,7 +826,11 @@
     }, options.timeoutMs || 15000);
     if (!response.ok) {
       const payload = await response.json().catch(() => null);
-      const error = new Error((payload && payload.error) || `服务请求失败（HTTP ${response.status}）`);
+      const isBackendError = Boolean(payload && typeof payload.error === "string" && payload.error);
+      const error = isBackendError
+        ? new Error(payload.error)
+        : makeI18nError("api.serviceFailed", "服务请求失败（HTTP {status}）", { status: response.status });
+      if (isBackendError) error.isBackendError = true;
       error.status = response.status;
       error.payload = payload;
       throw error;
@@ -756,7 +869,7 @@
         !Number.isInteger(index) || index <= 0 || index > 2147483647 ||
         typeof ip !== 'string' || !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip) ||
         !ip.split('.').every((part) => Number(part) <= 255 && String(Number(part)) === part)) {
-      throw new Error('接口历史身份不可用');
+      throw makeI18nError('api.portHistoryIdUnavailable', '接口历史身份不可用');
     }
     const job = device.kind === 'hillstone' ? 'firewall-snmp' : 'infra-switch-ifmib';
     const label = device.kind === 'hillstone' ? 'instance' : 'target_ip';
@@ -764,12 +877,12 @@
     const read = async (metric) => {
       const query = `rate(${metric}{job="${job}",${label}="${ip}",ifIndex="${index}"}[5m]) * 8`;
       const rows = await prometheusRangeFor(query, window, metricName, true, '/prometheus');
-      if (!Array.isArray(rows)) throw new Error('接口历史响应无效');
+      if (!Array.isArray(rows)) throw makeI18nError('api.portHistoryInvalid', '接口历史响应无效');
       const matches = rows.filter((row) => row && row.metric && row.metric.job === job &&
         row.metric[label] === ip && row.metric.ifIndex === String(index));
       if (matches.length > 1) return { points: [], coverage: 'ambiguous' };
       if (!matches.length) return { points: [], coverage: 'empty' };
-      if (!Array.isArray(matches[0].values)) throw new Error('接口历史响应无效');
+      if (!Array.isArray(matches[0].values)) throw makeI18nError('api.portHistoryInvalid', '接口历史响应无效');
       const points = [];
       const seen = new Set();
       for (const sample of matches[0].values) {
@@ -788,7 +901,7 @@
       return { points, coverage: points.length ? 'available' : 'empty' };
     };
     const directions = await Promise.allSettled([read('ifHCInOctets'), read('ifHCOutOctets')]);
-    if (directions.every((item) => item.status === 'rejected')) throw new Error('接口历史查询失败');
+    if (directions.every((item) => item.status === 'rejected')) throw makeI18nError('api.portHistoryFailed', '接口历史查询失败');
     const [rx, tx] = directions.map((item) => item.status === 'fulfilled' ? item.value : { points: [], coverage: 'unavailable' });
     return { source: 'Prometheus', ...window, rx: rx.points, tx: tx.points,
       coverage: { rx: rx.coverage, tx: tx.coverage } };
@@ -797,10 +910,10 @@
   async function fetchPortHistoryFallback(ip, ifIndex) {
     if (typeof ip !== 'string' || !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip) ||
         !ip.split('.').every((part) => Number(part) <= 255 && String(Number(part)) === part) ||
-        !Number.isInteger(ifIndex) || ifIndex <= 0 || ifIndex > 2147483647) throw new Error('接口历史身份不可用');
+        !Number.isInteger(ifIndex) || ifIndex <= 0 || ifIndex > 2147483647) throw makeI18nError('api.portHistoryIdUnavailable', '接口历史身份不可用');
     const result = await platformApi(`/network/nodes/${encodeURIComponent(ip)}/ports/${ifIndex}/history`, { timeoutMs: 15000 });
     if (result.source !== 'LibreNMS RRD' || result.ip !== ip || result.ifIndex !== ifIndex ||
-        !Array.isArray(result.rx) || !Array.isArray(result.tx) || !result.coverage) throw new Error('接口历史响应无效');
+        !Array.isArray(result.rx) || !Array.isArray(result.tx) || !result.coverage) throw makeI18nError('api.portHistoryInvalid', '接口历史响应无效');
     return result;
   }
 
