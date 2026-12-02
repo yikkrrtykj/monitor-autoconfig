@@ -70,17 +70,20 @@ type ClassStats struct {
 	Replaced       int64            `json:"replaced"`
 	// Overdue counts normal runs that reached their slot hold and moved
 	// to the degraded pool; Shed those cancelled because it was full.
-	Overdue      int64     `json:"overdue_to_degraded"`
-	Shed         int64     `json:"shed"`
-	Requests     int64     `json:"requests"`
-	Bytes        int64     `json:"bytes"`
-	ParseErrors  int64     `json:"parse_errors"`
-	Duration     Histogram `json:"duration"`
-	Delay        Histogram `json:"schedule_delay"`
-	LastStart    time.Time `json:"last_start,omitzero"`
-	LastSuccess  time.Time `json:"last_success,omitzero"`
-	LastFailure  time.Time `json:"last_failure,omitzero"`
-	LastDataTime time.Time `json:"last_data_time,omitzero"`
+	Overdue int64 `json:"overdue_to_degraded"`
+	Shed    int64 `json:"shed"`
+	// CommitRefused counts runs whose commit window was refused (removed,
+	// replaced, shed or stopping): they published nothing (B1-R04).
+	CommitRefused int64     `json:"commit_refused"`
+	Requests      int64     `json:"requests"`
+	Bytes         int64     `json:"bytes"`
+	ParseErrors   int64     `json:"parse_errors"`
+	Duration      Histogram `json:"duration"`
+	Delay         Histogram `json:"schedule_delay"`
+	LastStart     time.Time `json:"last_start,omitzero"`
+	LastSuccess   time.Time `json:"last_success,omitzero"`
+	LastFailure   time.Time `json:"last_failure,omitzero"`
+	LastDataTime  time.Time `json:"last_data_time,omitzero"`
 }
 
 // maxCategories bounds the error-category map per class.
@@ -105,12 +108,13 @@ func (s *stats) class(k Key) *ClassStats {
 	return c
 }
 
-func (s *stats) skipped(k Key)   { s.class(k).SkippedOverlap++ }
-func (s *stats) dropped(k Key)   { s.class(k).Dropped++ }
-func (s *stats) throttled(k Key) { s.class(k).Throttled++ }
-func (s *stats) replaced(k Key)  { s.class(k).Replaced++ }
-func (s *stats) overdue(k Key)   { s.class(k).Overdue++ }
-func (s *stats) shed(k Key)      { s.class(k).Shed++ }
+func (s *stats) skipped(k Key)       { s.class(k).SkippedOverlap++ }
+func (s *stats) dropped(k Key)       { s.class(k).Dropped++ }
+func (s *stats) throttled(k Key)     { s.class(k).Throttled++ }
+func (s *stats) replaced(k Key)      { s.class(k).Replaced++ }
+func (s *stats) overdue(k Key)       { s.class(k).Overdue++ }
+func (s *stats) shed(k Key)          { s.class(k).Shed++ }
+func (s *stats) commitRefused(k Key) { s.class(k).CommitRefused++ }
 
 func (s *stats) queue(depth, inflight int) {
 	s.queueDepth, s.inFlight = depth, inflight

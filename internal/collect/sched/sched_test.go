@@ -1,6 +1,7 @@
 package sched
 
 import (
+	"container/heap"
 	"context"
 	"fmt"
 	"runtime"
@@ -351,7 +352,7 @@ func TestReplaceCancelsRemovedAndChangedTasks(t *testing.T) {
 	}
 	a := task("ws", "a", "identity", 5*time.Millisecond, time.Hour, block("a"))
 	b := task("ws", "b", "identity", 5*time.Millisecond, time.Hour, block("b"))
-	other := task("ws2", "a", "identity", 5*time.Millisecond, time.Hour, block("ws2"))
+	other := task("ws2", "c", "identity", 5*time.Millisecond, time.Hour, block("ws2"))
 	if err := s.Replace("ws", []Task{a, b}); err != nil {
 		t.Fatal(err)
 	}
@@ -536,5 +537,219 @@ func TestThousandTargetsAllRun(t *testing.T) {
 	}
 	if ws := s.Snapshot().Workspaces["ws"]; ws.Fresh < 990 {
 		t.Fatalf("freshness: %+v", ws)
+	}
+}
+
+// B1-R04: one physical target listed in several Workspaces never has more
+// concurrent runs than the per-target budget.
+func TestPhysicalTargetBudgetSpansWorkspaces(t *testing.T) {
+	c := testConfig()
+	c.PerTarget = 1
+	s := newSched(t, c)
+	g := newGauge()
+	var tasks []Task
+	plan := map[string][]Task{}
+	for i := 0; i < 4; i++ {
+		ws := fmt.Sprintf("ws%d", i)
+		for _, class := range []string{"inventory", "fdb"} {
+			tk := task(ws, "192.0.2.1", class, 5*time.Millisecond, time.Second, func(ctx context.Context, _ RunInfo) Outcome {
+				g.enter("target")
+				defer g.leave("target")
+				time.Sleep(3 * time.Millisecond)
+				return Outcome{Status: StatusOK}
+			})
+			plan[ws] = append(plan[ws], tk)
+			tasks = append(tasks, tk)
+		}
+	}
+	if err := s.ReplaceAll(plan); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if g.max("target") != 1 {
+		t.Fatalf("one physical target ran %d occurrences at once across Workspaces", g.max("target"))
+	}
+	if st := classStats(s, "inventory"); st.Finished == 0 {
+		t.Fatalf("no runs: %+v (%d tasks)", st, len(tasks))
+	}
+}
+
+// B1-R04: commit window. A removed, replaced or shed occurrence cannot open
+// its commit window; Replace returns only after a committing occurrence of
+// a removed task ended its commit; ReplaceAll is atomic.
+func TestCommitWindowLinearisesReplace(t *testing.T) {
+	s := newSched(t, testConfig())
+	inCommit := make(chan struct{})
+	release := make(chan struct{})
+	var committed, refused atomic.Int64
+	committer := func(ctx context.Context, info RunInfo) Outcome {
+		if !info.BeginCommit() {
+			refused.Add(1)
+			return Outcome{Status: StatusOK}
+		}
+		select {
+		case inCommit <- struct{}{}:
+		default:
+		}
+		<-release
+		committed.Add(1)
+		info.EndCommit()
+		return Outcome{Status: StatusOK}
+	}
+	if err := s.Replace("ws", []Task{task("ws", "a", "inventory", time.Hour, time.Hour, committer)}); err != nil {
+		t.Fatal(err)
+	}
+	// The first occurrence is staggered inside the hour: run it now.
+	s.mu.Lock()
+	for _, e := range s.tasks {
+		e.next = time.Now()
+		heap.Fix(&s.queue, e.index)
+	}
+	s.mu.Unlock()
+	s.signal()
+	<-inCommit
+	done := make(chan error, 1)
+	go func() { done <- s.Replace("ws", nil) }()
+	select {
+	case <-done:
+		t.Fatal("Replace returned while a removed occurrence was committing")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if committed.Load() != 1 {
+		t.Fatalf("commit did not complete before Replace returned: %d", committed.Load())
+	}
+
+	// An occurrence removed before it reaches its commit never commits.
+	gate := make(chan struct{})
+	var started atomic.Int64
+	late := func(ctx context.Context, info RunInfo) Outcome {
+		started.Add(1)
+		<-gate
+		if info.BeginCommit() {
+			committed.Add(1)
+			info.EndCommit()
+		} else {
+			refused.Add(1)
+		}
+		return Outcome{Status: StatusOK}
+	}
+	if err := s.Replace("ws", []Task{task("ws", "b", "inventory", 5*time.Millisecond, time.Hour, late)}); err != nil {
+		t.Fatal(err)
+	}
+	for started.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	if err := s.Replace("ws", nil); err != nil {
+		t.Fatal(err)
+	}
+	close(gate)
+	waitFor(t, func() bool { return refused.Load() >= 1 })
+	if committed.Load() != 1 {
+		t.Fatalf("a removed occurrence committed: %d", committed.Load())
+	}
+	if classStats(s, "inventory").CommitRefused < 1 {
+		t.Fatal("refused commit not counted")
+	}
+
+	// ReplaceAll validates the whole plan first: one bad task changes nothing.
+	good := task("ws", "c", "inventory", time.Hour, time.Hour, committer)
+	bad := task("ws2", "d", "inventory", time.Hour, 0, committer)
+	if err := s.ReplaceAll(map[string][]Task{"ws": {good}, "ws2": {bad}}); err == nil {
+		t.Fatal("invalid plan accepted")
+	}
+	if snap := s.Snapshot(); snap.Workspaces["ws"].Tasks != 0 || snap.Workspaces["ws2"].Tasks != 0 {
+		t.Fatalf("partial plan applied: %+v", snap.Workspaces)
+	}
+	if err := s.ReplaceAll(map[string][]Task{"ws": {good}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReplaceAll(map[string][]Task{"ws2": {task("ws2", "d", "inventory", time.Hour, time.Hour, committer)}}); err != nil {
+		t.Fatal(err)
+	}
+	if snap := s.Snapshot(); snap.Workspaces["ws"].Tasks != 0 || snap.Workspaces["ws2"].Tasks != 1 {
+		t.Fatalf("ReplaceAll must drop Workspaces outside the plan: %+v", snap.Workspaces)
+	}
+}
+
+// B1-R04: a shed occurrence cannot commit, and an occurrence inside its
+// commit window is never shed.
+func TestShedAndCommitAreExclusive(t *testing.T) {
+	c := testConfig()
+	c.Global, c.PerWorkspace, c.PerSource, c.FailingShare, c.SlotHold = 1, 1, 1, 1, 20*time.Millisecond
+	s := newSched(t, c)
+	// Fill the degraded pool (limit 1) with a failing task that hangs.
+	hang := make(chan struct{})
+	t.Cleanup(func() { close(hang) })
+	failing := task("ws", "f", "inventory", time.Hour, time.Hour, func(ctx context.Context, _ RunInfo) Outcome {
+		select {
+		case <-hang:
+		case <-ctx.Done():
+		}
+		return Outcome{Status: StatusError, ErrorCategory: "transport"}
+	})
+	var shedCommitted, committedLong atomic.Int64
+	var refused atomic.Int64
+	slowThenCommit := task("ws", "s", "inventory", time.Hour, time.Hour, func(ctx context.Context, info RunInfo) Outcome {
+		<-ctx.Done() // shed cancels it
+		if info.BeginCommit() {
+			shedCommitted.Add(1)
+			info.EndCommit()
+		} else {
+			refused.Add(1)
+		}
+		return Outcome{Status: StatusOK}
+	})
+	commitLong := task("ws", "l", "inventory", time.Hour, time.Hour, func(ctx context.Context, info RunInfo) Outcome {
+		if !info.BeginCommit() {
+			return Outcome{Status: StatusOK}
+		}
+		time.Sleep(80 * time.Millisecond) // past the slot hold, inside the window
+		if ctx.Err() == nil {
+			committedLong.Add(1)
+		}
+		info.EndCommit()
+		return Outcome{Status: StatusOK}
+	})
+	run := func(tk Task) {
+		t.Helper()
+		s.mu.Lock()
+		e := s.tasks[tk.Key]
+		e.next = time.Now()
+		heap.Fix(&s.queue, e.index)
+		s.mu.Unlock()
+		s.signal()
+	}
+	if err := s.Replace("ws", []Task{failing, slowThenCommit, commitLong}); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.tasks[failing.Key].failures = 1 // degraded: occupies the degraded pool
+	s.mu.Unlock()
+	run(failing)
+	waitFor(t, func() bool { return s.Snapshot().InFlight == 1 })
+	run(slowThenCommit)
+	waitFor(t, func() bool { return refused.Load() == 1 })
+	if shedCommitted.Load() != 0 || classStats(s, "inventory").Shed != 1 {
+		t.Fatalf("shed occurrence committed=%d shed=%d", shedCommitted.Load(), classStats(s, "inventory").Shed)
+	}
+	run(commitLong)
+	waitFor(t, func() bool { return committedLong.Load() == 1 })
+	if classStats(s, "inventory").Shed != 1 {
+		t.Fatal("an occurrence inside its commit window was shed")
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not reached")
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
 }

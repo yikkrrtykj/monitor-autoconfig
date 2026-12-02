@@ -23,7 +23,19 @@
 //   - The ready queue is bounded; a full queue drops the occurrence
 //     (counted) and the task keeps its next period.
 //   - Every run has a deadline; removal, replacement and shutdown cancel
-//     the run's context, and the collector checks it before submitting.
+//     the run's context.
+//   - Commit window (B1-R04): a run publishes anything (database writes,
+//     caches) only between RunInfo.BeginCommit and EndCommit. BeginCommit
+//     fails once the run was removed, replaced, shed or the scheduler is
+//     stopping, decided under the scheduler lock; Replace, ReplaceAll and
+//     Stop return only after every committing run of a removed or replaced
+//     task has ended its commit. So when Replace returns, no occurrence of
+//     an old task version can publish again: Replace's return is the
+//     linearisation point. A committing run is never shed (its commit is
+//     bounded by the caller's submit timeout).
+//   - The per-target budget counts runs per physical target (source and
+//     address), across Workspaces: listing one device in several
+//     Workspaces does not multiply its concurrent requests.
 //   - Tasks are staggered by a hash of their key inside their period.
 //   - The scheduler never touches SQLite: what a run writes, it writes
 //     after its network work, through intake.
@@ -78,6 +90,22 @@ func (o Outcome) failed() bool { return o.Status == StatusTimeout || o.Status ==
 type RunInfo struct {
 	Due     time.Time
 	Started time.Time
+
+	begin func() bool
+	end   func()
+}
+
+// BeginCommit opens the run's commit window; false means the run was
+// removed, replaced, shed or the scheduler is stopping, and the run must
+// not publish anything. Every successful BeginCommit needs one EndCommit.
+// A RunInfo built outside the scheduler (tests) always commits.
+func (i RunInfo) BeginCommit() bool { return i.begin == nil || i.begin() }
+
+// EndCommit closes the commit window.
+func (i RunInfo) EndCommit() {
+	if i.end != nil {
+		i.end()
+	}
 }
 
 // RunFunc performs one occurrence. It must honour ctx.
@@ -154,6 +182,8 @@ type entry struct {
 	runSeq  uint64
 	overdue *time.Timer
 	shed    bool // the current run was shed
+	// committing: the current run is inside its commit window.
+	committing bool
 	// Last outcome (per task: bounded by MaxTasks).
 	lastStatus, lastCategory string
 	lastRun, lastSuccess     time.Time
@@ -193,6 +223,8 @@ type Scheduler struct {
 	stopping  bool
 	started   bool
 	stats     *stats
+	// commitDone is signalled whenever a run ends its commit window.
+	commitDone *sync.Cond
 
 	wake chan struct{}
 	done chan struct{}
@@ -205,10 +237,16 @@ func New(cfg Config) (*Scheduler, error) {
 		return nil, err
 	}
 	base, kill := context.WithCancel(context.Background())
-	return &Scheduler{cfg: cfg, now: time.Now, base: base, kill: kill, tasks: map[Key]*entry{},
+	s := &Scheduler{cfg: cfg, now: time.Now, base: base, kill: kill, tasks: map[Key]*entry{},
 		perWS: map[string]int{}, perSource: map[string]int{}, perTarget: map[string]int{},
-		stats: newStats(), wake: make(chan struct{}, 1), done: make(chan struct{})}, nil
+		stats: newStats(), wake: make(chan struct{}, 1), done: make(chan struct{})}
+	s.commitDone = sync.NewCond(&s.mu)
+	return s, nil
 }
+
+// targetKey is the per-target budget key: the physical target, whatever
+// Workspace lists it.
+func targetKey(k Key) string { return k.Source + "|" + k.Target }
 
 func (s *Scheduler) signal() {
 	select {
@@ -245,53 +283,87 @@ func (s *Scheduler) validTask(ws string, t Task) error {
 // Replace sets the complete task list of a Workspace: new tasks are
 // added, removed tasks are cancelled, tasks whose Version changed are
 // replaced (their running occurrence is cancelled). Unchanged tasks keep
-// their schedule, backoff and statistics.
+// their schedule, backoff and statistics. Other Workspaces are untouched.
+// It returns once no removed or replaced occurrence is committing.
 func (s *Scheduler) Replace(ws string, tasks []Task) error {
+	return s.replace(map[string][]Task{ws: tasks}, false)
+}
+
+// ReplaceAll installs a complete plan atomically (B1-R04): every
+// Workspace in plan gets its task list, every other Workspace loses its
+// tasks. The whole plan is validated first; an invalid plan changes
+// nothing. It returns once no removed or replaced occurrence is
+// committing.
+func (s *Scheduler) ReplaceAll(plan map[string][]Task) error { return s.replace(plan, true) }
+
+func (s *Scheduler) replace(plan map[string][]Task, all bool) error {
 	seen := map[Key]bool{}
-	for _, t := range tasks {
-		if err := s.validTask(ws, t); err != nil {
-			return err
+	total := 0
+	for ws, tasks := range plan {
+		for _, t := range tasks {
+			if err := s.validTask(ws, t); err != nil {
+				return err
+			}
+			if seen[t.Key] {
+				return fmt.Errorf("duplicate task %s", t.Key)
+			}
+			seen[t.Key] = true
 		}
-		if seen[t.Key] {
-			return fmt.Errorf("duplicate task %s", t.Key)
-		}
-		seen[t.Key] = true
+		total += len(tasks)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopping {
 		return errors.New("scheduler is stopping")
 	}
-	other := 0
-	for k := range s.tasks {
-		if k.Workspace != ws {
-			other++
+	if !all {
+		for k := range s.tasks {
+			if _, inPlan := plan[k.Workspace]; !inPlan {
+				total++
+			}
 		}
 	}
-	if other+len(tasks) > s.cfg.MaxTasks {
+	if total > s.cfg.MaxTasks {
 		return fmt.Errorf("task limit %d exceeded", s.cfg.MaxTasks)
 	}
 	now := s.now()
+	var gone []*entry
 	for k, e := range s.tasks {
-		if k.Workspace == ws && !seen[k] {
+		if _, inPlan := plan[k.Workspace]; (inPlan || all) && !seen[k] {
 			s.removeLocked(e)
+			gone = append(gone, e)
 		}
 	}
-	for _, t := range tasks {
-		if e, ok := s.tasks[t.Key]; ok {
-			if e.task.Version == t.Version {
-				e.task.Run, e.task.Period, e.task.Timeout = t.Run, t.Period, t.Timeout
-				continue
+	for _, tasks := range plan {
+		for _, t := range tasks {
+			if e, ok := s.tasks[t.Key]; ok {
+				if e.task.Version == t.Version {
+					e.task.Run, e.task.Period, e.task.Timeout = t.Run, t.Period, t.Timeout
+					continue
+				}
+				s.removeLocked(e)
+				gone = append(gone, e)
+				s.stats.replaced(t.Key)
 			}
-			s.removeLocked(e)
-			s.stats.replaced(t.Key)
+			e := &entry{task: t, next: now.Add(stagger(t.Key, t.Period)), index: -1}
+			s.tasks[t.Key] = e
+			heap.Push(&s.queue, e)
 		}
-		e := &entry{task: t, next: now.Add(stagger(t.Key, t.Period)), index: -1}
-		s.tasks[t.Key] = e
-		heap.Push(&s.queue, e)
 	}
 	s.signal()
-	return nil
+	// Linearisation: wait (lock released by Wait) until no removed or
+	// replaced occurrence is inside its commit window. Commits are bounded
+	// by the caller's submit timeout.
+	for {
+		busy := false
+		for _, e := range gone {
+			busy = busy || e.committing
+		}
+		if !busy {
+			return nil
+		}
+		s.commitDone.Wait()
+	}
 }
 
 // RemoveWorkspace cancels and removes every task of a Workspace.
@@ -403,7 +475,7 @@ func (s *Scheduler) loop() {
 
 func (s *Scheduler) fits(e *entry) bool {
 	k := e.task.Key
-	if s.perTarget[k.Workspace+"|"+k.Target] >= s.cfg.PerTarget {
+	if s.perTarget[targetKey(k)] >= s.cfg.PerTarget {
 		return false
 	}
 	if e.degraded() {
@@ -444,6 +516,13 @@ func (s *Scheduler) overdueLocked(e *entry, seq uint64) {
 		s.failingIn++
 		e.pool = poolDegraded
 		s.stats.overdue(k)
+	} else if e.committing {
+		// Inside its commit window: never shed (the commit is bounded);
+		// it keeps its normal slot until it returns.
+		s.normalIn++
+		s.perWS[k.Workspace]++
+		s.perSource[k.Source]++
+		return
 	} else {
 		// Still counted in flight (and per target) until the run returns.
 		e.pool = poolShed
@@ -486,7 +565,7 @@ func (s *Scheduler) startLocked(e *entry, now time.Time) {
 	k := e.task.Key
 	e.queued, e.running = false, true
 	s.inflight++
-	s.perTarget[k.Workspace+"|"+k.Target]++
+	s.perTarget[targetKey(k)]++
 	e.runSeq++
 	if e.degraded() {
 		e.pool = poolDegraded
@@ -505,13 +584,31 @@ func (s *Scheduler) startLocked(e *entry, now time.Time) {
 	}
 	ctx, cancel := context.WithTimeout(s.base, e.task.Timeout)
 	e.cancel = cancel
-	task, due := e.task, e.due
+	task, due, seq := e.task, e.due, e.runSeq
 	s.stats.started(k, now.Sub(due))
 	s.runs.Add(1)
+	begin := func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if e.removed || e.shed || s.stopping || !e.running || e.runSeq != seq || e.committing {
+			s.stats.commitRefused(k)
+			return false
+		}
+		e.committing = true
+		return true
+	}
+	end := func() {
+		s.mu.Lock()
+		if e.committing && e.runSeq == seq {
+			e.committing = false
+			s.commitDone.Broadcast()
+		}
+		s.mu.Unlock()
+	}
 	go func() {
 		defer s.runs.Done()
 		started := time.Now()
-		out := safeRun(ctx, task.Run, RunInfo{Due: due, Started: started})
+		out := safeRun(ctx, task.Run, RunInfo{Due: due, Started: started, begin: begin, end: end})
 		if out.Status == "" {
 			out.Status = StatusError
 			out.ErrorCategory = "no_status"
@@ -553,7 +650,7 @@ func (s *Scheduler) finish(e *entry, out Outcome, dur time.Duration) {
 		e.overdue = nil
 	}
 	s.inflight--
-	s.perTarget[k.Workspace+"|"+k.Target]--
+	s.perTarget[targetKey(k)]--
 	switch e.pool {
 	case poolDegraded:
 		s.failingIn--
@@ -563,6 +660,10 @@ func (s *Scheduler) finish(e *entry, out Outcome, dur time.Duration) {
 		s.perSource[k.Source]--
 	}
 	e.pool, e.shed = 0, false
+	if e.committing {
+		e.committing = false
+		s.commitDone.Broadcast()
+	}
 	for _, m := range []map[string]int{s.perWS, s.perSource, s.perTarget} {
 		for key, n := range m {
 			if n == 0 {
