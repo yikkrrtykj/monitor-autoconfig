@@ -293,7 +293,7 @@ jobs:
 
   bilingual-chromium:
     name: V1 bilingual Chromium qualification
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -303,6 +303,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - name: Record exact product revision
+        shell: bash
+        env:
+          PRODUCT_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PRODUCT_HEAD"
+          output="$RUNNER_TEMP/bilingual-evidence"
+          mkdir -p "$output"
+          git show -s --format='HEAD=%H%nTree=%T' > "$output/product.txt"
       - name: Install pinned Playwright and Chromium
         run: |
           python -m pip install --disable-pip-version-check pytest==9.0.2 playwright==1.58.0
@@ -312,18 +322,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/bilingual-evidence"
           python -m pytest -v -rs librenms+grafana/tests/test_bigscreen_bilingual_geometry.py \
             | tee "$RUNNER_TEMP/bilingual-evidence/pytest.log"
       - name: Run full bilingual browser matrix
         shell: bash
-        env:
-          PRODUCT_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$PRODUCT_HEAD"
           output="$RUNNER_TEMP/bilingual-evidence"
-          git show -s --format='HEAD=%H%nTree=%T' > "$output/product.txt"
           python -u librenms+grafana/tests/chromium_bilingual_ui.py \
             --screenshots "$output/screenshots" --report "$output/report.json" \
             | tee "$output/browser.log"
