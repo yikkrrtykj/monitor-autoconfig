@@ -167,6 +167,29 @@ func (c *Client) QueryInstant(ctx context.Context, promql string, at time.Time) 
 	return c.post(ctx, "query", form, "vector")
 }
 
+// QueryRawSamples evaluates a range-vector selector at one instant and
+// returns the stored samples with their own scrape timestamps (matrix
+// result): no lookback repetition and no evaluation-grid alignment. The
+// infrastructure domain (B2) reads raw counters, probe results and HA
+// states this way so every value keeps its real source sample time.
+func (c *Client) QueryRawSamples(ctx context.Context, promql string, at time.Time) ([]RawSeries, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.limits.Timeout)
+	defer cancel()
+	release, err := c.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	form := url.Values{}
+	form.Set("query", promql)
+	form.Set("time", promTime(at))
+	form.Set("timeout", strconv.FormatInt(max(c.limits.Timeout.Milliseconds()-100, 100), 10)+"ms")
+	return c.post(ctx, "query", form, "matrix")
+}
+
+// Requests returns the number of HTTP requests sent.
+func (c *Client) Requests() int64 { return c.requests.load() }
+
 // promTime is a Prometheus timestamp with millisecond precision (the
 // precision of Prometheus samples).
 func promTime(t time.Time) string {
