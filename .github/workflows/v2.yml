@@ -149,7 +149,7 @@ jobs:
           go test -mod=readonly -c -o "$RUNNER_TEMP/snmp.test" ./internal/ingest/snmp
           tools/v2/snmp_isolated.sh "$RUNNER_TEMP/snmpsim/bin/snmpsim-command-responder" "$RUNNER_TEMP/snmp.test" | tee "$RUNNER_TEMP/snmp.log"
           grep -qx -- '--- PASS: TestRealSNMPSim ([0-9.]*s)' "$RUNNER_TEMP/snmp.log"
-          grep -q 'B1-R05 placement from snmpsim: map[10101:stack_member:1 10102:stack_member:1 10103:stack_member:1 20101:stack_member:2 20102:stack_member:2]' "$RUNNER_TEMP/snmp.log"
+          grep -qF 'B1-R05 placement from snmpsim: map[10101:stack_member:1 10102:stack_member:1 10103:stack_member:1 20101:stack_member:2 20102:stack_member:2]' "$RUNNER_TEMP/snmp.log"
           grep -qx -- '--- PASS: TestRealSnmpd ([0-9.]*s)' "$RUNNER_TEMP/snmp.log"
 
   race:
