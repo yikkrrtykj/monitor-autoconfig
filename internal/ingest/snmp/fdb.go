@@ -25,6 +25,23 @@ import (
 //     record (a partial read adds or refreshes, a complete read replaces).
 //     An unconfirmed read always replaces the record and is served without
 //     device or port.
+//   - Every entry is bound to the stable port its ifIndex mapped to in the
+//     read that saw it. A merge drops the earlier entries whose binding is
+//     not the new read's mapping (module swap, ifIndex reuse, frozen or
+//     restored mapping): an entry is never re-attributed to another
+//     physical port by a later partial read.
+//   - What the cache serves is what the last read proved. Whether that is
+//     still current (identity decisions, port mappings or the Workspace
+//     changed since) is checked by the caller against the database at
+//     lookup time (collect.Engine.LookupFDB).
+//
+// Confidence: a confirmed read is tied to the device by system continuity
+// only (same sysName and sysObjectID, sysUpTime continuing the accepted
+// boot epoch of the verified device the database shows at the address).
+// An FDB read does not read serials or ENTITY data, so it is not new
+// physical identity evidence: a swap that keeps the name, model and an
+// uptime consistent with the epoch is not seen until the next inventory
+// run.
 //   - A read not newer than the record is late and ignored.
 //   - Entries are bounded per device, per Workspace and globally; a read
 //     beyond a bound is truncated (counted), never evicting another
@@ -84,6 +101,7 @@ type fdbKey struct {
 
 type fdbSeen struct {
 	ifIndex int
+	port    string // stable port of ifIndex in the read that saw the entry ("" unmapped or unconfirmed)
 	seen    time.Time
 }
 
@@ -122,6 +140,7 @@ type FDBCounters struct {
 	Late                int64 `json:"late"`
 	Rejected            int64 `json:"devices_rejected"`
 	AttributionDropped  int64 `json:"entries_dropped_attribution_change"`
+	PortRemapDropped    int64 `json:"entries_dropped_port_remap"`
 	Unconfirmed         int64 `json:"unconfirmed_reads"`
 	TruncatedDevice     int64 `json:"truncated_device_limit"`
 	TruncatedWorkspace  int64 `json:"truncated_workspace_limit"`
@@ -246,6 +265,16 @@ func (c *FDBCache) Update(ws, address string, attr FDBAttribution, readAt time.T
 	case complete || !attr.Confirmed:
 		c.clear(d)
 		d.truncated = false
+	default:
+		// A partial merge in the same device and epoch: an earlier entry
+		// stays only while its ifIndex still maps to the port it was
+		// bound to.
+		for k, v := range d.entries {
+			if v.port != attr.Ports[v.ifIndex] {
+				c.removeEntry(d, k)
+				c.stats.PortRemapDropped++
+			}
+		}
 	}
 	d.attr, d.readAt = attr, readAt
 	wsCap := c.workspaceShare(ws)
@@ -255,9 +284,9 @@ func (c *FDBCache) Update(ws, address string, attr FDBAttribution, readAt time.T
 			continue
 		}
 		k := fdbKey{mac, e.FDBID}
-		v := fdbSeen{ifIndex: e.IfIndex, seen: readAt}
+		v := fdbSeen{ifIndex: e.IfIndex, port: attr.Ports[e.IfIndex], seen: readAt}
 		if old, exists := d.entries[k]; exists {
-			if old.ifIndex != v.ifIndex {
+			if old.ifIndex != v.ifIndex || old.port != v.port {
 				c.removeEntry(d, k)
 			} else {
 				d.entries[k] = v
@@ -301,9 +330,12 @@ type FDBLocation struct {
 	// identity) or unconfirmed (an independent observation of whatever
 	// answered at Address: no device, no port).
 	Attribution string `json:"attribution"`
-	DeviceID    string `json:"device_id,omitempty"`
-	BootEpoch   string `json:"boot_epoch,omitempty"`
-	IfIndex     int    `json:"if_index"`
+	// Evidence is how a confirmed attribution was proven: always
+	// "system_continuity" (see FDBCache: not physical identity evidence).
+	Evidence  string `json:"evidence,omitempty"`
+	DeviceID  string `json:"device_id,omitempty"`
+	BootEpoch string `json:"boot_epoch,omitempty"`
+	IfIndex   int    `json:"if_index"`
 	// PortID is the stable port of IfIndex in BootEpoch; empty when the
 	// mapping is frozen, ended or unknown (PortMapped false).
 	PortID     string `json:"port_id,omitempty"`
@@ -318,7 +350,23 @@ type FDBLocation struct {
 	PortMACs int `json:"port_macs"`
 	// Truncated warns that the switch's table was cut at a bound.
 	Truncated bool `json:"truncated,omitempty"`
+	// Historical is set when a lookup-time check found the confirmed
+	// attribution no longer current: the location is then served as
+	// unconfirmed (identity changed) or without a port (mapping changed),
+	// and what the read had proven is kept here as history only.
+	Historical *FDBHistory `json:"historical,omitempty"`
 }
+
+// FDBHistory is a confirmed attribution that is no longer current.
+type FDBHistory struct {
+	Reason    string `json:"reason"`
+	DeviceID  string `json:"device_id"`
+	BootEpoch string `json:"boot_epoch"`
+	PortID    string `json:"port_id,omitempty"`
+}
+
+// EvidenceContinuity is the evidence of a confirmed FDB attribution.
+const EvidenceContinuity = "system_continuity"
 
 // Lookup returns every fresh location of mac in the Workspace. It costs
 // the number of hits (indexed), not the cache size.
@@ -338,8 +386,8 @@ func (c *FDBCache) Lookup(ws, mac string, now time.Time) []FDBLocation {
 			loc := FDBLocation{Address: d.address, Attribution: FDBUnconfirmed, IfIndex: v.ifIndex, FDBID: k.fid,
 				ObservedAt: v.seen, Age: now.Sub(v.seen), PortMACs: d.perPort[v.ifIndex], Truncated: d.truncated}
 			if d.attr.Confirmed {
-				loc.Attribution, loc.DeviceID, loc.BootEpoch = FDBConfirmed, d.attr.DeviceID, d.attr.Epoch
-				loc.PortID, loc.PortMapped = d.attr.Ports[v.ifIndex], d.attr.Ports[v.ifIndex] != ""
+				loc.Attribution, loc.Evidence, loc.DeviceID, loc.BootEpoch = FDBConfirmed, EvidenceContinuity, d.attr.DeviceID, d.attr.Epoch
+				loc.PortID, loc.PortMapped = v.port, v.port != ""
 			}
 			out = append(out, loc)
 		}

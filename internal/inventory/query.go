@@ -7,7 +7,6 @@ import (
 	"errors"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 )
@@ -661,26 +660,4 @@ func (r *Repository) ObservationsFor(ctx context.Context, ws, deviceID string) (
 		return rows.Err()
 	})
 	return stats, err
-}
-
-// LatestEpoch returns the boot epoch and observation time of the newest
-// accepted observation from source at address (B1-4: a collector restart
-// re-seeds its boot epoch tracker from here instead of declaring a reboot).
-func (r *Repository) LatestEpoch(ctx context.Context, ws, source, address string) (string, time.Time, bool, error) {
-	var epoch, observed string
-	err := r.read(ctx, func(tx *sql.Tx) error {
-		// The newest observation, or its later low-write refresh (B1-R03:
-		// the live view's last success of the same base observation).
-		return tx.QueryRowContext(ctx, `SELECT o.boot_epoch, max(o.observed_at, ifnull(lv.last_success_at, '')) FROM device_observations o
-			LEFT JOIN device_live_view lv ON lv.workspace_id=o.workspace_id AND lv.device_id=o.device_id AND lv.observation_seq=o.seq
-			WHERE o.workspace_id=? AND o.management_address=? AND o.source=? AND o.boot_epoch<>'' ORDER BY o.seq DESC LIMIT 1`,
-			ws, address, source).Scan(&epoch, &observed)
-	})
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", time.Time{}, false, nil
-	}
-	if err != nil {
-		return "", time.Time{}, false, err
-	}
-	return epoch, parseTS(observed), true, nil
 }

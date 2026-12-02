@@ -92,6 +92,10 @@ type obsMemo struct {
 	sent        time.Time
 	device      string
 	seq         int64
+	// review and isolation are set for an isolated observation: the
+	// suppression holds only while inventory.IsolationState is unchanged.
+	review    string
+	isolation string
 }
 
 // PlanStatus reports the applied collection plan (B1-R04). A rejected or
@@ -396,9 +400,22 @@ func (e *Engine) runInventory(ctx context.Context, info sched.RunInfo, ws string
 		e.mu.Unlock()
 	case unchanged:
 		// An isolated observation confirms nothing; it is resubmitted
-		// (review evidence refreshed) once per refresh interval only.
-		e.count(e.counters, "intake_unchanged_suppressed", 1)
-		return out
+		// (review evidence refreshed) once per refresh interval, and at
+		// once when its review, the address holder or a candidate changed
+		// (a human decision, a conflict mark, a retirement): one read.
+		state, err := e.d.Inventory.IsolationState(sub, ws, memo.review, address)
+		if err == nil && state == memo.isolation {
+			e.count(e.counters, "intake_unchanged_suppressed", 1)
+			return out
+		}
+		if err != nil {
+			e.count(e.counters, "isolation_check_errors", 1)
+		} else {
+			e.count(e.counters, "isolation_changed", 1)
+		}
+		e.mu.Lock()
+		delete(e.submitted, key)
+		e.mu.Unlock()
 	}
 	e.hook("before_submit")
 	res, err := e.d.Intake.Submit(sub, conv.Envelope)
@@ -416,7 +433,7 @@ func (e *Engine) runInventory(ctx context.Context, info sched.RunInfo, ws string
 	case inventory.DispositionCreated, inventory.DispositionAttached, inventory.DispositionRefreshed:
 		e.submitted[key] = obsMemo{fingerprint: fp, sent: now, device: device, seq: res.Ingest.ObservationSeq}
 	case inventory.DispositionIsolated:
-		e.submitted[key] = obsMemo{fingerprint: fp, sent: now}
+		e.submitted[key] = obsMemo{fingerprint: fp, sent: now, review: res.Ingest.ReviewID, isolation: res.Ingest.IsolationState}
 	default:
 		// Late or duplicate: nothing to build on.
 		delete(e.submitted, key)
@@ -531,9 +548,30 @@ func (e *Engine) runFDB(ctx context.Context, info sched.RunInfo, ws string, t Ta
 		e.count(e.gaps, "fdb_unconfirmed_attribution", 1)
 	}
 	e.hook("before_fdb_publish")
+	// The FDB is memory only, so the Workspace's activity cannot be checked
+	// in the same transaction as the publish (Inventory and neighbours use
+	// RequireActive). Linearisation: a deactivation committed before the
+	// check below is never published; one committed after it but before
+	// the re-check withdraws what was just published; one committed after
+	// the re-check is ordered after this publish, and LookupFDB, which
+	// reads the Workspace state in its own transaction, then serves
+	// nothing for the Workspace.
+	if !e.workspaceActive(sub, ws) {
+		e.count(e.counters, "fdb_publish_refused_inactive", 1)
+		e.d.FDB.ForgetWorkspace(ws)
+		out.Status, out.ErrorCategory = sched.StatusCanceled, "workspace_inactive"
+		return out
+	}
 	// Only a fully read table may remove entries; anything less adds, and
 	// only within one confirmed device and boot epoch.
 	res := e.d.FDB.Update(ws, address, attr, r.Finished, r.FDB, sec.Usable())
+	e.hook("after_fdb_publish")
+	if !e.workspaceActive(sub, ws) {
+		e.count(e.counters, "fdb_publish_withdrawn_inactive", 1)
+		e.d.FDB.ForgetWorkspace(ws)
+		out.Status, out.ErrorCategory = sched.StatusCanceled, "workspace_inactive"
+		return out
+	}
 	switch {
 	case res.Rejected:
 		e.count(e.counters, "fdb_devices_rejected", 1)
@@ -564,6 +602,59 @@ func (e *Engine) attribute(ctx context.Context, ws, address string, r snmp.Repor
 		return snmp.FDBAttribution{}, nil
 	}
 	return snmp.FDBAttribution{DeviceID: a.DeviceID, Epoch: a.BootEpoch, Confirmed: true, Ports: a.Ports}, nil
+}
+
+// workspaceActive reports whether ws is active; an error counts as not
+// active (nothing is published on a failed check).
+func (e *Engine) workspaceActive(ctx context.Context, ws string) bool {
+	ok, err := e.d.Active(ctx, ws)
+	if err != nil {
+		e.count(e.counters, "workspace_check_errors", 1)
+	}
+	return err == nil && ok
+}
+
+// LookupFDB returns where mac was learned in ws, checked against the
+// database at lookup time. The cache holds what each read proved; this
+// re-checks, in one read transaction, that the Workspace is active and that
+// every confirmed attribution is still current (same holder, verified, not
+// retired, same live boot epoch, ifIndex still mapped to the same stable
+// port). An inactive Workspace serves nothing (and its entries are
+// dropped). A confirmed location whose identity changed is served as
+// unconfirmed, one whose port mapping changed without a port; in both the
+// earlier attribution is kept under Historical only.
+func (e *Engine) LookupFDB(ctx context.Context, ws, mac string, now time.Time) ([]snmp.FDBLocation, error) {
+	locs := e.d.FDB.Lookup(ws, mac, now)
+	var claims []inventory.FDBClaim
+	var index []int
+	for i, l := range locs {
+		if l.Attribution == snmp.FDBConfirmed {
+			claims = append(claims, inventory.FDBClaim{Address: l.Address, DeviceID: l.DeviceID, Epoch: l.BootEpoch, IfIndex: l.IfIndex, PortID: l.PortID})
+			index = append(index, i)
+		}
+	}
+	active, verdicts, err := e.d.Inventory.VerifyFDBClaims(ctx, ws, snmp.ObservationSource, claims)
+	if err != nil {
+		return nil, err
+	}
+	if !active {
+		e.d.FDB.ForgetWorkspace(ws)
+		e.count(e.counters, "fdb_lookup_inactive", 1)
+		return nil, nil
+	}
+	for n, verdict := range verdicts {
+		if verdict == inventory.FDBClaimCurrent {
+			continue
+		}
+		l := &locs[index[n]]
+		l.Historical = &snmp.FDBHistory{Reason: verdict, DeviceID: l.DeviceID, BootEpoch: l.BootEpoch, PortID: l.PortID}
+		l.PortID, l.PortMapped = "", false
+		if verdict == inventory.FDBClaimIdentityChanged {
+			l.Attribution, l.Evidence, l.DeviceID, l.BootEpoch = snmp.FDBUnconfirmed, "", "", ""
+		}
+		e.count(e.counters, "fdb_lookup_"+verdict, 1)
+	}
+	return locs, nil
 }
 
 // ExpireLinks expires links whose evidence ran out, for every applied

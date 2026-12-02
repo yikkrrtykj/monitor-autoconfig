@@ -155,51 +155,58 @@ type Attribution struct {
 func (r *Repository) TargetAttribution(ctx context.Context, ws, source, address string) (Attribution, error) {
 	var a Attribution
 	err := r.read(ctx, func(tx *sql.Tx) error {
-		a = Attribution{}
-		holder, err := addressHolder(ctx, tx, ws, address)
-		if err != nil || holder == "" {
-			return err
-		}
-		var lastSuccess, baseSource, baseAddress sql.NullString
-		var host, oid sql.NullString
-		err = tx.QueryRowContext(ctx, `SELECT d.identity_state, d.lifecycle, lv.boot_epoch, ifnull(lv.last_success_at, lv.observed_at),
-			o.source, o.management_address, json_extract(o.evidence, '$.hostname'), json_extract(o.evidence, '$.sys_object_id')
-			FROM devices d JOIN device_live_view lv ON lv.workspace_id=d.workspace_id AND lv.device_id=d.id
-			JOIN device_observations o ON o.workspace_id=lv.workspace_id AND o.seq=lv.observation_seq
-			WHERE d.workspace_id=? AND d.id=?`, ws, holder).Scan(&a.IdentityState, &a.Lifecycle, &a.BootEpoch, &lastSuccess,
-			&baseSource, &baseAddress, &host, &oid)
-		if errors.Is(err, sql.ErrNoRows) {
-			a.DeviceID = holder
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		a.DeviceID = holder
-		if baseSource.String != source || baseAddress.String != address {
-			a.BootEpoch = ""
-			return nil
-		}
-		a.LastSuccess, a.Hostname, a.SysObjectID = parseTS(lastSuccess.String), host.String, oid.String
-		if a.BootEpoch == "" {
-			return nil
-		}
-		rows, err := tx.QueryContext(ctx, `SELECT if_index, port_id FROM port_index_map
-			WHERE workspace_id=? AND device_id=? AND boot_epoch=? AND valid_to IS NULL`, ws, holder, a.BootEpoch)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		a.Ports = map[int]string{}
-		for rows.Next() {
-			var idx int
-			var port string
-			if err := rows.Scan(&idx, &port); err != nil {
-				return err
-			}
-			a.Ports[idx] = port
-		}
-		return rows.Err()
+		var err error
+		a, err = targetAttribution(ctx, tx, ws, source, address, true)
+		return err
 	})
 	return a, err
+}
+
+// targetAttribution reads the attribution inside tx; ports are read only
+// when withPorts is set.
+func targetAttribution(ctx context.Context, tx *sql.Tx, ws, source, address string, withPorts bool) (Attribution, error) {
+	a := Attribution{}
+	holder, err := addressHolder(ctx, tx, ws, address)
+	if err != nil || holder == "" {
+		return a, err
+	}
+	var lastSuccess, baseSource, baseAddress sql.NullString
+	var host, oid sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT d.identity_state, d.lifecycle, lv.boot_epoch, ifnull(lv.last_success_at, lv.observed_at),
+		o.source, o.management_address, json_extract(o.evidence, '$.hostname'), json_extract(o.evidence, '$.sys_object_id')
+		FROM devices d JOIN device_live_view lv ON lv.workspace_id=d.workspace_id AND lv.device_id=d.id
+		JOIN device_observations o ON o.workspace_id=lv.workspace_id AND o.seq=lv.observation_seq
+		WHERE d.workspace_id=? AND d.id=?`, ws, holder).Scan(&a.IdentityState, &a.Lifecycle, &a.BootEpoch, &lastSuccess,
+		&baseSource, &baseAddress, &host, &oid)
+	a.DeviceID = holder
+	if errors.Is(err, sql.ErrNoRows) {
+		return a, nil
+	}
+	if err != nil {
+		return a, err
+	}
+	if baseSource.String != source || baseAddress.String != address {
+		a.BootEpoch = ""
+		return a, nil
+	}
+	a.LastSuccess, a.Hostname, a.SysObjectID = parseTS(lastSuccess.String), host.String, oid.String
+	if a.BootEpoch == "" || !withPorts {
+		return a, nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT if_index, port_id FROM port_index_map
+		WHERE workspace_id=? AND device_id=? AND boot_epoch=? AND valid_to IS NULL`, ws, holder, a.BootEpoch)
+	if err != nil {
+		return a, err
+	}
+	defer rows.Close()
+	a.Ports = map[int]string{}
+	for rows.Next() {
+		var idx int
+		var port string
+		if err := rows.Scan(&idx, &port); err != nil {
+			return a, err
+		}
+		a.Ports[idx] = port
+	}
+	return a, rows.Err()
 }

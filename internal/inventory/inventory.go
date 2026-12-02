@@ -98,6 +98,9 @@ type IngestResult struct {
 	PortsFrozen    int               `json:"ports_frozen,omitempty"`
 	Unmapped       int               `json:"unmapped_interfaces"`
 	AddressClosed  bool              `json:"address_closed"`
+	// IsolationState is the IsolationState token of an isolated
+	// observation, read in the ingest transaction (not part of the API).
+	IsolationState string `json:"-"`
 }
 
 // Ingest resolves and applies one observation for workspace ws. Every
@@ -215,6 +218,9 @@ func (r *Repository) IngestWith(ctx context.Context, ws string, obs identity.Obs
 			seq, err := logObservation(ctx, tx, ws, obs, received, "", id, DispositionIsolated, continuityNone)
 			result.ObservationSeq = seq
 			if err != nil {
+				return err
+			}
+			if result.IsolationState, err = isolationState(ctx, tx, ws, id, obs.ManagementAddress); err != nil {
 				return err
 			}
 			_, err = storage.BumpState(ctx, tx, ws, received)

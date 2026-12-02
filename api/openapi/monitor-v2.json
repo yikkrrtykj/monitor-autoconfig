@@ -4261,6 +4261,9 @@
                   "entries_dropped_attribution_change": {
                     "type": "integer"
                   },
+                  "entries_dropped_port_remap": {
+                    "type": "integer"
+                  },
                   "unconfirmed_reads": {
                     "type": "integer"
                   },

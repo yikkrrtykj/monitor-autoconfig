@@ -50,9 +50,14 @@ func (r *rig) fdbOnce(t *testing.T, tg Target) {
 	}
 }
 
+// locate is the served path: the cache checked against the database.
 func (r *rig) locate(t *testing.T) []snmp.FDBLocation {
 	t.Helper()
-	return r.fdb.Lookup("ws-a", fdbMAC, time.Now())
+	locs, err := r.engine.LookupFDB(context.Background(), "ws-a", fdbMAC, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return locs
 }
 
 func (r *rig) setAccess(t *testing.T, change map[string]snmptest.Value, drop ...string) {
