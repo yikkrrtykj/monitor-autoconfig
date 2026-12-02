@@ -290,16 +290,53 @@
   let infraNameCachedAt = 0;
   const INFRA_NAME_STORAGE_KEY = "bigscreen.infraDeviceNames.v1";
 
+  function normalizeSyntheticMeta(meta) {
+    if (!meta || typeof meta !== "object") return null;
+    if (meta.key === "api.fwMember" && Number.isInteger(meta.params && meta.params.n) && meta.params.n > 0) {
+      return { key: "api.fwMember", params: { n: meta.params.n } };
+    }
+    return null;
+  }
+
+  function attachSyntheticMap(map, synthetic) {
+    Object.defineProperty(map, "_synthetic", {
+      value: synthetic instanceof Map ? synthetic : new Map(),
+      writable: false,
+      enumerable: false,
+      configurable: true
+    });
+    return map;
+  }
+
+  function cloneInfraNameMap(source) {
+    const map = new Map(source || []);
+    const synthetic = new Map(source && source._synthetic instanceof Map ? source._synthetic : []);
+    return attachSyntheticMap(map, synthetic);
+  }
+
   function readStoredInfraDeviceNames() {
+    const map = attachSyntheticMap(new Map(), new Map());
     try {
       const storage = typeof window !== "undefined" ? window.localStorage : null;
-      if (!storage) return new Map();
+      if (!storage) return map;
       const entries = JSON.parse(storage.getItem(INFRA_NAME_STORAGE_KEY) || "[]");
-      if (!Array.isArray(entries)) return new Map();
+      if (!Array.isArray(entries)) return map;
       // isMeaningfulSysName 同时清掉历史版本缓存下来的 IP/通用占位名。
-      return new Map(entries.filter(([key, value]) => key && isMeaningfulSysName(String(value || ""))));
+      // Legacy 2-tuple entries lack provenance and are NEVER guessed as synthetic.
+      entries.forEach((entry) => {
+        if (!Array.isArray(entry) || entry.length < 2) return;
+        const key = entry[0];
+        const value = entry[1];
+        if (!key || !isMeaningfulSysName(String(value || ""))) return;
+        map.set(key, value);
+        const meta = entry.length >= 3 && entry[2] && entry[2].synthetic === true
+          ? normalizeSyntheticMeta(entry[2])
+          : null;
+        if (meta) map._synthetic.set(key, meta);
+      });
+      return map;
     } catch (error) {
-      return new Map();
+      return map;
     }
   }
 
@@ -307,18 +344,30 @@
     try {
       const storage = typeof window !== "undefined" ? window.localStorage : null;
       if (!storage) return;
-      storage.setItem(INFRA_NAME_STORAGE_KEY, JSON.stringify(Array.from(map.entries()).slice(-500)));
+      const synthetic = map && map._synthetic instanceof Map ? map._synthetic : null;
+      const serialized = Array.from(map.entries()).slice(-500).map(([key, value]) => {
+        const meta = synthetic && synthetic.get(key);
+        return meta ? [key, value, { synthetic: true, key: meta.key, params: meta.params }] : [key, value];
+      });
+      storage.setItem(INFRA_NAME_STORAGE_KEY, JSON.stringify(serialized));
     } catch (error) {
       // Storage can be disabled in kiosk browsers; the in-memory cache is enough.
     }
   }
 
-  function rememberInfraName(map, metric, name) {
+  function rememberInfraName(map, metric, name, syntheticMeta = null) {
     if (!isMeaningfulSysName(String(name || ""))) return;
+    const normalizedMeta = normalizeSyntheticMeta(syntheticMeta);
+    const synthetic = map._synthetic instanceof Map ? map._synthetic : null;
     [metric.target_ip, metric.instance, metric.display_name]
       .map((value) => String(value || "").trim())
       .filter(Boolean)
-      .forEach((key) => map.set(key, name));
+      .forEach((key) => {
+        map.set(key, name);
+        if (!synthetic) return;
+        if (normalizedMeta) synthetic.set(key, normalizedMeta);
+        else synthetic.delete(key);
+      });
   }
 
   async function fetchInfraDeviceNames() {
@@ -327,7 +376,7 @@
       return infraNameCache;
     }
 
-    const map = new Map(infraNameCache || readStoredInfraDeviceNames());
+    const map = cloneInfraNameMap(infraNameCache || readStoredInfraDeviceNames());
     const queries = [
       'max_over_time(sysName{job=~"infra-switch-snmp|infra-fw-snmp|infra-fw-unit-snmp"}[12h])',
       'sysName{job=~"infra-switch-snmp|infra-fw-snmp|infra-fw-unit-snmp"}'
@@ -337,7 +386,7 @@
         const items = await prometheusInstant(query);
         items.forEach((item) => {
           const metric = item.metric || {};
-          rememberInfraName(map, metric, bestSysName(metric));
+          rememberInfraName(map, metric, bestSysName(metric), null);
         });
       } catch (error) {
         // Older deployments may not have sysName in the lightweight SNMP module yet.
@@ -354,10 +403,18 @@
           const keys = [metric.target_ip, metric.instance, metric.display_name]
             .map((value) => String(value || "").trim())
             .filter(Boolean);
-          if (keys.some((key) => map.has(key))) return;
+          const hasRealEntry = keys.some((key) => map.has(key) && !map._synthetic.has(key));
+          if (hasRealEntry) return;
           const configuredName = String(metric.display_name || "").trim();
-          const fallbackName = isMeaningfulSysName(configuredName) ? configuredName : `防火墙成员${index + 1}`;
-          rememberInfraName(map, metric, fallbackName);
+          if (isMeaningfulSysName(configuredName)) {
+            rememberInfraName(map, metric, configuredName, null);
+            return;
+          }
+          if (keys.some((key) => map.has(key))) return;
+          rememberInfraName(map, metric, `防火墙成员${index + 1}`, {
+            key: "api.fwMember",
+            params: { n: index + 1 }
+          });
         });
     } catch (error) {
       // Unit targets are optional; deployments without FireCluster keep the old name map.
@@ -368,17 +425,39 @@
     return map;
   }
 
+  function lookupInfraName(nameMap, keys) {
+    if (!nameMap || typeof nameMap.get !== "function") {
+      return { name: null, syntheticName: null };
+    }
+    const synthetic = nameMap._synthetic instanceof Map ? nameMap._synthetic : null;
+    for (const rawKey of keys) {
+      const key = String(rawKey || "").trim();
+      if (key && nameMap.has(key)) {
+        return {
+          name: nameMap.get(key),
+          syntheticName: synthetic ? (synthetic.get(key) || null) : null
+        };
+      }
+    }
+    return { name: null, syntheticName: null };
+  }
+
   function renameWithInfraMap(item, nameMap) {
     const metric = item.metric || {};
-    const mapped = nameMap.get(metric.target_ip) || nameMap.get(metric.instance) || nameMap.get(item.name);
+    const { name: mapped, syntheticName } = lookupInfraName(nameMap, [metric.target_ip, metric.instance, item.name]);
     if (!mapped || mapped === item.name) {
+      if (syntheticName && !item.syntheticName) {
+        return { ...item, syntheticName };
+      }
       return item;
     }
-    return {
+    const renamed = {
       ...item,
       originalName: item.originalName || item.name,
       name: mapped
     };
+    if (syntheticName) renamed.syntheticName = syntheticName;
+    return renamed;
   }
 
   function renameListWithInfraMap(list, nameMap) {
@@ -632,8 +711,9 @@
     const map = new Map();
     success.forEach((item) => {
       const key = `${item.metric.job}|${item.metric.target_ip || item.metric.instance}`;
-      const displayName = nameMap.get(item.metric.target_ip) || nameMap.get(item.metric.instance) || item.metric.display_name || item.metric.instance;
-      map.set(key, {
+      const lookup = lookupInfraName(nameMap, [item.metric.target_ip, item.metric.instance]);
+      const displayName = lookup.name || item.metric.display_name || item.metric.instance;
+      const entry = {
         job: item.metric.job,
         instance: item.metric.instance || item.metric.target_ip,
         targetIp: item.metric.target_ip || item.metric.instance,
@@ -641,7 +721,9 @@
         displayName,
         success: item.value >= 1,
         latency: null
-      });
+      };
+      if (lookup.syntheticName) entry.syntheticName = lookup.syntheticName;
+      map.set(key, entry);
     });
     latency.forEach((item) => {
       const key = `${item.metric.job}|${item.metric.target_ip || item.metric.instance}`;
@@ -657,17 +739,29 @@
         const targetIp = metric.target_ip || metric.instance;
         if (!targetIp) return;
         const key = `infra-fw-unit-snmp|${targetIp}`;
+        const lookup = lookupInfraName(nameMap, [metric.target_ip, metric.instance]);
         const configuredName = String(metric.display_name || "").trim();
-        const displayName = nameMap.get(metric.target_ip) || nameMap.get(metric.instance) ||
-          (isMeaningfulSysName(configuredName) ? configuredName : `防火墙成员${index + 1}`);
-        map.set(key, {
+        let displayName;
+        let syntheticName = null;
+        if (lookup.name) {
+          displayName = lookup.name;
+          syntheticName = lookup.syntheticName;
+        } else if (isMeaningfulSysName(configuredName)) {
+          displayName = configuredName;
+        } else {
+          displayName = `防火墙成员${index + 1}`;
+          syntheticName = { key: "api.fwMember", params: { n: index + 1 } };
+        }
+        const entry = {
           job: "infra-fw-unit-snmp",
           instance: metric.instance || targetIp,
           targetIp,
           displayName,
           success: item.value >= 1,
           latency: null
-        });
+        };
+        if (syntheticName) entry.syntheticName = syntheticName;
+        map.set(key, entry);
       });
     return Array.from(map.values());
   }
@@ -732,9 +826,11 @@
     }, options.timeoutMs || 15000);
     if (!response.ok) {
       const payload = await response.json().catch(() => null);
-      const error = (payload && payload.error)
+      const isBackendError = Boolean(payload && typeof payload.error === "string" && payload.error);
+      const error = isBackendError
         ? new Error(payload.error)
         : makeI18nError("api.serviceFailed", "服务请求失败（HTTP {status}）", { status: response.status });
+      if (isBackendError) error.isBackendError = true;
       error.status = response.status;
       error.payload = payload;
       throw error;

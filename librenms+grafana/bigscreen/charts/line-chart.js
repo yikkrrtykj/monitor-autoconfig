@@ -166,12 +166,17 @@
         if (!params) return fallback;
         return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (params[k] != null ? String(params[k]) : m));
       };
+      const formatFallbackName = (name, meta) => {
+        const mod = (typeof window !== "undefined" && window.BSI18n) || (typeof globalThis !== "undefined" && globalThis.BSI18n);
+        return mod && typeof mod.formatFallbackName === "function" ? mod.formatFallbackName(name, meta) : name;
+      };
       const failureMarkerY = height - pad.bottom - 6;
       const failureMarkers = series.map((item) => {
+        const label = formatFallbackName(item.name, item.syntheticName);
         return lineFailurePoints(item.values).map((point) => {
           const x = xOf(point.t);
           const arm = 4;
-          const title = tr("chart.probeFailed", "{name} 探测失败 {time}", { name: item.name, time: formatTime(point.t) });
+          const title = tr("chart.probeFailed", "{name} 探测失败 {time}", { name: label, time: formatTime(point.t) });
           const markerStyle = "stroke:#ff4d66;stroke-width:2.4;stroke-linecap:round";
           return `
             <g class="chart-failure-marker" role="img" aria-label="${escapeHtml(title)}">
@@ -205,6 +210,7 @@
         })
         : series;
       const legend = legendSeries.map((item) => {
+        const label = formatFallbackName(item.name, item.syntheticName);
         const color = seriesColor.get(item);
         const stats = statsBySeries.get(item);
         const currentDisplay = currentStatusLegend
@@ -234,9 +240,9 @@
           ? '<span class="legend-current-status legend-status-offline">OFFLINE</span>'
           : "";
         return `
-          <div class="legend-row" title="${escapeHtml(item.name)}">
+          <div class="legend-row" title="${escapeHtml(label)}">
             <span class="legend-swatch" style="background:${color}"></span>
-            <span class="legend-name">${escapeHtml(item.name)}</span>
+            <span class="legend-name">${escapeHtml(label)}</span>
             ${namesOnlyStatus}
             ${cells}
           </div>

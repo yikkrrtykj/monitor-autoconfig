@@ -1748,9 +1748,23 @@
     return null;
   }
 
+  function safeResolveStorage(options) {
+    try {
+      if (options && Object.prototype.hasOwnProperty.call(options, "storage") && options.storage !== undefined) {
+        return options.storage;
+      }
+      const host = options && Object.prototype.hasOwnProperty.call(options, "window") && options.window !== undefined
+        ? options.window
+        : (typeof window !== "undefined" ? window : null);
+      return host ? (host.localStorage || null) : null;
+    } catch {
+      return null;
+    }
+  }
+
   function safeStorageGet(storage) {
     try {
-      return storage ? storage.getItem(STORAGE_KEY) : null;
+      return storage && typeof storage.getItem === "function" ? storage.getItem(STORAGE_KEY) : null;
     } catch {
       return null;
     }
@@ -1758,9 +1772,9 @@
 
   function safeStorageSet(storage, value) {
     try {
-      if (storage) storage.setItem(STORAGE_KEY, value);
+      if (storage && typeof storage.setItem === "function") storage.setItem(STORAGE_KEY, value);
     } catch {
-      // Ignore private-mode / quota errors; in-memory locale still applies.
+      // Ignore private-mode / quota / SecurityError; in-memory locale still applies.
     }
   }
 
@@ -1774,9 +1788,12 @@
     }
   }
 
-  function resolveInitialLocale({ location, storage } = {}) {
-    const loc = location !== undefined ? location : (typeof window !== "undefined" ? window.location : null);
-    const store = storage !== undefined ? storage : (typeof window !== "undefined" ? window.localStorage : null);
+  function resolveInitialLocale(options = {}) {
+    const opts = options || {};
+    const loc = opts.location !== undefined
+      ? opts.location
+      : (opts.window !== undefined ? (opts.window && opts.window.location) : (typeof window !== "undefined" ? window.location : null));
+    const store = safeResolveStorage(opts);
     const fromUrl = localeFromSearch(loc && loc.search);
     if (fromUrl) {
       safeStorageSet(store, fromUrl);
@@ -1903,59 +1920,54 @@
     }
   }
 
-  function formatFallbackName(name) {
+  // Only translate explicitly provenance-tagged frontend synthetic fallback names.
+  // Real device names (even if literally named "防火墙成员1") and legacy cache entries
+  // lacking provenance pass through untouched.
+  function formatFallbackName(name, meta) {
     if (typeof name !== "string" || !name) return name;
-    const match = /^防火墙成员(\d+)$/.exec(name);
-    return match ? t("api.fwMember", { n: match[1] }) : name;
+    if (!meta || typeof meta !== "object") return name;
+    if (meta.key === "api.fwMember" && Number.isInteger(meta.params && meta.params.n) && meta.params.n > 0) {
+      return t("api.fwMember", { n: meta.params.n });
+    }
+    return name;
   }
 
-  const KNOWN_ERROR_PATTERNS = [
-    { key: "topo.error.unavailable", re: /^(?:拓扑数据暂不可用|Topology data unavailable)$/ },
-    { key: "api.queryRetry", re: /^(?:监控数据查询失败，请稍后再试。|Monitoring query failed\. Please retry\.)$/ },
-    { key: "api.historyRetry", re: /^(?:历史监控数据查询失败，请稍后再试。|History monitoring query failed\. Please retry\.)$/ },
-    { key: "api.queryTooLong", re: /^(?:监控查询超出长度限制|Monitoring query exceeds length limit)$/ },
-    { key: "api.queryTimeout", re: /^(?:监控查询超时|Monitoring query timed out)$/ },
-    { key: "api.queryFailed", re: /^(?:监控数据查询失败|Monitoring query failed)$/ },
-    { key: "api.dataUnavailable", re: /^(?:监控数据不可用|Monitoring data unavailable)$/ },
-    { key: "api.queryHttpFailed", re: /^(?:监控数据查询失败（HTTP (\d+)）|Monitoring query failed \(HTTP (\d+)\))$/, param: "status" },
-    { key: "api.historyHttpFailed", re: /^(?:历史监控数据查询失败（HTTP (\d+)）|History monitoring query failed \(HTTP (\d+)\))$/, param: "status" },
-    { key: "api.serviceFailed", re: /^(?:服务请求失败（HTTP (\d+)）|Service request failed \(HTTP (\d+)\))$/, param: "status" }
-  ];
-
+  // Strictly separate display-layer translation from raw backend diagnostic evidence:
+  // only frontend-constructed errors carrying an explicit i18nKey (and not marked as
+  // backend errors) are translated; backend payloads and plain strings pass through untouched.
   function formatError(errOrMsg) {
     if (!errOrMsg) return "";
-    if (typeof errOrMsg === "object" && typeof errOrMsg.i18nKey === "string" && errOrMsg.i18nKey) {
-      return t(errOrMsg.i18nKey, errOrMsg.i18nParams);
-    }
-    const raw = typeof errOrMsg === "object" && typeof errOrMsg.message === "string"
-      ? errOrMsg.message
-      : String(errOrMsg);
-    for (const entry of KNOWN_ERROR_PATTERNS) {
-      const m = entry.re.exec(raw);
-      if (m) {
-        return entry.param ? t(entry.key, { [entry.param]: m[1] || m[2] }) : t(entry.key);
+    if (typeof errOrMsg === "object") {
+      if (errOrMsg.isBackendError === true ||
+          (errOrMsg.payload && typeof errOrMsg.payload.error === "string" && errOrMsg.payload.error)) {
+        return typeof errOrMsg.message === "string" ? errOrMsg.message : errOrMsg.payload.error;
       }
+      if (typeof errOrMsg.i18nKey === "string" && errOrMsg.i18nKey && hasKey(errOrMsg.i18nKey)) {
+        return t(errOrMsg.i18nKey, errOrMsg.i18nParams);
+      }
+      return typeof errOrMsg.message === "string" ? errOrMsg.message : String(errOrMsg);
     }
-    return raw;
+    return String(errOrMsg);
   }
 
   function setLocale(next, options = {}) {
+    const opts = options || {};
     const normalized = normalizeLocale(next);
     if (!normalized) return currentLocale;
     const changed = normalized !== currentLocale;
     currentLocale = normalized;
-    const store = options.storage !== undefined ? options.storage : (typeof window !== "undefined" ? window.localStorage : null);
-    if (options.persist !== false) {
+    if (opts.persist !== false) {
+      const store = safeResolveStorage(opts);
       safeStorageSet(store, normalized);
     }
-    if (options.syncUrl !== false) {
-      syncUrlLang(normalized, options);
+    if (opts.syncUrl !== false) {
+      syncUrlLang(normalized, opts);
     }
-    const doc = options.document !== undefined ? options.document : (typeof document !== "undefined" ? document : null);
+    const doc = opts.document !== undefined ? opts.document : (typeof document !== "undefined" ? document : null);
     if (doc) {
       applyDom(doc);
     }
-    if (changed || options.forceNotify) {
+    if (changed || opts.forceNotify) {
       listeners.forEach((listener) => {
         try {
           listener(currentLocale);

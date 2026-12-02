@@ -90,6 +90,7 @@
       isps.push({
         kind: "isp",
         name: target.displayName,
+        ...(target.syntheticName ? { syntheticName: target.syntheticName } : {}),
         ip: target.wanIp || target.targetIp,
         probeIp: target.targetIp,
         level: topologyNodeLevel(target),
@@ -108,6 +109,7 @@
     const firewalls = firewallTargets.map((t) => ({
       kind: "firewall",
       name: t.displayName,
+      ...(t.syntheticName ? { syntheticName: t.syntheticName } : {}),
       ip: t.targetIp,
       level: topologyNodeLevel(t),
       latency: t.latency,
@@ -118,6 +120,7 @@
     const cores = targets.filter((t) => t.job === "infra-core-ping").map((t) => ({
       kind: "core",
       name: t.displayName,
+      ...(t.syntheticName ? { syntheticName: t.syntheticName } : {}),
       ip: t.targetIp,
       level: topologyNodeLevel(t),
       latency: t.latency,
@@ -128,6 +131,7 @@
     const dists = targets.filter((t) => t.job === "infra-dist-ping" || !t.job).map((t) => ({
       kind: t.job ? "dist" : "device",
       name: t.displayName,
+      ...(t.syntheticName ? { syntheticName: t.syntheticName } : {}),
       ip: t.targetIp,
       level: topologyNodeLevel(t),
       latency: t.latency,
@@ -148,6 +152,7 @@
     const servers = Array.from(serversByName.values()).map((t) => ({
         kind: "server",
         name: t.displayName,
+        ...(t.syntheticName ? { syntheticName: t.syntheticName } : {}),
         ip: t.targetIp,
         level: topologyNodeLevel(t),
         latency: t.latency,
@@ -822,7 +827,7 @@
       const rawNodeName = String(node.name || "?");
       const i18nMod = (typeof window !== "undefined" && window.BSI18n) || (typeof globalThis !== "undefined" && globalThis.BSI18n);
       const nodeName = i18nMod && typeof i18nMod.formatFallbackName === "function"
-        ? i18nMod.formatFallbackName(rawNodeName)
+        ? i18nMod.formatFallbackName(rawNodeName, node.syntheticName)
         : rawNodeName;
       const nameMaxW = node.w - 42;
       const nameFitAttr = topologyTextWidth(nodeName) > nameMaxW

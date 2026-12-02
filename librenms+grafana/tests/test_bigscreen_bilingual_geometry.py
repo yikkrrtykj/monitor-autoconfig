@@ -164,7 +164,7 @@ try {{
     assert result.get("pass"), result
 
 
-def _run_full_app_chrome(tmp_path, route_with_query, harness_js):
+def _run_full_app_chrome(tmp_path, route_with_query, harness_js, *, head_inject_js="", dhcp_mode="empty_502"):
     """Serve real bigscreen/ assets over loopback HTTP and run headless Chromium."""
     bigscreen_dir = (ROOT / "bigscreen").resolve()
     now = int(time.time())
@@ -194,8 +194,12 @@ def _run_full_app_chrome(tmp_path, route_with_query, harness_js):
                 self._send(200, "application/json", json.dumps({"ok": True, "enabled": True, "authenticated": True}).encode())
                 return
             if pathname == "/platform-api/network/dhcp":
-                # Empty 502 body exercises api.js structured makeI18nError("api.serviceFailed", { status: 502 })
-                self._send(502, "text/plain", b"")
+                if dhcp_mode == "backend_error":
+                    # Raw backend diagnostic string that matches a local i18n phrase; must NOT be translated.
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": "拓扑数据暂不可用"}).encode())
+                else:
+                    # Empty 502 body exercises api.js structured makeI18nError("api.serviceFailed", { status: 502 })
+                    self._send(502, "text/plain", b"")
                 return
             if pathname == "/platform-api/network/dhcp/settings":
                 self._send(200, "application/json", json.dumps({"ok": True, "host": "192.0.2.1"}).encode())
@@ -204,15 +208,42 @@ def _run_full_app_chrome(tmp_path, route_with_query, harness_js):
                 self._send(200, "application/json", json.dumps({
                     "ok": True, "stale": False, "degraded": False, "updated_at": now,
                     "devices": [
-                        {"ip": "192.0.2.1", "name": "CORE-SW-01", "status": "up"},
+                        {"ip": "192.0.2.1", "name": "防火墙成员1", "status": "up"},
+                        {"ip": "192.0.2.2", "name": "CORE-SW-01", "status": "up"},
                         {"ip": "192.0.2.3", "name": "192.0.2.3", "status": "up"},
+                        {"ip": "192.0.2.4", "name": "防火墙成员1", "status": "up"},
                     ],
+                }).encode())
+                return
+            if pathname == "/platform-api/network/nodes/192.0.2.3/inspector":
+                # Synthetic firewall unit with empty backend name -> detail header falls back to synthetic node.name
+                self._send(200, "application/json", json.dumps({
+                    "ok": True, "ip": "192.0.2.3", "kind": "hillstone",
+                    "name": "", "hostname": "", "model": "SG-6000", "online": "up",
+                    "ports": {"up": 2, "down": 0, "unknown": 0},
+                    "connections": {"peers": 1, "aggregates": 0},
+                    "ha": {"source": "Hillstone sysHAStatus", "units": []},
+                    "warnings": [],
+                }).encode())
+                return
+            if pathname == "/platform-api/network/nodes/192.0.2.4/inspector":
+                # Real firewall unit genuinely named "防火墙成员1" -> must NEVER be translated
+                self._send(200, "application/json", json.dumps({
+                    "ok": True, "ip": "192.0.2.4", "kind": "hillstone",
+                    "name": "防火墙成员1", "hostname": "fw-real-1", "model": "SG-6000", "online": "up",
+                    "ports": {"up": 2, "down": 0, "unknown": 0},
+                    "connections": {"peers": 1, "aggregates": 0},
+                    "ha": {"source": "Hillstone sysHAStatus", "units": []},
+                    "warnings": [],
                 }).encode())
                 return
             if pathname == "/platform-api/network/topology":
                 self._send(200, "application/json", json.dumps({
                     "ok": True, "stale": False, "degraded": False, "updated_at": now,
-                    "edges": [{"from_ip": "192.0.2.3", "to_ip": "192.0.2.1", "from_port": "eth0/1", "to_port": "Te1/0/1"}],
+                    "edges": [
+                        {"from_ip": "192.0.2.3", "to_ip": "192.0.2.1", "from_port": "eth0/1", "to_port": "Te1/0/1"},
+                        {"from_ip": "192.0.2.4", "to_ip": "192.0.2.2", "from_port": "eth0/2", "to_port": "Te1/0/2"},
+                    ],
                 }).encode())
                 return
             if pathname == "/platform-api/network/isp":
@@ -221,15 +252,29 @@ def _run_full_app_chrome(tmp_path, route_with_query, harness_js):
             if pathname.startswith("/prometheus/api/v1/query"):
                 q = (qs.get("query") or [""])[0]
                 res = []
-                if "infra-fw-unit-snmp" in q:
-                    # No sysName / display_name -> api.js produces canonical synthetic fallback 防火墙成员1
-                    res = [{"metric": {"job": "infra-fw-unit-snmp", "instance": "192.0.2.3", "target_ip": "192.0.2.3"}, "value": [now, "1"]}]
+                if "infra-fw-unit-snmp" in q and "sysName" not in q:
+                    # 192.0.2.3 has IP-only identity -> synthetic 防火墙成员1 (index 0)
+                    # 192.0.2.4 has real configured display_name "防火墙成员1" -> MUST NOT be translated
+                    res = [
+                        {"metric": {"job": "infra-fw-unit-snmp", "instance": "192.0.2.3", "target_ip": "192.0.2.3", "display_name": "192.0.2.3"}, "value": [now, "1"]},
+                        {"metric": {"job": "infra-fw-unit-snmp", "instance": "192.0.2.4", "target_ip": "192.0.2.4", "display_name": "防火墙成员1"}, "value": [now, "1"]},
+                    ]
                 elif "sysName" in q:
-                    res = [{"metric": {"instance": "192.0.2.1", "target_ip": "192.0.2.1", "sysName": "CORE-SW-01"}, "value": [now, "1"]}]
+                    res = [
+                        {"metric": {"job": "infra-switch-snmp", "instance": "192.0.2.1", "target_ip": "192.0.2.1", "sysName": "防火墙成员1"}, "value": [now, "1"]},
+                        {"metric": {"job": "infra-switch-snmp", "instance": "192.0.2.2", "target_ip": "192.0.2.2", "sysName": "CORE-SW-01"}, "value": [now, "1"]},
+                        {"metric": {"job": "infra-fw-unit-snmp", "instance": "192.0.2.4", "target_ip": "192.0.2.4", "display_name": "防火墙成员1", "sysName": "防火墙成员1"}, "value": [now, "1"]},
+                    ]
                 elif "probe_success" in q:
-                    res = [{"metric": {"job": "infra-core-ping", "instance": "CORE-SW-01", "target_ip": "192.0.2.1"}, "value": [now, "1"]}]
+                    res = [
+                        {"metric": {"job": "infra-core-ping", "instance": "192.0.2.1", "target_ip": "192.0.2.1", "display_name": "防火墙成员1"}, "value": [now, "1"]},
+                        {"metric": {"job": "infra-core-ping", "instance": "CORE-SW-01", "target_ip": "192.0.2.2", "display_name": "CORE-SW-01"}, "value": [now, "1"]},
+                    ]
                 elif "probe_icmp_duration_seconds" in q:
-                    res = [{"metric": {"job": "infra-core-ping", "instance": "CORE-SW-01", "target_ip": "192.0.2.1"}, "value": [now, "0.0015"]}]
+                    res = [
+                        {"metric": {"job": "infra-core-ping", "instance": "192.0.2.1", "target_ip": "192.0.2.1"}, "value": [now, "0.0012"]},
+                        {"metric": {"job": "infra-core-ping", "instance": "CORE-SW-01", "target_ip": "192.0.2.2"}, "value": [now, "0.0015"]},
+                    ]
                 self._send(200, "application/json", json.dumps({"status": "success", "data": {"resultType": "vector", "result": res}}).encode())
                 return
             rel = "index.html" if pathname in spa_routes else pathname.lstrip("/")
@@ -238,13 +283,17 @@ def _run_full_app_chrome(tmp_path, route_with_query, harness_js):
                 self._send(404, "text/plain", b"Not Found")
                 return
             if rel == "index.html":
-                spy = """<script>
+                spy = f"""<script>
 window.__ciFetches = 0;
 window.__ciIntervals = 0;
+window.__ciPageErrors = [];
+window.addEventListener("error", (e) => window.__ciPageErrors.push(e.message || String(e.error || e)));
+window.addEventListener("unhandledrejection", (e) => window.__ciPageErrors.push(String(e.reason || e)));
 const _origFetch = window.fetch.bind(window);
-window.fetch = function(...args) { window.__ciFetches += 1; return _origFetch(...args); };
+window.fetch = function(...args) {{ window.__ciFetches += 1; return _origFetch(...args); }};
 const _origSetInterval = window.setInterval.bind(window);
-window.setInterval = function(...args) { window.__ciIntervals += 1; return _origSetInterval(...args); };
+window.setInterval = function(...args) {{ window.__ciIntervals += 1; return _origSetInterval(...args); }};
+{head_inject_js}
 </script>"""
                 doc = target.read_text(encoding="utf-8")
                 doc = doc.replace("<head>", "<head>" + spy, 1)
@@ -265,6 +314,7 @@ window.setInterval = function(...args) { window.__ciIntervals += 1; return _orig
     thread.start()
     try:
         url = f"http://127.0.0.1:{port}{route_with_query}"
+        profile_dir = tmp_path / f"profile_{int(time.time() * 1000000)}"
         if os.name == "nt":
             if not os.environ.get("PLAYWRIGHT_MODULE_PATH"):
                 pytest.skip("Windows browser driver requires an existing workspace Playwright runtime")
@@ -273,7 +323,7 @@ window.setInterval = function(...args) { window.__ciIntervals += 1; return _orig
             command = [
                 _browser(), "--headless", "--no-sandbox", "--disable-gpu",
                 "--disable-background-networking", "--no-first-run", "--no-default-browser-check",
-                f"--user-data-dir={tmp_path / 'profile'}", "--window-size=1280,900",
+                f"--user-data-dir={profile_dir}", "--window-size=1280,900",
                 "--virtual-time-budget=6000", "--dump-dom", url,
             ]
         completed = subprocess.run(
@@ -338,6 +388,7 @@ def test_bilingual_full_app_cached_error_and_deeplink_zero_fetch_ci(tmp_path):
     const extraIntervals = window.__ciIntervals - intervalsBefore;
     if (extraFetches !== 0) throw new Error('language toggle triggered extra fetches: ' + extraFetches);
     if (extraIntervals !== 0) throw new Error('language toggle created extra intervals: ' + extraIntervals);
+    if (window.__ciPageErrors.length) throw new Error('page errors: ' + JSON.stringify(window.__ciPageErrors));
     out({ pass: true, enInitial, zhSwitched, enRestored, extraFetches, extraIntervals });
   } catch (err) {
     out({ pass: false, error: err && err.message ? err.message : String(err) });
@@ -348,8 +399,8 @@ def test_bilingual_full_app_cached_error_and_deeplink_zero_fetch_ci(tmp_path):
     assert result.get("pass"), result
 
 
-def test_bilingual_full_app_cached_fw_member_zero_fetch_ci(tmp_path):
-    """CI E2E: cached synthetic firewall member 防火墙成员1 re-translates ZH -> EN -> ZH on /topology with 0 extra fetches/timers."""
+def test_bilingual_full_app_backend_error_evidence_preserved_ci(tmp_path):
+    """CI E2E (F02): raw backend diagnostic payload.error is NEVER mistaken for a local synthetic error."""
     harness = r"""
 (async () => {
   const out = (obj) => {
@@ -361,33 +412,137 @@ def test_bilingual_full_app_cached_fw_member_zero_fetch_ci(tmp_path):
   try {
     const deadline = Date.now() + 4500;
     while (Date.now() < deadline) {
-      const txt = document.getElementById('topologyCanvas')?.textContent || '';
-      if (txt.includes('防火墙成员1') && txt.includes('CORE-SW-01')) break;
+      const txt = (document.getElementById('dhcpStatus')?.textContent || '').trim();
+      if (txt.includes('拓扑数据暂不可用')) break;
       await new Promise((r) => setTimeout(r, 40));
     }
-    const zhCanvas = document.getElementById('topologyCanvas')?.textContent || '';
-    if (document.documentElement.lang !== 'zh-CN') throw new Error('default locale must be zh-CN');
-    if (!zhCanvas.includes('防火墙成员1') || !zhCanvas.includes('CORE-SW-01')) {
-      throw new Error('topology did not render expected nodes in zh-CN: ' + zhCanvas);
+    const enBanner = (document.getElementById('dhcpStatus')?.textContent || '').trim();
+    if (enBanner !== 'Read failed: 拓扑数据暂不可用') {
+      throw new Error('raw backend error must stay untranslated in EN, got: ' + enBanner);
     }
     const fetchesBefore = window.__ciFetches;
     const intervalsBefore = window.__ciIntervals;
 
-    document.querySelector('#langSwitch [data-lang="en"]').click();
-    const enCanvas = document.getElementById('topologyCanvas')?.textContent || '';
-    if (!enCanvas.includes('Firewall Member 1')) throw new Error('synthetic fwMember not translated in EN: ' + enCanvas);
-    if (enCanvas.includes('防火墙成员1')) throw new Error('stale Chinese fwMember remained in EN: ' + enCanvas);
-    if (!enCanvas.includes('CORE-SW-01')) throw new Error('raw device name CORE-SW-01 altered in EN');
-
     document.querySelector('#langSwitch [data-lang="zh-CN"]').click();
-    const zhRestored = document.getElementById('topologyCanvas')?.textContent || '';
-    if (!zhRestored.includes('防火墙成员1')) throw new Error('fwMember did not restore to zh-CN: ' + zhRestored);
+    const zhBanner = (document.getElementById('dhcpStatus')?.textContent || '').trim();
+    if (zhBanner !== '读取失败：拓扑数据暂不可用') {
+      throw new Error('unexpected ZH backend error banner: ' + zhBanner);
+    }
 
+    document.querySelector('#langSwitch [data-lang="en"]').click();
+    const enBannerAgain = (document.getElementById('dhcpStatus')?.textContent || '').trim();
+    if (enBannerAgain !== 'Read failed: 拓扑数据暂不可用') {
+      throw new Error('raw backend error altered after EN toggle: ' + enBannerAgain);
+    }
     const extraFetches = window.__ciFetches - fetchesBefore;
     const extraIntervals = window.__ciIntervals - intervalsBefore;
-    if (extraFetches !== 0) throw new Error('topology toggle triggered extra fetches: ' + extraFetches);
-    if (extraIntervals !== 0) throw new Error('topology toggle created extra intervals: ' + extraIntervals);
-    out({ pass: true, extraFetches, extraIntervals });
+    if (extraFetches !== 0 || extraIntervals !== 0) {
+      throw new Error(`unexpected side effects: fetches=${extraFetches}, intervals=${extraIntervals}`);
+    }
+    if (window.__ciPageErrors.length) throw new Error('page errors: ' + JSON.stringify(window.__ciPageErrors));
+    out({ pass: true, enBanner, zhBanner, enBannerAgain });
+  } catch (err) {
+    out({ pass: false, error: err && err.message ? err.message : String(err) });
+  }
+})();
+"""
+    result = _run_full_app_chrome(tmp_path, "/dhcp?lang=en", harness, dhcp_mode="backend_error")
+    assert result.get("pass"), result
+
+
+def test_bilingual_full_app_cached_fw_member_zero_fetch_ci(tmp_path):
+    """CI E2E (F02): simultaneous real '防火墙成员1' & synthetic '防火墙成员1' isolate strictly in SVG nodes and detail panel."""
+    harness = r"""
+(async () => {
+  const out = (obj) => {
+    const pre = document.createElement('pre');
+    pre.id = 'browserResult';
+    pre.textContent = JSON.stringify(obj);
+    document.body.append(pre);
+  };
+  const nodeNameByIp = (ip) => {
+    const el = document.querySelector(`.topology-node[data-ip="${ip}"] .topology-node-name`);
+    return el ? el.textContent.trim() : null;
+  };
+  const dataNameByIp = (ip) => {
+    const el = document.querySelector(`.topology-node[data-ip="${ip}"]`);
+    return el ? el.getAttribute('data-name') : null;
+  };
+  try {
+    const deadline = Date.now() + 4500;
+    while (Date.now() < deadline) {
+      if (nodeNameByIp('192.0.2.3') && nodeNameByIp('192.0.2.4') && nodeNameByIp('192.0.2.1') && nodeNameByIp('192.0.2.2')) break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    if (document.documentElement.lang !== 'zh-CN') throw new Error('default locale must be zh-CN');
+    if (nodeNameByIp('192.0.2.3') !== '防火墙成员1' || nodeNameByIp('192.0.2.4') !== '防火墙成员1' ||
+        nodeNameByIp('192.0.2.1') !== '防火墙成员1' || nodeNameByIp('192.0.2.2') !== 'CORE-SW-01') {
+      throw new Error('unexpected initial ZH node labels: ' + JSON.stringify({
+        synFw: nodeNameByIp('192.0.2.3'), realFw: nodeNameByIp('192.0.2.4'),
+        realCore: nodeNameByIp('192.0.2.1'), core2: nodeNameByIp('192.0.2.2')
+      }));
+    }
+
+    const fetchesBefore = window.__ciFetches;
+    const intervalsBefore = window.__ciIntervals;
+
+    // Switch to EN with 0 fetches: ONLY synthetic 192.0.2.3 translates; real devices named 防火墙成员1 stay untouched!
+    document.querySelector('#langSwitch [data-lang="en"]').click();
+    const enLabels = {
+      synFw: nodeNameByIp('192.0.2.3'),
+      realFw: nodeNameByIp('192.0.2.4'),
+      realCore: nodeNameByIp('192.0.2.1'),
+      core2: nodeNameByIp('192.0.2.2'),
+    };
+    if (enLabels.synFw !== 'Firewall Member 1') throw new Error('synthetic fw node must translate in EN: ' + JSON.stringify(enLabels));
+    if (enLabels.realFw !== '防火墙成员1') throw new Error('real fw named 防火墙成员1 was mistranslated: ' + JSON.stringify(enLabels));
+    if (enLabels.realCore !== '防火墙成员1') throw new Error('real core named 防火墙成员1 was mistranslated: ' + JSON.stringify(enLabels));
+    if (enLabels.core2 !== 'CORE-SW-01') throw new Error('CORE-SW-01 was altered: ' + JSON.stringify(enLabels));
+    if (dataNameByIp('192.0.2.3') !== '防火墙成员1' || dataNameByIp('192.0.2.4') !== '防火墙成员1') {
+      throw new Error('canonical topology data-name identity must remain unchanged');
+    }
+    if (window.__ciFetches !== fetchesBefore || window.__ciIntervals !== intervalsBefore) {
+      throw new Error('SVG language toggle triggered extra fetches or intervals');
+    }
+
+    // Open synthetic node 192.0.2.3 detail panel (inspector omits name -> falls back to synthetic node.name)
+    document.querySelector('.topology-node[data-ip="192.0.2.3"]').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    const synDeadline = Date.now() + 2000;
+    while (Date.now() < synDeadline) {
+      const htmlText = document.getElementById('topologyDetail')?.textContent || '';
+      if (htmlText.includes('SG-6000')) break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    const synDetailEn = document.querySelector('#topologyDetail header strong')?.textContent?.trim();
+    if (synDetailEn !== 'Firewall Member 1') throw new Error('synthetic detail header in EN mismatch: ' + synDetailEn);
+
+    const detailFetchesBefore = window.__ciFetches;
+    document.querySelector('#langSwitch [data-lang="zh-CN"]').click();
+    const synDetailZh = document.querySelector('#topologyDetail header strong')?.textContent?.trim();
+    if (synDetailZh !== '防火墙成员1') throw new Error('synthetic detail header in ZH mismatch: ' + synDetailZh);
+    document.querySelector('#langSwitch [data-lang="en"]').click();
+    const synDetailEn2 = document.querySelector('#topologyDetail header strong')?.textContent?.trim();
+    if (synDetailEn2 !== 'Firewall Member 1') throw new Error('synthetic detail header EN restore mismatch: ' + synDetailEn2);
+    if (window.__ciFetches !== detailFetchesBefore) throw new Error('detail panel toggle triggered extra fetch');
+
+    // Open real firewall node 192.0.2.4 (real backend name '防火墙成员1') -> must stay '防火墙成员1' in EN & ZH
+    document.querySelector('.topology-node[data-ip="192.0.2.4"]').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    const realDeadline = Date.now() + 2000;
+    while (Date.now() < realDeadline) {
+      const htmlText = document.getElementById('topologyDetail')?.textContent || '';
+      if (htmlText.includes('fw-real-1')) break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    const realDetailEn = document.querySelector('#topologyDetail header strong')?.textContent?.trim();
+    if (realDetailEn !== '防火墙成员1') throw new Error('real detail header was mistranslated in EN: ' + realDetailEn);
+    const realDetailFetchesBefore = window.__ciFetches;
+    document.querySelector('#langSwitch [data-lang="zh-CN"]').click();
+    const realDetailZh = document.querySelector('#topologyDetail header strong')?.textContent?.trim();
+    if (realDetailZh !== '防火墙成员1') throw new Error('real detail header in ZH mismatch: ' + realDetailZh);
+    if (window.__ciFetches !== realDetailFetchesBefore) throw new Error('real detail toggle triggered extra fetch');
+
+    if (window.__ciPageErrors.length) throw new Error('page errors: ' + JSON.stringify(window.__ciPageErrors));
+    out({ pass: true, enLabels, synDetailEn, synDetailZh, realDetailEn, realDetailZh });
   } catch (err) {
     out({ pass: false, error: err && err.message ? err.message : String(err) });
   }
@@ -395,3 +550,84 @@ def test_bilingual_full_app_cached_fw_member_zero_fetch_ci(tmp_path):
 """
     result = _run_full_app_chrome(tmp_path, "/topology", harness)
     assert result.get("pass"), result
+
+
+def test_bilingual_localstorage_getter_security_error_ci(tmp_path):
+    """CI E2E (F01): window.localStorage getter throwing SecurityError never breaks default zh-CN, ?lang=en, or ZH->EN->ZH."""
+    security_error_inject = """
+Object.defineProperty(window, "localStorage", {
+  configurable: true,
+  get() {
+    throw new DOMException("Access is denied for this document.", "SecurityError");
+  }
+});
+"""
+    home_harness = r"""
+(async () => {
+  const out = (obj) => {
+    const pre = document.createElement('pre');
+    pre.id = 'browserResult';
+    pre.textContent = JSON.stringify(obj);
+    document.body.append(pre);
+  };
+  try {
+    await new Promise((r) => setTimeout(r, 150));
+    if (document.documentElement.lang !== 'zh-CN') throw new Error('expected default zh-CN when localStorage getter throws');
+    const fetchesBefore = window.__ciFetches;
+    const intervalsBefore = window.__ciIntervals;
+
+    document.querySelector('#langSwitch [data-lang="en"]').click();
+    const enTitle = document.getElementById('screenTitle')?.textContent?.trim();
+    if (document.documentElement.lang !== 'en') throw new Error('expected in-memory switch to en');
+
+    document.querySelector('#langSwitch [data-lang="zh-CN"]').click();
+    const zhTitle = document.getElementById('screenTitle')?.textContent?.trim();
+    if (document.documentElement.lang !== 'zh-CN') throw new Error('expected in-memory switch back to zh-CN');
+
+    if (window.__ciFetches !== fetchesBefore) throw new Error('extra fetches during toggle');
+    if (window.__ciIntervals !== intervalsBefore) throw new Error('extra intervals during toggle');
+    if (window.__ciPageErrors.length) throw new Error('uncaught errors with throwing localStorage getter: ' + JSON.stringify(window.__ciPageErrors));
+    out({ pass: true, enTitle, zhTitle });
+  } catch (err) {
+    out({ pass: false, error: err && err.message ? err.message : String(err) });
+  }
+})();
+"""
+    home_res = _run_full_app_chrome(tmp_path, "/", home_harness, head_inject_js=security_error_inject)
+    assert home_res.get("pass"), home_res
+
+    deeplink_harness = r"""
+(async () => {
+  const out = (obj) => {
+    const pre = document.createElement('pre');
+    pre.id = 'browserResult';
+    pre.textContent = JSON.stringify(obj);
+    document.body.append(pre);
+  };
+  try {
+    const deadline = Date.now() + 4500;
+    while (Date.now() < deadline) {
+      const txt = (document.getElementById('dhcpStatus')?.textContent || '').trim();
+      if (txt.includes('502')) break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    if (document.documentElement.lang !== 'en') throw new Error('expected ?lang=en init with throwing localStorage getter');
+    const fetchesBefore = window.__ciFetches;
+    const intervalsBefore = window.__ciIntervals;
+
+    document.querySelector('#langSwitch [data-lang="zh-CN"]').click();
+    if (document.documentElement.lang !== 'zh-CN') throw new Error('expected zh-CN toggle');
+    document.querySelector('#langSwitch [data-lang="en"]').click();
+    if (document.documentElement.lang !== 'en') throw new Error('expected en toggle');
+
+    if (window.__ciFetches !== fetchesBefore) throw new Error('extra fetches during toggle');
+    if (window.__ciIntervals !== intervalsBefore) throw new Error('extra intervals during toggle');
+    if (window.__ciPageErrors.length) throw new Error('uncaught errors with throwing localStorage getter: ' + JSON.stringify(window.__ciPageErrors));
+    out({ pass: true });
+  } catch (err) {
+    out({ pass: false, error: err && err.message ? err.message : String(err) });
+  }
+})();
+"""
+    deeplink_res = _run_full_app_chrome(tmp_path, "/dhcp?lang=en", deeplink_harness, head_inject_js=security_error_inject)
+    assert deeplink_res.get("pass"), deeplink_res

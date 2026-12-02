@@ -20,9 +20,9 @@
     return date.toLocaleTimeString('zh-CN', { hour12: false });
   }
 
-  function formatFallbackName(name) {
+  function formatFallbackName(name, meta) {
     const mod = getI18n();
-    if (mod && typeof mod.formatFallbackName === 'function') return mod.formatFallbackName(name);
+    if (mod && typeof mod.formatFallbackName === 'function') return mod.formatFallbackName(name, meta);
     return name;
   }
 
@@ -141,7 +141,7 @@
           ${latencyIp ? `<a class="detail-link" href="/latency?ip=${encodeURIComponent(latencyIp)}">${escapeHtml(tr("topo.detail.latencyLink", "延迟"))}</a>` : ""}
           ${syslogUrl ? `<a class="detail-link" href="${escapeHtml(syslogUrl)}">Syslog</a>` : ""}
         </div>`;
-      const header = (name) => `<header><strong>${escapeHtml(formatFallbackName(name))}</strong><button class="topology-detail-close" type="button" aria-label="${escapeHtml(tr("topo.detail.closeAria", "关闭详情"))}">×</button></header>`;
+      const header = (name, syntheticMeta) => `<header><strong>${escapeHtml(formatFallbackName(name, syntheticMeta))}</strong><button class="topology-detail-close" type="button" aria-label="${escapeHtml(tr("topo.detail.closeAria", "关闭详情"))}">×</button></header>`;
       const apLevelText = node.kind === "ap"
         ? (node.placementLevel === "observed-attachment"
           ? tr("topo.detail.apObserved", "验证转发位置（物理直连未确认）")
@@ -150,7 +150,7 @@
       const apLevelRow = node.kind === "ap"
         ? `<dt>${escapeHtml(tr("topo.detail.placement", "定位"))}</dt><dd>${escapeHtml(apLevelText)}</dd>`
         : "";
-      const legacyCard = `${header(node.name)}
+      const legacyCard = `${header(node.name, node.syntheticName)}
         <dl>
           ${node.kind === "ap" ? `<dt>Hostname</dt><dd>${escapeHtml(node.hostname || "—")}</dd>
           <dt>${escapeHtml(tr("topo.detail.mgmtIp", "管理 IP"))}</dt><dd>${escapeHtml(node.ip || "—")}</dd>
@@ -180,7 +180,7 @@
 
       detail.hidden = false;
       if (mode === "loading") {
-        detail.innerHTML = `${header(node.name)}<p class="topology-inspector-loading">${escapeHtml(tr("topo.detail.loading", "节点详情读取中…"))}</p>${actions}`;
+        detail.innerHTML = `${header(node.name, node.syntheticName)}<p class="topology-inspector-loading">${escapeHtml(tr("topo.detail.loading", "节点详情读取中…"))}</p>${actions}`;
         bindClose();
         return;
       }
@@ -207,7 +207,7 @@
           : inspector.online === "down" ? tr("app.offline", "离线") : tr("app.unknown", "未知");
         const row = (label, value, haValue = false) => `<dt>${escapeHtml(label)}</dt><dd${haValue ? ' class="topology-ha-value"' : ''}>${escapeHtml(value == null || value === "" ? "—" : String(value))}</dd>`;
         detail.innerHTML = `
-          ${header(inspector.name || node.name)}
+          ${header(inspector.name || node.name, inspector.name ? null : node.syntheticName)}
           <dl>
             ${row("Hostname", inspector.hostname)}${row(tr("topo.detail.mgmtIp", "管理 IP"), inspector.ip)}${row(tr("topo.detail.model", "型号"), inspector.model)}
             ${row(tr("topo.detail.status", "状态"), onlineState)}${row(tr("topo.detail.latency", "延迟"), Number.isFinite(inspector.latencySeconds) ? formatPingText(inspector.latencySeconds) : isAp && Number.isFinite(node.latency) ? formatPingText(node.latency) : null)}

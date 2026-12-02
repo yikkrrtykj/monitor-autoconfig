@@ -169,12 +169,21 @@
           byName.set(key, { ...item, values: [...(item.values || [])] });
           return;
         }
-        byName.set(key, {
+        const merged = {
           ...existing,
           values: mergePointValues(existing.values, item.values, mode || "max")
-        });
+        };
+        if (!item.syntheticName && merged.syntheticName) delete merged.syntheticName;
+        byName.set(key, merged);
       });
       return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+    }
+
+    function formatDisplayName(item) {
+      const mod = (typeof window !== "undefined" && window.BSI18n) || (typeof globalThis !== "undefined" && globalThis.BSI18n);
+      return mod && typeof mod.formatFallbackName === "function"
+        ? mod.formatFallbackName(item.name, item.syntheticName)
+        : item.name;
     }
 
     function renderGaugeGrid(containerId, items, kind, forceRows, forceColumns) {
@@ -199,9 +208,10 @@
 
       items.forEach((item) => {
         const formatted = formatter(item.value);
+        const label = formatDisplayName(item);
         const card = document.createElement("article");
         card.className = `gauge-item gauge-${kind}`;
-        card.title = item.name;
+        card.title = label;
         card.style.setProperty("--gauge-color", gaugeColor(kind, item.value));
         card.style.setProperty("--gauge-fill", String(gaugePercent(kind, item.value) * 100));
         card.innerHTML = `
@@ -215,7 +225,7 @@
             </svg>
             <div class="gauge-number"><strong>${formatted.value}</strong><span>${formatted.unit}</span></div>
           </div>
-          <div class="gauge-name">${escapeHtml(item.name)}</div>
+          <div class="gauge-name">${escapeHtml(label)}</div>
         `;
         container.appendChild(card);
       });

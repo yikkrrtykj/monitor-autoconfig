@@ -39,7 +39,12 @@
         if (!params) return fallback;
         return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (params[k] != null ? String(params[k]) : m));
       };
+      const formatFallbackName = (name, meta) => {
+        const mod = (typeof window !== "undefined" && window.BSI18n) || (typeof globalThis !== "undefined" && globalThis.BSI18n);
+        return mod && typeof mod.formatFallbackName === "function" ? mod.formatFallbackName(name, meta) : name;
+      };
       const renderRows = (items) => items.map((item) => {
+        const label = formatFallbackName(item.name, item.syntheticName);
         const cells = bucketize(item.values).map((point) => {
           const missing = point.count === 0 || point.v === null;
           const level = missing ? "missing" : point.v > 0.5 ? "bad" : point.v > 0.01 ? "warn" : "good";
@@ -50,7 +55,7 @@
         }).join("");
         return `
           <div class="heatmap-row">
-            <span class="heatmap-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
+            <span class="heatmap-name" title="${escapeHtml(label)}">${escapeHtml(label)}</span>
             <span class="heatmap-cells">${cells}</span>
           </div>
         `;

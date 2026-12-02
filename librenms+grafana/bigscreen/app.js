@@ -1095,7 +1095,11 @@
       // even when the data signature is unchanged.
       renderSignatures.delete("topology");
       console.error("Topology fetch failed:", error);
-      topologyPanel.showError(error.message || "");
+      if (error && error.i18nKey) {
+        topologyPanel.showError(error);
+      } else {
+        topologyPanel.showError(error.message || "");
+      }
       renderNetworkStatus("topologyNetworkStatus", { domains: { topology: { state: "unavailable" } } });
     }
   }

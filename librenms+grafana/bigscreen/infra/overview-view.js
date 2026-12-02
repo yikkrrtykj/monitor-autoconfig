@@ -42,7 +42,9 @@
 
   function targetLink(target) {
     const mod = i18n();
-    const label = mod && typeof mod.formatFallbackName === "function" ? mod.formatFallbackName(target.name) : target.name;
+    const label = mod && typeof mod.formatFallbackName === "function"
+      ? mod.formatFallbackName(target.name, target.syntheticName)
+      : target.name;
     return `<a href="${pingHref(target)}" title="${esc(target.ip)}">${esc(label)}</a>`;
   }
 

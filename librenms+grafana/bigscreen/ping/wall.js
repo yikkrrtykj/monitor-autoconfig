@@ -34,7 +34,9 @@
       ].filter(Boolean).join(" · ");
     }
     const mod = i18n();
-    return mod && typeof mod.formatFallbackName === "function" ? mod.formatFallbackName(target.name) : target.name;
+    return mod && typeof mod.formatFallbackName === "function"
+      ? mod.formatFallbackName(target.name, target.syntheticName)
+      : target.name;
   }
 
   function formatDnsLabel(target) {
