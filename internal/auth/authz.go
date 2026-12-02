@@ -97,6 +97,9 @@ func (s *Service) sessionValid(ctx context.Context, q queryer, p Principal) (boo
 // right change end it); for a principal without a session (trusted local
 // CLI) the version must be unchanged and the principal enabled.
 func (s *Service) StillAuthorized(ctx context.Context, p Principal) (bool, error) {
+	if p.Kind == KindService {
+		return s.serviceStillAuthorized(ctx, p)
+	}
 	if p.SessionID != "" {
 		return s.sessionValid(ctx, s.store.Reader(), p)
 	}

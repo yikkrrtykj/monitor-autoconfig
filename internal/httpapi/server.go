@@ -18,6 +18,8 @@ import (
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/auth"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect/sched"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
@@ -71,6 +73,14 @@ type Deps struct {
 	SecureCookies  bool
 	Ready          func(ctx context.Context) map[string]string
 	RequestTimeout time.Duration
+	// Collection is the B1 collection runtime (nil when disabled).
+	Collection CollectionView
+}
+
+// CollectionView is what the API reads from the collection runtime.
+type CollectionView interface {
+	Status() collect.Status
+	Targets(ws string) []sched.TargetStatus
 }
 
 // Server is the HTTP API.

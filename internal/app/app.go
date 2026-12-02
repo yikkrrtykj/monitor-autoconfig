@@ -15,6 +15,8 @@ import (
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/auth"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/backupkey"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect/sched"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/config"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/httpapi"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
@@ -36,9 +38,12 @@ type App struct {
 	Snapshots  *snapshot.Hub
 	Metrics    *prom.Service
 	API        *httpapi.Server
-	draining   atomic.Bool
-	mode       Mode
-	owner      *ownership
+	// Collection is the B1 collection runtime (nil unless enabled).
+	Collection      *collect.Engine
+	collectionSched *sched.Scheduler
+	draining        atomic.Bool
+	mode            Mode
+	owner           *ownership
 }
 
 // Open takes ownership of the data directory for mode (before any side
@@ -116,10 +121,20 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 			return nil, err
 		}
 	}
+	if cfg.CollectionEnabled && mode == ModeServe {
+		if a.Collection, a.collectionSched, err = a.newCollection(); err != nil {
+			closeAll()
+			return nil, err
+		}
+	}
+	var collection httpapi.CollectionView
+	if a.Collection != nil {
+		collection = a.Collection
+	}
 	a.API = httpapi.New(httpapi.Deps{
 		Store: store, Auth: authService, Workspaces: a.Workspaces, Inventory: a.Inventory, Snapshots: a.Snapshots, Metrics: a.Metrics,
 		Logger: logger, AllowedOrigins: cfg.AllowedOrigins, AllowedHosts: cfg.AllowedHosts, SecureCookies: cfg.SecureCookies,
-		Ready: a.ready,
+		Ready: a.ready, Collection: collection,
 	})
 	return a, nil
 }
@@ -171,6 +186,13 @@ func (a *App) Serve(ctx context.Context, ready func(addr string)) error {
 	background, stopBackground := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	workers.Add(3)
+	if a.Collection != nil {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			a.runCollection(background)
+		}()
+	}
 	go func() {
 		defer workers.Done()
 		// B0-2: the only checkpointer; commits never checkpoint.

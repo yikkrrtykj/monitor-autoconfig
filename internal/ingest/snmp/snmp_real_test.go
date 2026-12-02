@@ -84,7 +84,7 @@ func TestRealSnmpd(t *testing.T) {
 			t.Fatalf("%s on snmpd: %+v", c, r.Sections[c])
 		}
 	}
-	conv := Convert("ws1", "snmp-b1", TargetMeta{Address: "127.0.0.1", Kind: "server", Role: "server"}, r, NewEpochTracker(4, nil))
+	conv := Convert("ws1", "snmp-b1", TargetMeta{Address: "127.0.0.1", Kind: "server", Role: "server"}, r, NewEpochTracker(4))
 	if conv.Envelope.Observation.Validate() != nil || !conv.Envelope.Observation.CompleteInterfaces {
 		t.Fatalf("snmpd conversion: %+v", conv)
 	}

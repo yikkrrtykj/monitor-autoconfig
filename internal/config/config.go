@@ -120,6 +120,14 @@ type Config struct {
 	// MetricsMaxRequests bounds metric requests admitted at once, before
 	// any database read (B0-R10).
 	MetricsMaxRequests int `json:"metrics_max_requests"`
+
+	// B1 collection runtime (COLLECTION-CONTRACT "采集运行时"). Off unless
+	// explicitly enabled; the file lists the only addresses polled.
+	CollectionEnabled        bool     `json:"collection_enabled"`
+	CollectionFile           string   `json:"collection_file"`
+	CollectionConcurrency    int      `json:"collection_concurrency"`
+	CollectionQueueLimit     int      `json:"collection_queue_limit"`
+	CollectionReloadInterval Duration `json:"collection_reload_interval"`
 }
 
 // Default returns the defaults used for any field the file omits.
@@ -167,6 +175,10 @@ func Default() Config {
 		MetricsMaxFlights:           16,
 		MetricsMaxWaiters:           64,
 		MetricsMaxRequests:          128,
+
+		CollectionConcurrency:    16,
+		CollectionQueueLimit:     4096,
+		CollectionReloadInterval: Duration(time.Minute),
 	}
 }
 
@@ -312,6 +324,13 @@ func (c Config) Validate() error {
 		if !labelName.MatchString(label) {
 			problems = append(problems, name+" must be a Prometheus label name")
 		}
+	}
+	if c.CollectionEnabled && (c.CollectionFile == "" || !filepath.IsAbs(c.CollectionFile)) {
+		problems = append(problems, "collection_file must be an absolute path when collection_enabled is true")
+	}
+	if c.CollectionConcurrency < 1 || c.CollectionConcurrency > 256 || c.CollectionQueueLimit < 1 || c.CollectionQueueLimit > 100000 ||
+		c.CollectionReloadInterval.D() < 10*time.Second || c.CollectionReloadInterval.D() > time.Hour {
+		problems = append(problems, "collection_concurrency must be 1..256, collection_queue_limit 1..100000 and collection_reload_interval 10s..1h")
 	}
 	if len(problems) > 0 {
 		return errors.New("invalid config: " + strings.Join(problems, "; "))

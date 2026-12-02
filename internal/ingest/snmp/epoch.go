@@ -41,16 +41,49 @@ type EpochSeed struct {
 // within tolerance (or moves by whole 32-bit wrap periods). It is bounded:
 // at most max targets are remembered.
 type EpochTracker struct {
-	mu   sync.Mutex
-	m    map[string]epochState
-	max  int
-	seed func(key string) (EpochSeed, bool)
+	mu  sync.Mutex
+	m   map[string]epochState
+	max int
 }
 
-// NewEpochTracker returns a tracker; seed (optional) supplies the stored
-// epoch after a restart so that a process restart is not a reboot.
-func NewEpochTracker(max int, seed func(key string) (EpochSeed, bool)) *EpochTracker {
-	return &EpochTracker{m: map[string]epochState{}, max: max, seed: seed}
+// NewEpochTracker returns a tracker remembering at most max targets.
+func NewEpochTracker(max int) *EpochTracker {
+	return &EpochTracker{m: map[string]epochState{}, max: max}
+}
+
+// Known reports whether the tracker has state for key.
+func (t *EpochTracker) Known(key string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, ok := t.m[key]
+	return ok
+}
+
+// Seed installs the stored evidence of key after a restart (read by the
+// caller outside the tracker lock), so that a process restart is not
+// mistaken for a reboot. It never overrides live state.
+func (t *EpochTracker) Seed(key string, s EpochSeed) {
+	b, ok := parseEpoch(s.Epoch)
+	if !ok {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, exists := t.m[key]; exists {
+		return
+	}
+	t.evictLocked(key)
+	t.m[key] = epochState{epoch: s.Epoch, boot: b, lastSeen: s.ObservedAt}
+}
+
+func (t *EpochTracker) evictLocked(key string) {
+	if _, exists := t.m[key]; !exists && len(t.m) >= t.max {
+		// Bounded: forget an arbitrary entry (it will be re-seeded).
+		for k := range t.m {
+			delete(t.m, k)
+			break
+		}
+	}
 }
 
 func tolerance(elapsed time.Duration) time.Duration {
@@ -88,13 +121,6 @@ func (t *EpochTracker) Resolve(key string, observedAt time.Time, ticks uint32) (
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	prev, ok := t.m[key]
-	if !ok && t.seed != nil {
-		if s, found := t.seed(key); found {
-			if b, parsed := parseEpoch(s.Epoch); parsed {
-				prev, ok = epochState{epoch: s.Epoch, boot: b, lastSeen: s.ObservedAt}, true
-			}
-		}
-	}
 	verdict := EpochFirst
 	next := epochState{epoch: epochName(boot, false), boot: boot, lastSeen: observedAt}
 	if ok {
@@ -106,13 +132,7 @@ func (t *EpochTracker) Resolve(key string, observedAt time.Time, ticks uint32) (
 			next.epoch = epochName(boot, true)
 		}
 	}
-	if _, exists := t.m[key]; !exists && len(t.m) >= t.max {
-		// Bounded: forget an arbitrary entry (it will be re-seeded).
-		for k := range t.m {
-			delete(t.m, k)
-			break
-		}
-	}
+	t.evictLocked(key)
 	t.m[key] = next
 	return next.epoch, verdict
 }

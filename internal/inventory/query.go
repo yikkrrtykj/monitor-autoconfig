@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 )
@@ -643,4 +644,23 @@ func (r *Repository) ObservationsFor(ctx context.Context, ws, deviceID string) (
 		return rows.Err()
 	})
 	return stats, err
+}
+
+// LatestEpoch returns the boot epoch and observation time of the newest
+// accepted observation from source at address (B1-4: a collector restart
+// re-seeds its boot epoch tracker from here instead of declaring a reboot).
+func (r *Repository) LatestEpoch(ctx context.Context, ws, source, address string) (string, time.Time, bool, error) {
+	var epoch, observed string
+	err := r.read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT boot_epoch, observed_at FROM device_observations
+			WHERE workspace_id=? AND management_address=? AND source=? AND boot_epoch<>'' ORDER BY seq DESC LIMIT 1`,
+			ws, address, source).Scan(&epoch, &observed)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", time.Time{}, false, nil
+	}
+	if err != nil {
+		return "", time.Time{}, false, err
+	}
+	return epoch, parseTS(observed), true, nil
 }

@@ -1696,6 +1696,122 @@
           }
         }
       }
+    },
+    "/api/v2/system/collection": {
+      "get": {
+        "operationId": "collectionStatus",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/CollectionStatus"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "instance.audit.read",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ]
+      }
+    },
+    "/api/v2/workspaces/{ws}/collection/targets": {
+      "get": {
+        "operationId": "collectionTargets",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/CollectionTargets"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "inventory.identity_values",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -3833,6 +3949,323 @@
           "template"
         ],
         "additionalProperties": false
+      },
+      "CollectionStatus": {
+        "type": "object",
+        "description": "Collection runtime self-monitoring (B1-7). enabled=false means collection is off and no other field is present; absent data is never reported as zero. Aggregates are by source and class only.",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "workspaces": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "targets": {
+            "type": "integer"
+          },
+          "scheduler": {
+            "type": "object",
+            "properties": {
+              "at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "tasks": {
+                "type": "integer"
+              },
+              "queue_depth": {
+                "type": "integer"
+              },
+              "peak_queue_depth": {
+                "type": "integer"
+              },
+              "queue_limit": {
+                "type": "integer"
+              },
+              "in_flight": {
+                "type": "integer"
+              },
+              "peak_in_flight": {
+                "type": "integer"
+              },
+              "global_budget": {
+                "type": "integer"
+              },
+              "failing_in_flight": {
+                "type": "integer"
+              },
+              "classes": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "source": {
+                      "type": "string"
+                    },
+                    "class": {
+                      "type": "string"
+                    },
+                    "started": {
+                      "type": "integer"
+                    },
+                    "finished": {
+                      "type": "integer"
+                    },
+                    "by_status": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "integer"
+                      }
+                    },
+                    "by_error_category": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "integer"
+                      }
+                    },
+                    "skipped_overlap": {
+                      "type": "integer"
+                    },
+                    "dropped_queue_full": {
+                      "type": "integer"
+                    },
+                    "throttled": {
+                      "type": "integer"
+                    },
+                    "replaced": {
+                      "type": "integer"
+                    },
+                    "requests": {
+                      "type": "integer"
+                    },
+                    "bytes": {
+                      "type": "integer"
+                    },
+                    "parse_errors": {
+                      "type": "integer"
+                    },
+                    "duration": {
+                      "type": "object",
+                      "properties": {
+                        "counts": {
+                          "type": "array",
+                          "items": {
+                            "type": "integer"
+                          }
+                        },
+                        "count": {
+                          "type": "integer"
+                        },
+                        "sum_ns": {
+                          "type": "integer"
+                        },
+                        "max_ns": {
+                          "type": "integer"
+                        },
+                        "bounds_ms": {
+                          "type": "array",
+                          "items": {
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    },
+                    "schedule_delay": {
+                      "type": "object",
+                      "properties": {
+                        "counts": {
+                          "type": "array",
+                          "items": {
+                            "type": "integer"
+                          }
+                        },
+                        "count": {
+                          "type": "integer"
+                        },
+                        "sum_ns": {
+                          "type": "integer"
+                        },
+                        "max_ns": {
+                          "type": "integer"
+                        },
+                        "bounds_ms": {
+                          "type": "array",
+                          "items": {
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    },
+                    "last_start": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "last_success": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "last_failure": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "last_data_time": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                }
+              },
+              "workspaces": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "object",
+                  "properties": {
+                    "tasks": {
+                      "type": "integer"
+                    },
+                    "fresh": {
+                      "type": "integer"
+                    },
+                    "never_succeeded": {
+                      "type": "integer"
+                    },
+                    "failing": {
+                      "type": "integer"
+                    },
+                    "in_flight": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "counters": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          },
+          "evidence_gaps": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          },
+          "boot_epoch_verdicts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          },
+          "intake_qualities": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          },
+          "intake_dispositions": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          },
+          "fdb_cache": {
+            "type": "object",
+            "properties": {
+              "devices": {
+                "type": "integer"
+              },
+              "entries": {
+                "type": "integer"
+              },
+              "truncated_devices": {
+                "type": "integer"
+              }
+            }
+          }
+        }
+      },
+      "CollectionTargets": {
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "workspace_id": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "target": {
+                  "type": "string"
+                },
+                "class": {
+                  "type": "string"
+                },
+                "period_ns": {
+                  "type": "integer"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "ok",
+                    "partial",
+                    "timeout",
+                    "error",
+                    "canceled"
+                  ],
+                  "description": "absent: never run"
+                },
+                "error_category": {
+                  "type": "string"
+                },
+                "consecutive_failures": {
+                  "type": "integer"
+                },
+                "last_run": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "last_success": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "next_due": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "running": {
+                  "type": "boolean"
+                },
+                "queued": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "responses": {

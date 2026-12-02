@@ -101,7 +101,7 @@ func TestStackFixtureEndToEnd(t *testing.T) {
 	if r.LocalChassis.Subtype != 4 || r.LocalChassis.ID != "00:00:5e:00:53:01" {
 		t.Fatalf("local chassis: %+v", r.LocalChassis)
 	}
-	epochs := NewEpochTracker(16, nil)
+	epochs := NewEpochTracker(16)
 	conv := Convert("ws1", "snmp-b1", meta, r, epochs)
 	// FDB parse error makes the run partial, so interfaces are not claimed
 	// complete by intake; the conversion itself would claim them.
@@ -145,7 +145,7 @@ func TestStackFixtureEndToEnd(t *testing.T) {
 func TestAccessSwitchResolvesBridgePortLLDPByName(t *testing.T) {
 	a := agent(t, fixture(t, "synthetic-cisco-access.snmprec"))
 	r := collect(t, dial(t, a, fastLimits()), allCaps())
-	conv := Convert("ws1", "snmp-b1", meta, r, NewEpochTracker(4, nil))
+	conv := Convert("ws1", "snmp-b1", meta, r, NewEpochTracker(4))
 	if conv.Quality != intake.QualityComplete || conv.Envelope.Observation.Serial != "SYN0000B001" || len(conv.Envelope.Observation.Components) != 0 {
 		t.Fatalf("access: q=%s serial=%q comps=%v sections=%v", conv.Quality, conv.Envelope.Observation.Serial, conv.Envelope.Observation.Components, r.Sections)
 	}
@@ -181,7 +181,7 @@ func TestSilentAgentProducesNoObservation(t *testing.T) {
 	a := agent(t, fixture(t, "synthetic-hillstone.snmprec"))
 	a.SetMode(snmptest.Silent)
 	r := collect(t, dial(t, a, fastLimits()), allCaps())
-	conv := Convert("ws1", "snmp-b1", meta, r, NewEpochTracker(4, nil))
+	conv := Convert("ws1", "snmp-b1", meta, r, NewEpochTracker(4))
 	if r.SystemOK || conv.OK || r.Error != ErrTimeout || r.Sections[CapSystem].Status != SectionTimeout {
 		t.Fatalf("silent agent: %+v %+v", r, conv)
 	}
@@ -292,7 +292,7 @@ func TestTruncatedWalkIsPartialAndNeverComplete(t *testing.T) {
 	lim := fastLimits()
 	lim.MaxRowsPerWalk = 10
 	r := collect(t, dial(t, a, lim), map[string]bool{CapSystem: true, CapIfMIB: true})
-	conv := Convert("ws1", "snmp-b1", meta, r, NewEpochTracker(4, nil))
+	conv := Convert("ws1", "snmp-b1", meta, r, NewEpochTracker(4))
 	if r.Sections[CapIfMIB].Status != SectionTruncated || conv.Quality != intake.QualityPartial || conv.Envelope.Observation.CompleteInterfaces {
 		t.Fatalf("truncated: %+v quality=%s complete=%v", r.Sections[CapIfMIB], conv.Quality, conv.Envelope.Observation.CompleteInterfaces)
 	}
@@ -308,7 +308,7 @@ func TestIfNumberMismatchIsPartial(t *testing.T) {
 	table := fixture(t, "synthetic-cisco-access.snmprec")
 	table["1.3.6.1.2.1.2.1.0"] = snmptest.Value{Type: gosnmp.Integer, Value: 30}
 	r := collect(t, dial(t, agent(t, table), fastLimits()), map[string]bool{CapSystem: true, CapIfMIB: true})
-	conv := Convert("ws1", "snmp-b1", meta, r, NewEpochTracker(4, nil))
+	conv := Convert("ws1", "snmp-b1", meta, r, NewEpochTracker(4))
 	if conv.Quality != intake.QualityPartial || conv.Envelope.Quality != intake.QualityPartial || conv.Envelope.Observation.CompleteInterfaces || conv.Gaps[GapIfNumberMismatch] != 1 {
 		t.Fatalf("mismatch: q=%s complete=%v gaps=%v", conv.Quality, conv.Envelope.Observation.CompleteInterfaces, conv.Gaps)
 	}
@@ -329,7 +329,7 @@ func TestRunDeadlineIsTimeoutNotEmpty(t *testing.T) {
 	if !r.SystemOK || r.Sections[CapIfMIB].Status != SectionTimeout || r.Quality() != intake.QualityTimeout {
 		t.Fatalf("deadline: ok=%v %v", r.SystemOK, r.Sections)
 	}
-	conv := Convert("ws1", "snmp-b1", meta, r, NewEpochTracker(4, nil))
+	conv := Convert("ws1", "snmp-b1", meta, r, NewEpochTracker(4))
 	if conv.Envelope.Observation.CompleteInterfaces {
 		t.Fatal("a timed-out run claimed complete interfaces")
 	}
@@ -398,7 +398,7 @@ func TestV1CiscoFixtureFragments(t *testing.T) {
 func TestEpochVerdicts(t *testing.T) {
 	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	ticks := func(d time.Duration) uint32 { return uint32(d / (10 * time.Millisecond)) }
-	tr := NewEpochTracker(8, nil)
+	tr := NewEpochTracker(8)
 	e1, v := tr.Resolve("k", t0, ticks(48*time.Hour))
 	if v != EpochFirst {
 		t.Fatal(v)
@@ -413,7 +413,7 @@ func TestEpochVerdicts(t *testing.T) {
 	}
 	// Wrap: the 32-bit counter passes 2^32 ticks (497.1 days) without a reboot.
 	boot := t0.Add(-497 * 24 * time.Hour)
-	tw := NewEpochTracker(8, nil)
+	tw := NewEpochTracker(8)
 	before := t0
 	ew, _ := tw.Resolve("w", before, ticks(before.Sub(boot)))
 	after := before.Add(4 * time.Hour)
@@ -423,7 +423,7 @@ func TestEpochVerdicts(t *testing.T) {
 	}
 	// Undetermined: the boot time moved into a window where the device was
 	// seen up (uptime grew less than wall time, but not to a new boot).
-	tu := NewEpochTracker(8, nil)
+	tu := NewEpochTracker(8)
 	eu, _ := tu.Resolve("u", t0, ticks(10*time.Hour))
 	if e, v := tu.Resolve("u", t0.Add(2*time.Hour), ticks(9*time.Hour)); e == eu || v != EpochUndetermined || !strings.HasSuffix(e, "-u") {
 		t.Fatalf("undetermined: %s %s", e, v)
@@ -437,23 +437,23 @@ func TestEpochVerdicts(t *testing.T) {
 func TestEpochSeedSurvivesRestart(t *testing.T) {
 	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	ticks := uint32((24 * time.Hour) / (10 * time.Millisecond))
-	first := NewEpochTracker(8, nil)
+	first := NewEpochTracker(8)
 	e, _ := first.Resolve("k", t0, ticks)
-	seeded := NewEpochTracker(8, func(key string) (EpochSeed, bool) {
-		return EpochSeed{Epoch: e, ObservedAt: t0}, key == "k"
-	})
+	seeded := NewEpochTracker(8)
+	seeded.Seed("k", EpochSeed{Epoch: e, ObservedAt: t0})
+	seeded.Seed("k", EpochSeed{Epoch: "sb-1", ObservedAt: t0}) // never overrides
 	later := ticks + uint32((5*time.Minute)/(10*time.Millisecond))
 	if got, v := seeded.Resolve("k", t0.Add(5*time.Minute), later); got != e || v != EpochSame {
 		t.Fatalf("restart must keep the epoch: %s %s", got, v)
 	}
-	unseeded := NewEpochTracker(8, nil)
+	unseeded := NewEpochTracker(8)
 	if got, v := unseeded.Resolve("k", t0.Add(5*time.Minute+3*time.Second), later); v != EpochFirst || got == "" {
 		t.Fatalf("unseeded: %s %s", got, v)
 	}
 }
 
 func TestEpochTrackerIsBounded(t *testing.T) {
-	tr := NewEpochTracker(10, nil)
+	tr := NewEpochTracker(10)
 	for i := 0; i < 100; i++ {
 		tr.Resolve(fmt.Sprint(i), time.Now(), 100)
 	}
