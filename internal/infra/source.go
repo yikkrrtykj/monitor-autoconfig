@@ -151,3 +151,15 @@ func latest(s []Sample) (Sample, bool) {
 	}
 	return s[len(s)-1], true
 }
+
+// ClientLimits are the limits of the infrastructure domain's own
+// Prometheus client (never shared with the metrics API's B0 limits). One
+// request carries at most every configured series of one domain (or one
+// chunk of ICMP targets) over the trend window; a response beyond these
+// bounds is a classified source error of that domain only.
+func ClientLimits() prom.Limits {
+	l := prom.DefaultLimits()
+	l.Timeout, l.MaxConcurrency, l.MaxResponseBytes = 5*time.Second, 4, 64<<20
+	l.MaxSeries, l.MaxSamples = 20_000, 1_000_000
+	return l
+}

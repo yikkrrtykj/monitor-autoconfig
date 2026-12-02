@@ -124,9 +124,14 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 			return nil, err
 		}
 		if cfg.InfraEnabled && mode == ModeServe {
-			// B2: its own bounded reader on the same Prometheus client
-			// limits; reads of /infra never reach it.
-			a.Infra = infra.NewRuntime(infra.Options{Reader: client, Store: infra.InventoryStore{Store: store},
+			// B2: its own client and limits (never the metrics API's);
+			// reads of /infra never reach it.
+			infraClient, err := prom.NewClient(cfg.PrometheusURL, infra.ClientLimits())
+			if err != nil {
+				closeAll()
+				return nil, err
+			}
+			a.Infra = infra.NewRuntime(infra.Options{Reader: infraClient, Store: infra.InventoryStore{Store: store},
 				Interval: cfg.InfraRefreshInterval.D(), Logger: logger})
 		}
 	}
