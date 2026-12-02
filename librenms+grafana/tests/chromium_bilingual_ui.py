@@ -21,8 +21,10 @@ import hashlib
 import http.server
 import json
 import mimetypes
+import os
 import re
 import socketserver
+import subprocess
 import sys
 import threading
 import time
@@ -885,8 +887,17 @@ def check_layout(page: Any, label: str) -> dict[str, Any]:
 
 def install_timer_spy(context: Any) -> None:
     context.add_init_script(
-        """(() => {
+        r"""(() => {
           window.__intervalCalls = 0;
+          window.__monitorFetchCalls = 0;
+          const fetch = window.fetch.bind(window);
+          window.fetch = function(input, ...args) {
+            const url = new URL(typeof input === "string" ? input : input.url || input, location.href);
+            if (/^\/(prometheus|platform-api|topology|player-targets)\//.test(url.pathname)) {
+              window.__monitorFetchCalls += 1;
+            }
+            return fetch(input, ...args);
+          };
           const origSetInterval = window.setInterval.bind(window);
           window.setInterval = function(...args) {
             window.__intervalCalls += 1;
@@ -902,7 +913,150 @@ def switch_lang(page: Any, lang: str) -> None:
     page.wait_for_timeout(150)
 
 
-def run_suite(screenshots_dir: Path | None) -> dict[str, Any]:
+def capture(page: Any, directory: Path | None, report: dict[str, Any], name: str) -> None:
+    if directory:
+        path = directory / name
+        page.screenshot(path=str(path))
+        report["screenshots"].append(str(path))
+
+
+def verify_trend_errors(new_ctx, attach_watchers, base_url, directory, report):
+    results = []
+    for status, zh, en in [(504, "查询超时", "Query timed out"), (502, "查询失败", "Query failed")]:
+        for initial in ["zh-CN", "en"]:
+            ctx = new_ctx()
+            try:
+                page = ctx.new_page()
+                attach_watchers(page)
+                trends = []
+
+                def fail_trend(route):
+                    query = urllib.parse.parse_qs(urllib.parse.urlsplit(route.request.url).query).get("query", [""])[0]
+                    if query.startswith('{__name__=~"up|probe_success|probe_icmp_duration_seconds",') and query.endswith("[300s]"):
+                        trends.append(query)
+                        route.fulfill(status=status, body="synthetic trend failure")
+                    else:
+                        route.fallback()
+
+                page.route("**/prometheus/api/v1/query?*", fail_trend)
+                page.goto(f"{base_url}/ping" + ("?lang=en" if initial == "en" else ""), wait_until="networkidle")
+                expected = en if initial == "en" else zh
+                card = page.locator("#pingWall .ping-card").filter(has=page.get_by_text(expected, exact=True)).first
+                card.wait_for()
+                ip = card.locator(".ping-card-ip").inner_text()
+                page.locator("#pingSearch").fill(ip)
+                card.wait_for()
+                assert trends, "the real Ping controller must request a trend"
+                key = card.get_attribute("data-key")
+                labels = [["en", en], ["zh-CN", zh], ["en", en]] if initial == "en" else [["zh-CN", zh], ["en", en], ["zh-CN", zh]]
+                samples = page.evaluate("""([key, labels]) => {
+                    const find = () => [...document.querySelectorAll("#pingWall .ping-card")].find(card => card.dataset.key === key);
+                    const before = find();
+                    const filters = () => ["pingSearch", "pingCategory", "pingStatus"].map(id => document.getElementById(id).value);
+                    const filterState = filters().join("|");
+                    const count = window.__monitorFetchCalls;
+                    const timers = window.__intervalCalls;
+                    const renders = labels.map(([lang]) => {
+                        document.querySelector('#langSwitch [data-lang="' + lang + '"]').click();
+                        const card = find();
+                        return [document.documentElement.lang, card?.querySelector(".ping-card-note")?.textContent,
+                                card === before, filters().join("|") === filterState];
+                    });
+                    return {renders, extra_fetches: window.__monitorFetchCalls - count,
+                            extra_timers: window.__intervalCalls - timers};
+                }""", [key, labels])
+                assert samples == {
+                    "renders": [[lang, text, True, True] for lang, text in labels],
+                    "extra_fetches": 0, "extra_timers": 0,
+                }, (status, initial, samples)
+                capture(page, directory, report, f"hotfix-trend-{status}-{initial}.png")
+                results.append({"status": status, "initial": initial, "key": key, **samples})
+            finally:
+                ctx.close()
+    return results
+
+
+def verify_shareable_locale(new_ctx, attach_watchers, base_url, directory, report):
+    results = []
+    for storage in ["available", "methods-blocked", "getter-blocked"]:
+        ctx = new_ctx()
+        try:
+            if storage == "getter-blocked":
+                ctx.add_init_script("""Object.defineProperty(window, 'localStorage', {
+                  get() { throw new DOMException('Blocked storage', 'SecurityError'); }
+                })""")
+            elif storage == "methods-blocked":
+                ctx.add_init_script("""for (const name of ['getItem', 'setItem']) {
+                  Storage.prototype[name] = () => { throw new DOMException('Blocked storage', 'SecurityError'); };
+                }""")
+            page = ctx.new_page()
+            attach_watchers(page)
+            page.goto(f"{base_url}/infra", wait_until="networkidle")
+            assert page.locator("html").get_attribute("lang") == "zh-CN"
+            switched = page.evaluate("""() => {
+              window.__fixtureSameDocument = true;
+              const before = window.__monitorFetchCalls;
+              const timers = window.__intervalCalls;
+              document.querySelector('#langSwitch [data-lang="en"]').click();
+              return [location.search, document.documentElement.lang,
+                      window.__monitorFetchCalls - before, window.__intervalCalls - timers];
+            }""")
+            assert switched == ["?lang=en", "en", 0, 0], switched
+            assert page.evaluate("window.__fixtureSameDocument") is True
+            page.locator("#screenHomeLink").click()
+            assert urllib.parse.urlsplit(page.url).path == "/"
+            page.locator('#modeGrid a[href="/ping?lang=en"]').click()
+            assert page.url == f"{base_url}/ping?lang=en"
+            assert page.locator("html").get_attribute("lang") == "en"
+            copied = page.url
+            page.reload(wait_until="networkidle")
+            assert page.locator("html").get_attribute("lang") == "en"
+            fresh = new_ctx()
+            try:
+                shared = fresh.new_page()
+                attach_watchers(shared)
+                shared.goto(copied, wait_until="networkidle")
+                assert shared.locator("html").get_attribute("lang") == "en"
+                capture(shared, directory, report, f"hotfix-url-{storage}.png")
+            finally:
+                fresh.close()
+            page.goto(f"{copied}&tab=wall#review", wait_until="networkidle")
+            history = page.evaluate("""async () => {
+              const search = document.getElementById("pingSearch");
+              search.value = "fixture draft";
+              const go = (method) => new Promise(resolve => {
+                addEventListener("popstate", resolve, {once: true});
+                window.history[method]();
+              });
+              const click = (lang) => document.querySelector('#langSwitch [data-lang="' + lang + '"]').click();
+              const before = window.__monitorFetchCalls;
+              const timers = window.__intervalCalls;
+              window.history.replaceState(window.history.state, "", "/ping?tab=wall&lang=EN&lang=zh#review");
+              click("en");
+              const en = location.search + location.hash;
+              window.history.pushState(window.history.state, "", "/ping?tab=wall&lang=en#review");
+              click("zh-CN");
+              const zh = location.search + location.hash;
+              await go("back");
+              const back = [document.documentElement.lang, location.search];
+              await go("forward");
+              const forward = [document.documentElement.lang, location.search];
+              return {en, zh, back, forward, form: search.value,
+                      extra_fetches: window.__monitorFetchCalls - before,
+                      extra_timers: window.__intervalCalls - timers};
+            }""")
+            assert history == {
+                "en": "?tab=wall&lang=en#review", "zh": "?tab=wall#review",
+                "back": ["en", "?tab=wall&lang=en"], "forward": ["zh-CN", "?tab=wall"],
+                "form": "fixture draft", "extra_fetches": 0, "extra_timers": 0,
+            }, history
+            results.append({"storage": storage, "copied": urllib.parse.urlsplit(copied).path + "?lang=en", **history})
+        finally:
+            ctx.close()
+    return results
+
+
+def run_suite(screenshots_dir: Path | None, focus: str = "all") -> dict[str, Any]:
     if screenshots_dir:
         screenshots_dir.mkdir(parents=True, exist_ok=True)
     fixture = FixtureData()
@@ -919,7 +1073,7 @@ def run_suite(screenshots_dir: Path | None) -> dict[str, Any]:
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(
-                executable_path="/usr/bin/google-chrome",
+                executable_path=os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE"),
                 headless=True,
                 args=["--no-sandbox", "--disable-gpu"],
             )
@@ -927,6 +1081,15 @@ def run_suite(screenshots_dir: Path | None) -> dict[str, Any]:
             def new_ctx(width: int = 1920, height: int = 1080, locale: str = "en-US"):
                 ctx = browser.new_context(viewport={"width": width, "height": height}, locale=locale)
                 install_timer_spy(ctx)
+
+                def only_fixture(route):
+                    if urllib.parse.urlsplit(route.request.url).netloc == urllib.parse.urlsplit(base_url).netloc:
+                        route.continue_()
+                    else:
+                        report["external_requests"].append(route.request.url)
+                        route.abort()
+
+                ctx.route("**/*", only_fixture)
                 return ctx
 
             def attach_watchers(page: Any) -> list[str]:
@@ -943,6 +1106,14 @@ def run_suite(screenshots_dir: Path | None) -> dict[str, Any]:
                 page.on("request", on_req)
                 page.on("pageerror", lambda err: report["page_errors"].append(str(err)))
                 return api_reqs
+
+            if focus in {"all", "trend"}:
+                report["checks"]["trend_errors"] = verify_trend_errors(new_ctx, attach_watchers, base_url, screenshots_dir, report)
+            if focus in {"all", "url"}:
+                report["checks"]["shareable_locale"] = verify_shareable_locale(new_ctx, attach_watchers, base_url, screenshots_dir, report)
+            if focus in {"trend", "url"}:
+                assert not report["external_requests"] and not report["page_errors"], report
+                return report
 
             # 1. Default zh-CN (even with browser locale=en-US), toggle persistence, and context isolation
             ctx_a = new_ctx(1920, 1080, locale="en-US")
@@ -977,9 +1148,9 @@ def run_suite(screenshots_dir: Path | None) -> dict[str, Any]:
             page_dl = ctx_dl.new_page()
             reqs_dl = attach_watchers(page_dl)
             page_dl.goto(f"{base_url}/?lang=en", wait_until="networkidle")
-            page_dl.wait_for_selector('.mode-card[href="/infra"]')
+            page_dl.wait_for_selector('.mode-card[href="/infra?lang=en"]')
             assert page_dl.evaluate("document.documentElement.lang") == "en"
-            page_dl.locator('.mode-card[href="/infra"]').click()
+            page_dl.locator('.mode-card[href="/infra?lang=en"]').click()
             page_dl.wait_for_selector('[data-overview="health"]:not(:empty)')
             assert page_dl.evaluate("window.location.search") == "?lang=en", "SPA card nav from ?lang=en must keep shareable ?lang=en"
             assert page_dl.locator("#overviewTitle").inner_text().strip() == "Network Overview"
@@ -999,7 +1170,8 @@ def run_suite(screenshots_dir: Path | None) -> dict[str, Any]:
             # 3. Full P0 & P1 page matrix: zero extra requests/timers on toggle, zero overflow, zero CJK leaks, raw data intact, screenshots!
             ctx_main = new_ctx(1920, 1080, locale="zh-CN")
             page = ctx_main.new_page()
-            api_reqs = attach_watchers(page)
+            page.clock.install()
+            attach_watchers(page)
 
             scenarios = [
                 ("01_home", "/", ".mode-card", ["Global Masters 2026", "Network Overview"], None),
@@ -1017,6 +1189,7 @@ def run_suite(screenshots_dir: Path | None) -> dict[str, Any]:
             ]
 
             for slug, route_path, ready_selector, must_contain_en, action in scenarios:
+                errors_before = len(report["page_errors"])
                 # Reset to zh-CN before loading each page so zh screenshot is pure default
                 page.goto(f"{base_url}{route_path}", wait_until="networkidle")
                 page.evaluate("localStorage.removeItem('bigscreen.lang.v1')")
@@ -1055,33 +1228,19 @@ def run_suite(screenshots_dir: Path | None) -> dict[str, Any]:
                     page.screenshot(path=str(zh_shot), full_page=(slug in ("01_home", "02_infra", "03_ping_wall", "04_ping_history", "10_wireless", "11_latency", "12_dhcp")))
                     report["screenshots"].append(str(zh_shot))
 
-                # Measure requests & timers across rapid zh -> en -> zh -> en toggles!
-                # Wait briefly so any initial fetch settles, then pause measurements right around toggle
-                page.wait_for_timeout(200)
-                req_before = len(api_reqs)
-                timers_before = page.evaluate("window.__intervalCalls")
-                switch_lang(page, "en")
-                switch_lang(page, "zh-CN")
-                switch_lang(page, "en")
-                req_after = len(api_reqs)
-                timers_after = page.evaluate("window.__intervalCalls")
-                extra_reqs = api_reqs[req_before:req_after]
-                extra_timers = timers_after - timers_before
-
-                # Verify zero extra requests and zero timer rebuilds!
-                # Note: on high-frequency pages (2-3s polling), a scheduled tick might coincide within 450ms;
-                # to avoid flakiness while remaining strict, check immediately after synchronous toggle too!
-                if extra_reqs:
-                    # Re-test immediately with synchronous single switch
-                    rb2 = len(api_reqs)
-                    tb2 = page.evaluate("window.__intervalCalls")
-                    page.locator('#langSwitch [data-lang="zh-CN"]').click()
-                    page.locator('#langSwitch [data-lang="en"]').click()
-                    ra2 = len(api_reqs)
-                    ta2 = page.evaluate("window.__intervalCalls")
-                    assert ra2 == rb2, f"{slug}: toggle triggered extra API requests: {api_reqs[rb2:ra2]}"
-                    assert ta2 == tb2, f"{slug}: toggle rebuilt setInterval timers ({ta2 - tb2})"
-                assert extra_timers == 0, f"{slug}: toggle created {extra_timers} new setInterval timers"
+                # Dispatch the real UI events in one task. A scheduled poll cannot run
+                # between start and end of measurement, so no retries can hide a request.
+                toggle = page.evaluate("""() => {
+                  const before = window.__monitorFetchCalls;
+                  const timers = window.__intervalCalls;
+                  const states = ["en", "zh-CN", "en"].map(lang => {
+                    document.querySelector('#langSwitch [data-lang="' + lang + '"]').click();
+                    return document.documentElement.lang;
+                  });
+                  return { states, requests: window.__monitorFetchCalls - before,
+                           timers: window.__intervalCalls - timers };
+                }""")
+                assert toggle == {"states": ["en", "zh-CN", "en"], "requests": 0, "timers": 0}, (slug, toggle)
 
                 # English layout, zero CJK leaks, raw data & mandatory terminology verification
                 en_layout = check_layout(page, f"{slug}:en")
@@ -1100,16 +1259,30 @@ def run_suite(screenshots_dir: Path | None) -> dict[str, Any]:
                     page.screenshot(path=str(en_shot), full_page=(slug in ("01_home", "02_infra", "03_ping_wall", "04_ping_history", "10_wireless", "11_latency", "12_dhcp")))
                     report["screenshots"].append(str(en_shot))
 
+                requests_before_refresh = page.evaluate("window.__monitorFetchCalls")
+                page.clock.fast_forward(61_000)
+                page.wait_for_timeout(250)
+                refresh_requests = page.evaluate("window.__monitorFetchCalls") - requests_before_refresh
+                assert page.locator("html").get_attribute("lang") == "en", f"{slug}: locale regressed during refresh"
+                page_errors = report["page_errors"][errors_before:]
+                assert not page_errors, (slug, page_errors)
                 report["pages"][slug] = {
+                    "zh": "PASS",
+                    "en": "PASS",
+                    "dynamic_refresh": "PASS" if refresh_requests else "NO_PERIODIC_REQUEST_OBSERVED",
+                    "refresh_requests": refresh_requests,
+                    "page_errors": page_errors,
+                    "extra_requests": toggle["requests"],
                     "route": route_path,
                     "zh_overflow": zh_layout["overflowX"],
                     "en_overflow": en_layout["overflowX"],
-                    "extra_timers": extra_timers,
+                    "extra_timers": toggle["timers"],
                     "cjk_leaks": leaks,
                     "missing_en_tokens": missing_tokens,
                 }
                 assert not leaks, f"{slug} ({route_path}) has stray CJK in EN mode:\n" + "\n".join(leaks[:15])
                 assert not missing_tokens, f"{slug} ({route_path}) missing expected EN/raw tokens: {missing_tokens}"
+                print(f"BILINGUAL_PAGE {slug} {json.dumps(report['pages'][slug], ensure_ascii=False)}", flush=True)
 
             ctx_main.close()
 
@@ -1128,6 +1301,8 @@ def run_suite(screenshots_dir: Path | None) -> dict[str, Any]:
                     assert lay["lang"] == "en"
                     assert lay["overflowX"] <= 1, f"Responsive overflow at {vw}x{vh} {rp}: {lay}"
                     assert not lay["overlap"], f"Responsive overlap at {vw}x{vh} {rp}: {lay}"
+                    if vw == 390:
+                        capture(page_r, screenshots_dir, report, f"mobile-{rp.strip('/')}-en.png")
                 ctx_r.close()
             report["checks"]["responsive_1366_and_390"] = "PASS"
 
@@ -1153,6 +1328,7 @@ def run_suite(screenshots_dir: Path | None) -> dict[str, Any]:
             page_m.wait_for_timeout(150)
             assert page_m.input_value("#pingCustomName") == "Stage-OB-Peer"
             assert page_m.locator("#pingCustomEditorTitle").inner_text().strip() == "添加目标"
+            capture(page_m, screenshots_dir, report, "hotfix-draft-preserved.png")
             ctx_m.close()
             report["checks"]["modal_draft_preservation"] = "PASS"
 
@@ -1171,8 +1347,18 @@ def run_suite(screenshots_dir: Path | None) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Real Chromium bilingual regression & screenshot suite")
     parser.add_argument("--screenshots", type=Path, default=None, help="Directory to write zh/en PNG screenshots")
+    parser.add_argument("--report", type=Path, help="Write the structured test report")
+    parser.add_argument("--focus", choices=["all", "trend", "url", "matrix"], default="all")
     args = parser.parse_args()
-    report = run_suite(args.screenshots)
+    report = run_suite(args.screenshots, args.focus)
+    repo = ROOT.parent
+    report["head"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    report["tree"] = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=repo, text=True).strip()
+    report["worktree_dirty"] = bool(subprocess.check_output(
+        ["git", "status", "--porcelain", "--untracked-files=no"], cwd=repo, text=True
+    ).strip())
+    if args.report:
+        args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 

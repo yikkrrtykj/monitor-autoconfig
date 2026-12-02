@@ -106,7 +106,7 @@ test("B: a fixed failure cannot free the slow DNS slot or clear DNS results", as
   assert.ok(run.active().includes(dns));
   assert.deepEqual(summarize(run.active()), [["dns", 12, 300], ["ipv4", 6, 300]]);
   assert.equal(run.painted.size, 12);
-  assert.equal(run.painted.get(fixed.targets[0].key).error, "查询失败");
+  assert.equal(run.painted.get(fixed.targets[0].key).errorCode, "QUERY_FAILED");
   run.requests.at(-1).finish();
   await flush();
   assert.deepEqual(summarize(run.active()), [["dns", 12, 300], ["dns", 6, 300]]);

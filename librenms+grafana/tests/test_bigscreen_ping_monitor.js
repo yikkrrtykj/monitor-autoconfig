@@ -3,7 +3,7 @@ const { test } = require("node:test");
 const { readFileSync } = require("node:fs");
 const { runInNewContext } = require("node:vm");
 const model = require("../bigscreen/ping/model.js");
-const { createPingData } = require("../bigscreen/ping/data.js");
+const { createPingData, formatQueryError, queryError } = require("../bigscreen/ping/data.js");
 const { createTrendLoader } = require("../bigscreen/ping/trends.js");
 
 const settings = model.policy();
@@ -374,12 +374,56 @@ test("partial viewport overlap reuses the in-flight batch and a timeout is disti
   calls[0].reject(new DOMException("", "TimeoutError"));
   finish(calls[1]);
   await settle();
-  assert.deepEqual(updates.map(({ key, trend }) => [key, trend.error, trend.rows]), [
-    [devices[1].key, "查询超时", undefined], [devices[2].key, undefined, []]
+  assert.deepEqual(updates.map(({ key, trend }) => [key, trend.errorCode, trend.rows]), [
+    [devices[1].key, "QUERY_TIMEOUT", undefined], [devices[2].key, undefined, []]
   ]);
   loader.update(devices.slice(1, 3), at);
   assert.equal(calls.length, 2);
   loader.stop();
+});
+
+test("trend error codes survive language redraw and recover on the next window", async () => {
+  const i18n = require("../bigscreen/i18n.js");
+  const localeOptions = { persist: false, syncUrl: false, document: null };
+  const cases = [
+    ["QUERY_TIMEOUT", new DOMException("fixture", "TimeoutError"), "查询超时", "Query timed out"],
+    ["QUERY_FAILED", new Error("fixture"), "查询失败", "Query failed"],
+  ];
+  globalThis.BSI18n = i18n;
+  try {
+    for (const [code, failure, zh, en] of cases) {
+      for (const initial of ["zh-CN", "en"]) {
+        const { calls, loader, devices } = trendFixture();
+        const [device] = devices;
+        const locales = initial === "en" ? [["en", en], ["zh-CN", zh], ["en", en]]
+          : [["zh-CN", zh], ["en", en], ["zh-CN", zh]];
+        i18n.setLocale(initial, localeOptions);
+        loader.update([device], at);
+        calls[0].reject(failure);
+        await settle();
+        const entry = loader.get(device.key);
+        assert.deepEqual(entry, { end: at, errorCode: code });
+        for (const [locale, label] of locales) {
+          i18n.setLocale(locale, localeOptions);
+          assert.strictEqual(loader.get(device.key), entry);
+          assert.equal(formatQueryError(entry.errorCode), label);
+          assert.equal(queryError(failure), label);
+          loader.update([device], at);
+          assert.equal(calls.length, 1);
+        }
+        loader.update([device], at + 30);
+        assert.equal(calls.length, 2);
+        const rows = [{ t: at + 30, rtt: 10, success: true }];
+        calls[1].resolve(new Map([[device.key, rows]]));
+        await settle();
+        assert.deepEqual(loader.get(device.key), { end: at + 30, rows });
+        loader.stop();
+      }
+    }
+  } finally {
+    i18n.setLocale("zh-CN", localeOptions);
+    delete globalThis.BSI18n;
+  }
 });
 
 test("wall order keeps gateways ahead of access switches and does not rank by live status", () => {

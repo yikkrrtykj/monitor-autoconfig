@@ -838,6 +838,19 @@
     }
   }
 
+  function pageHref(path) {
+    return i18n?.withLangParam?.(path) ?? path;
+  }
+
+  function syncPageLinks() {
+    if (!i18n) return;
+    for (const link of document.querySelectorAll("a[href^='/']")) {
+      const href = link.getAttribute("href");
+      const path = href.split(/[?#]/, 1)[0];
+      if (pages.some((page) => page.path === path)) link.setAttribute("href", pageHref(href));
+    }
+  }
+
   function renderHomeCards() {
     const modeGrid = document.getElementById("modeGrid");
     modeGrid.innerHTML = pages
@@ -845,7 +858,7 @@
       .map((page, index) => {
         const meta = pageMeta(page);
         return `
-        <a class="mode-card ${page.kind ? "mode-card-match" : "mode-card-network"}" href="${page.path}">
+        <a class="mode-card ${page.kind ? "mode-card-match" : "mode-card-network"}" href="${pageHref(page.path)}">
           <span>${String(index + 1).padStart(2, "0")}</span>
           <strong>${escapeHtml(meta.label)}</strong>
           <em>${escapeHtml(meta.title)}</em>
@@ -855,12 +868,9 @@
       }).join("");
     modeGrid.querySelectorAll("a").forEach((link) => {
       link.addEventListener("click", (event) => {
+        if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
         event.preventDefault();
-        const rawHref = link.getAttribute("href");
-        const nextHref = i18n && typeof i18n.withLangParam === "function"
-          ? i18n.withLangParam(rawHref)
-          : rawHref;
-        window.history.pushState({}, "", nextHref);
+        window.history.pushState({}, "", link.getAttribute("href"));
         renderPage();
       });
     });
@@ -960,7 +970,7 @@
     tournamentPanel.start(page);
   }
 
-  function showHistoryPage(page) {
+  function showHistoryPage(page, search) {
     const screen = document.querySelector(".screen");
     infraController.stop();
     tournamentPanel.stop();
@@ -983,7 +993,7 @@
         const data = window.BSPingData.createPingData({ query: window.BSApi.prometheusSamples, settings, resolveDeviceNames: true });
         pingPanel = window.BSPingPanel.createPingPanel(document.getElementById("pingWorkspace"), data, settings);
       }
-      pingPanel.start(new URLSearchParams(window.location.search));
+      pingPanel.start(new URLSearchParams(search));
     } else {
       evidencePanel.start();
     }
@@ -1172,6 +1182,7 @@
     const page = pageFromPath();
     renderHeader(page);
     renderNav(page);
+    syncPageLinks();
     const searchForRoute = i18n && typeof i18n.stripLangParam === "function"
       ? i18n.stripLangParam(window.location.search)
       : window.location.search;
@@ -1194,7 +1205,7 @@
     } else if (page.id === "dhcp") {
       showDhcp();
     } else if (page.id === "evidence" || page.id === "ping") {
-      showHistoryPage(page);
+      showHistoryPage(page, searchForRoute);
     } else if (page.id === "topology") {
       showTopology();
     } else if (page.id === "wireless") {
@@ -1261,6 +1272,7 @@
     i18n.onChange(() => {
       const current = activePage();
       renderHeader(current);
+      syncPageLinks();
       tick();
       if (activePageId === "home") {
         renderHomeCards();
@@ -1298,7 +1310,13 @@
   renderPage();
   tick();
   window.setInterval(tick, 1000);
-  window.addEventListener("popstate", renderPage);
+  window.addEventListener("popstate", () => {
+    if (i18n) {
+      const locale = i18n.localeFromSearch(window.location.search) || i18n.DEFAULT_LOCALE;
+      if (locale !== i18n.getLocale()) i18n.setLocale(locale, { persist: false, syncUrl: false });
+    }
+    renderPage();
+  });
   window.addEventListener("pagehide", () => overviewPanel?.stop());
   window.addEventListener("pageshow", (event) => {
     if (event.persisted && activePageId === "infra") overviewPanel?.start();
