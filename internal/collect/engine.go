@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect/sched"
@@ -307,11 +308,11 @@ func (e *Engine) commit(ctx context.Context, info sched.RunInfo) (context.Contex
 
 // testHook is called at commit control points (deterministic concurrency
 // tests); nil in production.
-var testHook func(point string)
+var testHook atomic.Pointer[func(point string)]
 
 func (e *Engine) hook(point string) {
-	if testHook != nil {
-		testHook(point)
+	if h := testHook.Load(); h != nil {
+		(*h)(point)
 	}
 }
 

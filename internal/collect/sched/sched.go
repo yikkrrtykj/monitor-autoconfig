@@ -392,6 +392,13 @@ func (s *Scheduler) Start() {
 	go s.loop()
 }
 
+// Stopping reports whether Stop was called.
+func (s *Scheduler) Stopping() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopping
+}
+
 // Stop stops dispatching and waits for running occurrences until ctx is
 // done; then it cancels them and waits for them to return. It returns
 // ctx.Err() when runs had to be cancelled.
