@@ -177,8 +177,11 @@ func TestCommitRefusedAfterPlanChange(t *testing.T) {
 				}
 				return
 			}
-			// The replacing task's run is the only writer.
-			waitFor(t, "replacement run", func() bool { return g.writes() >= 1 })
+			// The replacing task's run is the only writer. Wait for its
+			// committed row, not the hook before the write: under load the
+			// submit is still in flight when the hook has fired.
+			waitFor(t, "replacement run committed", func() bool { return r.observationRows(t) >= 1 })
+			time.Sleep(200 * time.Millisecond)
 			if g.writes() != 1 || r.observationRows(t) != 1 {
 				t.Fatalf("%s: writes=%d rows=%d", name, g.writes(), r.observationRows(t))
 			}
