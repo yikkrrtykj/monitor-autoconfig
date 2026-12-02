@@ -251,7 +251,7 @@ const panel = topologyPanelModule.createTopologyPanel({
 
 assert.deepStrictEqual(
   Object.keys(panel),
-  ['isAvailable', 'isApVisible', 'prepare', 'render', 'updateLatency', 'updateStatus', 'showError', 'clearDetail', 'resetView'],
+  ['isAvailable', 'isApVisible', 'prepare', 'render', 'updateLatency', 'updateStatus', 'showError', 'clearDetail', 'resetView', 'redraw'],
   'the controller API is explicit and contains no fetch, timer or cache methods'
 );
 assert.strictEqual(panel.isAvailable(), true, 'the panel owns the Topology canvas availability check');

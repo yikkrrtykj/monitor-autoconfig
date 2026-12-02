@@ -91,7 +91,12 @@
       timer = schedule(tick, 5000);
     }
 
-    return { start, stop };
+    function redraw() {
+      if (!active || !domains) return;
+      draw();
+    }
+
+    return { start, stop, redraw };
   }
 
   if (common) module.exports = { createOverviewController };

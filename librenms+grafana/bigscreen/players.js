@@ -86,12 +86,17 @@
     return "good";
   }
 
+  function tr(key, fallback) {
+    const mod = (typeof window !== "undefined" && window.BSI18n) || (typeof globalThis !== "undefined" && globalThis.BSI18n);
+    return mod && typeof mod.t === "function" ? mod.t(key) : fallback;
+  }
+
   function playerStatusText(player) {
-    if (!player.success) return "离线";
-    if (!Number.isFinite(player.latency)) return "暂无延迟";
-    if (player.latency >= 0.08) return "高延迟";
-    if (player.latency >= 0.04) return "轻微抖动";
-    return "正常";
+    if (!player.success) return tr("player.status.offline", "离线");
+    if (!Number.isFinite(player.latency)) return tr("player.status.noLatency", "暂无延迟");
+    if (player.latency >= 0.08) return tr("player.status.highLatency", "高延迟");
+    if (player.latency >= 0.04) return tr("player.status.minorJitter", "轻微抖动");
+    return tr("player.status.normal", "正常");
   }
 
   const ns = {

@@ -35,6 +35,12 @@
     let tournamentTimer = null;
     let tournamentSeq = 0;
     let currentPage = null;
+    let lastState = null;
+
+    function tr(key, fallback) {
+      const mod = (typeof window !== "undefined" && window.BSI18n) || (typeof globalThis !== "undefined" && globalThis.BSI18n);
+      return mod && typeof mod.t === "function" ? mod.t(key) : fallback;
+    }
 
     function configuredTournamentPage(page) {
       if (!page || typeof teamLayouts.applyTeamOrder !== "function") return page;
@@ -45,7 +51,7 @@
       const container = document.getElementById(containerId);
       const series = seriesList.filter((item) => item.values.length);
       if (!series.length) {
-        renderNoData(container, "暂无趋势");
+        renderNoData(container, tr("tournament.noTrend", "暂无趋势"));
         return;
       }
 
@@ -87,10 +93,10 @@
       const total = players.length;
       const offline = Math.max(0, total - online);
       const values = [
-        ["在线", online, "good"],
-        ["离线", offline, offline ? "bad" : "good"],
-        ["高延迟", high, high ? "warn" : "good"],
-        ["总计", total, "info"]
+        [tr("tournament.kpi.online", "在线"), online, "good"],
+        [tr("tournament.kpi.offline", "离线"), offline, offline ? "bad" : "good"],
+        [tr("tournament.kpi.high", "高延迟"), high, high ? "warn" : "good"],
+        [tr("tournament.kpi.total", "总计"), total, "info"]
       ];
       document.getElementById("tournamentSummary").innerHTML = values.map(([label, value, level]) => `
         <div class="tournament-kpi ${level}">
@@ -122,7 +128,7 @@
           <div class="seat-slot empty">
             <span>${seatLabel(seat)}</span>
             <strong>-</strong>
-            <em>未连接</em>
+            <em>${escapeHtml(tr("tournament.seatEmpty", "未连接"))}</em>
           </div>
         `;
       }
@@ -303,6 +309,7 @@
         if (seq !== tournamentSeq) return;
         const players = buildPlayers(snapshot.latencyItems, snapshot.successItems)
           .filter((player) => !page.teamSize || player.seat <= page.teamSize);
+        lastState = { page, players, trendSeries, failed: false };
         renderTournamentSummary(page, players);
         renderTournamentBoard(page, players);
         if (shouldRender("tournamentTrend", seriesSignature(trendSeries))) {
@@ -311,11 +318,25 @@
         onDataSuccess();
       } catch (error) {
         if (seq !== tournamentSeq) return;
+        lastState = { page, players: [], trendSeries: [], failed: true };
         deleteRenderSignature("tournamentTrend");
-        renderNoData(document.getElementById("tournamentBoard"), "暂无选手数据");
+        renderNoData(document.getElementById("tournamentBoard"), tr("tournament.noPlayerData", "暂无选手数据"));
         renderNoData(document.getElementById("tournamentTrendChart"));
         console.error(error);
       }
+    }
+
+    function redraw() {
+      if (!currentPage || !lastState) return;
+      if (lastState.failed) {
+        renderNoData(document.getElementById("tournamentBoard"), tr("tournament.noPlayerData", "暂无选手数据"));
+        renderNoData(document.getElementById("tournamentTrendChart"));
+        return;
+      }
+      renderTournamentSummary(lastState.page, lastState.players);
+      renderTournamentBoard(lastState.page, lastState.players);
+      deleteRenderSignature("tournamentTrend");
+      renderTournamentTrend(lastState.page, lastState.trendSeries);
     }
 
     function stop() {
@@ -324,6 +345,7 @@
         tournamentTimer = null;
       }
       currentPage = null;
+      lastState = null;
     }
 
     function bind() {
@@ -352,7 +374,7 @@
       return Boolean(tournamentTimer);
     }
 
-    return { start, stop, refresh, hasScheduledRefresh };
+    return { start, stop, refresh, redraw, hasScheduledRefresh };
   }
 
   const ns = { createTournamentPanel };

@@ -4,6 +4,13 @@
   const charts = window.BSPingCharts;
   const history = window.BSPingHistory;
   const { escapeHtml: esc } = window.BSUtils;
+  const i18n = () => window.BSI18n || null;
+  function tr(key, fallback, params) {
+    const mod = i18n();
+    if (mod && typeof mod.t === "function") return mod.t(key, params);
+    if (!params) return fallback;
+    return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (params[k] != null ? String(params[k]) : m));
+  }
   const timeOptions = {
     year: "numeric", month: "2-digit", day: "2-digit",
     hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23", timeZoneName: "short"
@@ -12,24 +19,40 @@
   const preciseTime = new Intl.DateTimeFormat("zh-CN", { ...timeOptions, fractionalSecondDigits: 3 });
   const time = (t) => {
     const ms = Math.round(t * 1000);
+    const mod = i18n();
+    if (mod && typeof mod.fmt === "function") {
+      const f = mod.fmt();
+      return (ms % 1000 ? f.timelinePrecise : f.timelineLocal).format(new Date(ms));
+    }
     return (ms % 1000 ? preciseTime : localTime).format(new Date(ms));
   };
   const subMillisecond = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 3 });
   const milliseconds = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
-  const formatRtt = (value) => Number.isFinite(value) && value >= 0
-    ? (value < 1 ? subMillisecond : milliseconds).format(value) + " ms" : "N/A";
+  const formatRtt = (value) => {
+    if (!Number.isFinite(value) || value < 0) return "N/A";
+    const mod = i18n();
+    const f = mod && typeof mod.fmt === "function" ? mod.fmt() : null;
+    const numFmt = value < 1 ? (f ? f.subMs : subMillisecond) : (f ? f.ms : milliseconds);
+    return numFmt.format(value) + " ms";
+  };
   const percent = (value) => value == null ? "N/A" : value.toFixed(1) + "%";
 
   function describe({ rows, aggregated }) {
     return rows.map(({ target, sample, bucket }) => {
       const segment = sample?.segment || bucket?.segment;
       const ip = sample?.ip || segment?.ip || (target.dns ? "" : target.ip);
-      const identity = `<strong>${esc(segment?.address || target.name)}${ip ? " · " + esc(ip) : ""}
-        ${segment ? " · 代次 " + segment.generation : ""}</strong>`;
+      const genText = segment ? " · " + tr("ping.history.generation", "代次 {n}", { n: segment.generation }) : "";
+      const identity = `<strong>${esc(segment?.address || target.name)}${ip ? " · " + esc(ip) : ""}${esc(genText)}</strong>`;
       if (aggregated) {
-        return `<div>${identity}<span>${bucket ? `聚合桶 ${time(bucket.from)} — ${time(bucket.to)} · Loss ${percent(bucket.loss)} · ${bucket.failed}/${bucket.total} 失败` : "此处无聚合桶"}</span></div>`;
+        const text = bucket
+          ? tr("ping.history.aggBucket", "聚合桶 {from} — {to} · Loss {loss} · {failed}/{total} 失败", {
+              from: time(bucket.from), to: time(bucket.to), loss: percent(bucket.loss),
+              failed: bucket.failed, total: bucket.total
+            })
+          : tr("ping.history.noAggBucket", "此处无聚合桶");
+        return `<div>${identity}<span>${esc(text)}</span></div>`;
       }
-      return `<div>${identity}<span>${sample ? `${time(sample.t)} · ` : ""}${history.sampleStatus(sample)} · RTT ${formatRtt(sample?.rtt)}</span></div>`;
+      return `<div>${identity}<span>${sample ? `${esc(time(sample.t))} · ` : ""}${esc(history.sampleStatus(sample))} · RTT ${esc(formatRtt(sample?.rtt))}</span></div>`;
     }).join("");
   }
 

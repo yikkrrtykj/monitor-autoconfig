@@ -282,7 +282,7 @@ async function startAndFlush(harness) {
   const basic = createHarness();
   assert.deepStrictEqual(
     Object.keys(basic.panel),
-    ['start', 'stop', 'hasScheduledRefresh'],
+    ['start', 'stop', 'redraw', 'hasScheduledRefresh'],
     'the facade exposes only the lifecycle needed by app.js'
   );
   assert.strictEqual(basic.document.listenerCount('visibilitychange'), 1, 'visibility recovery binds once at construction');

@@ -4,8 +4,8 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>网络监控大屏</title>
-    <link rel="stylesheet" href="./style.css?v=20261116a" />
-    <link rel="stylesheet" href="./platform.css?v=20261122a" />
+    <link rel="stylesheet" href="./style.css?v=20261201i18n" />
+    <link rel="stylesheet" href="./platform.css?v=20261201i18n" />
     <link rel="stylesheet" href="./ping/ping.css?v=20261119d3" />
     <link rel="stylesheet" href="./infra/overview.css?v=20261125bc" />
   </head>
@@ -17,100 +17,106 @@
           <div class="brand-text" id="logoText"></div>
         </div>
         <div class="headline">
-          <a class="screen-title-link" id="screenHomeLink" href="/" aria-label="返回首页">
+          <a class="screen-title-link" id="screenHomeLink" href="/" aria-label="返回首页" data-i18n-aria-label="app.homeAria">
             <h1 id="screenTitle">网络监控大屏</h1>
           </a>
           <div id="screenSubtitle" class="subtitle"></div>
-          <nav class="screen-nav" id="screenNav" aria-label="页面导航"></nav>
+          <nav class="screen-nav" id="screenNav" data-i18n-aria-label="app.navAria" aria-label="页面导航"></nav>
         </div>
-        <time class="clock" aria-live="polite">
-          <span id="dateText">---- -- --</span>
-          <strong id="timeText">--:--:--</strong>
-          <span id="dataFreshness" class="data-freshness" hidden></span>
-        </time>
+        <div class="topbar-right">
+          <div class="lang-switch" id="langSwitch" role="group" data-i18n-aria-label="app.langSwitchAria" aria-label="语言切换">
+            <button type="button" class="lang-switch-btn is-active" data-lang="zh-CN" aria-pressed="true">中文</button>
+            <button type="button" class="lang-switch-btn" data-lang="en" aria-pressed="false">EN</button>
+          </div>
+          <time class="clock" aria-live="polite">
+            <span id="dateText">---- -- --</span>
+            <strong id="timeText">--:--:--</strong>
+            <span id="dataFreshness" class="data-freshness" hidden></span>
+          </time>
+        </div>
       </header>
 
       <section class="infra-overview" id="infraOverview" aria-labelledby="overviewTitle" hidden>
         <header class="overview-heading">
-          <h2 id="overviewTitle">网络总览</h2>
-          <a href="/ping" class="overview-primary-link">打开 Ping 历史 ↗</a>
+          <h2 id="overviewTitle" data-i18n="infra.title">网络总览</h2>
+          <a href="/ping" class="overview-primary-link" data-i18n="infra.openPingHistory">打开 Ping 历史 ↗</a>
         </header>
-        <div class="overview-summary" aria-label="采集摘要">
-          <div class="overview-health-tile"><span>网络健康</span><strong class="overview-health" data-overview="health" role="status"></strong></div>
-          <div><span>基础设施 · ICMP 目标</span><strong data-overview="infra">—</strong></div>
-          <div><span>ISP 网关 · ICMP</span><strong data-overview="isp">—</strong></div>
-          <div><span>关键目标质量异常</span><strong data-overview="quality">—</strong></div>
-          <div><span>最后可信探测</span><strong data-overview="updated">—</strong></div>
+        <div class="overview-summary" data-i18n-aria-label="infra.summaryAria" aria-label="采集摘要">
+          <div class="overview-health-tile"><span data-i18n="infra.healthLabel">网络健康</span><strong class="overview-health" data-overview="health" role="status"></strong></div>
+          <div><span data-i18n="infra.infraTargetsLabel">基础设施 · ICMP 目标</span><strong data-overview="infra">—</strong></div>
+          <div><span data-i18n="infra.ispTargetsLabel">ISP 网关 · ICMP</span><strong data-overview="isp">—</strong></div>
+          <div><span data-i18n="infra.qualityAnomalyLabel">关键目标质量异常</span><strong data-overview="quality">—</strong></div>
+          <div><span data-i18n="infra.lastProbeLabel">最后可信探测</span><strong data-overview="updated">—</strong></div>
         </div>
         <p class="overview-coverage" data-overview="coverage"></p>
         <div class="overview-status">
           <section class="overview-panel" aria-labelledby="overviewFaultTitle">
-            <div class="overview-section-title"><h3 id="overviewFaultTitle">设备故障</h3></div>
+            <div class="overview-section-title"><h3 id="overviewFaultTitle" data-i18n="infra.faultTitle">设备故障</h3></div>
             <p class="overview-fault-summary" data-overview="fault-summary"></p>
             <div data-overview="faults"></div>
-            <p class="overview-note"><a href="/wireless">无线总览 ↗</a></p>
+            <p class="overview-note"><a href="/wireless" data-i18n="infra.wirelessLink">无线总览 ↗</a></p>
           </section>
           <section class="overview-panel" aria-labelledby="overviewGatewayTitle">
-            <div class="overview-section-title"><h3 id="overviewGatewayTitle">网关状态</h3>
-              <a href="/ping">完整列表 ↗</a></div>
+            <div class="overview-section-title"><h3 id="overviewGatewayTitle" data-i18n="infra.gatewayTitle">网关状态</h3>
+              <a href="/ping" data-i18n="infra.fullListLink">完整列表 ↗</a></div>
             <div data-overview="gateways"></div>
-            <p class="overview-note">ISP 网关状态仅表示探针到网关的可达性。</p>
+            <p class="overview-note" data-i18n="infra.gatewayNote">ISP 网关状态仅表示探针到网关的可达性。</p>
           </section>
         </div>
         <section class="overview-panel overview-bandwidth" aria-labelledby="overviewWanTitle">
-          <div class="overview-section-title"><h3 id="overviewWanTitle">WAN 流量</h3>
+          <div class="overview-section-title"><h3 id="overviewWanTitle" data-i18n="infra.wanTitle">WAN 流量</h3>
             <span data-overview="wan-source"></span></div>
-          <p class="overview-capacity-note">利用率按配置容量计算。</p>
+          <p class="overview-capacity-note" data-i18n="infra.capacityNote">利用率按配置容量计算。</p>
           <div class="overview-wan-grid" data-overview="bandwidth"></div>
         </section>
         <div class="overview-bc-grid">
           <section class="overview-panel" aria-labelledby="overviewObTitle">
-            <div class="overview-section-title"><h3 id="overviewObTitle">Remote OB · Tunnel RX/TX</h3>
-              <span class="overview-note">接口 ≠ SA</span></div>
+            <div class="overview-section-title"><h3 id="overviewObTitle" data-i18n="infra.obTitle">Remote OB · Tunnel RX/TX</h3>
+              <span class="overview-note" data-i18n="infra.obSubnote">接口 ≠ SA</span></div>
             <div class="overview-bc-items" data-overview="bc-ob"></div>
           </section>
           <section class="overview-panel" aria-labelledby="overviewVlanTitle">
-            <div class="overview-section-title"><h3 id="overviewVlanTitle">业务 VLAN · 三层网关接口</h3>
-              <span class="overview-note">SVI RX/TX</span></div>
+            <div class="overview-section-title"><h3 id="overviewVlanTitle" data-i18n="infra.vlanTitle">业务 VLAN · 三层网关接口</h3>
+              <span class="overview-note" data-i18n="infra.vlanSubnote">SVI RX/TX</span></div>
             <div class="overview-bc-items" data-overview="bc-vlan"></div>
           </section>
         </div>
       </section>
-      <section class="panel-grid" id="panelGrid" aria-label="监控面板">
+      <section class="panel-grid" id="panelGrid" data-i18n-aria-label="panel.aria" aria-label="监控面板">
         <section class="panel custom-panel ping-panel" aria-labelledby="pingTitle">
-          <h2 id="pingTitle">Ping</h2>
-          <div class="gauge-subhead">网络设备</div>
+          <h2 id="pingTitle" data-i18n="panel.ping">Ping</h2>
+          <div class="gauge-subhead" data-i18n="panel.networkDevices">网络设备</div>
           <div class="gauge-grid" id="pingGaugeGrid"></div>
           <div id="serverGaugesWrap">
-            <div class="gauge-subhead">服务器</div>
+            <div class="gauge-subhead" data-i18n="panel.servers">服务器</div>
             <div class="gauge-grid" id="pingServerGaugeGrid"></div>
           </div>
         </section>
         <section class="panel custom-panel uptime-panel" aria-labelledby="uptimeTitle">
-          <h2 id="uptimeTitle">运行时长</h2>
+          <h2 id="uptimeTitle" data-i18n="panel.uptime">运行时长</h2>
           <div class="gauge-grid" id="uptimeGaugeGrid"></div>
         </section>
         <section class="chart-panel trend-panel" aria-labelledby="trendTitle">
-          <h2 id="trendTitle">Ping 趋势</h2>
+          <h2 id="trendTitle" data-i18n="panel.pingTrend">Ping 趋势</h2>
           <div class="chart-body" id="pingTrendChart"></div>
         </section>
         <section class="chart-panel loss-panel" aria-labelledby="lossTitle">
-          <h2 id="lossTitle">丢包热力图</h2>
+          <h2 id="lossTitle" data-i18n="panel.lossHeatmap">丢包热力图</h2>
           <div class="chart-body" id="lossHeatmap"></div>
         </section>
         <div class="isp-grid" id="ispGrid"></div>
       </section>
-      <section class="home-panel" id="homePanel" aria-label="大屏选择" hidden>
+      <section class="home-panel" id="homePanel" data-i18n-aria-label="home.aria" aria-label="大屏选择" hidden>
         <div class="home-shell">
           <div class="mode-grid" id="modeGrid"></div>
         </div>
       </section>
-      <section class="tournament-panel" id="tournamentPanel" aria-label="比赛面板" hidden>
-        <button type="button" class="tournament-refresh" id="tournamentRefresh" title="刷新" aria-label="手动刷新比赛面板">↻</button>
+      <section class="tournament-panel" id="tournamentPanel" data-i18n-aria-label="tournament.aria" aria-label="比赛面板" hidden>
+        <button type="button" class="tournament-refresh" id="tournamentRefresh" data-i18n-title="tournament.refreshTitle" title="刷新" data-i18n-aria-label="tournament.refreshAria" aria-label="手动刷新比赛面板">↻</button>
         <div class="tournament-summary" id="tournamentSummary"></div>
         <div class="tournament-board" id="tournamentBoard"></div>
         <section class="chart-panel tournament-trend-panel" aria-labelledby="tournamentTrendTitle">
-          <h2 id="tournamentTrendTitle">选手延迟趋势</h2>
+          <h2 id="tournamentTrendTitle" data-i18n="tournament.trendTitle">选手延迟趋势</h2>
           <div class="chart-body" id="tournamentTrendChart"></div>
         </section>
       </section>
@@ -118,41 +124,41 @@
         <div class="ping-shell">
           <div id="pingWallView">
           <header class="ping-heading">
-            <h2 id="pingWorkspaceTitle">Ping 监控墙</h2>
+            <h2 id="pingWorkspaceTitle" data-i18n="ping.title">Ping 监控墙</h2>
             <div class="ping-feed"><span class="ping-badge" id="pingSource" data-state="UNKNOWN"></span><time id="pingUpdated"></time></div>
             <div class="ping-custom-actions" id="pingCustomActions">
-              <button type="button" id="pingCustomAdd">+ 添加目标</button>
-              <button type="button" id="pingCustomManage">管理自定义目标</button>
+              <button type="button" id="pingCustomAdd" data-i18n="ping.addTarget">+ 添加目标</button>
+              <button type="button" id="pingCustomManage" data-i18n="ping.manageCustom">管理自定义目标</button>
             </div>
           </header>
-          <section class="ping-surface" aria-label="设备探测监控墙">
+          <section class="ping-surface" data-i18n-aria-label="ping.surfaceAria" aria-label="设备探测监控墙">
             <div class="ping-toolbar">
-              <label>设备分组<select id="pingCategory">
-                <option value="">所有设备</option>
-                <optgroup label="内网">
-                  <option value="lan">全部内网</option><option value="Core">Core</option><option value="FW">FW VIP</option>
-                  <option value="FW Unit">FW Unit</option><option value="Stage">Stage</option><option value="Dist">Dist / 交换机</option>
+              <label><span data-i18n="ping.category">设备分组</span><select id="pingCategory">
+                <option value="" data-i18n="ping.cat.all">所有设备</option>
+                <optgroup data-i18n-label="ping.cat.lanGroup" label="内网">
+                  <option value="lan" data-i18n="ping.cat.lanAll">全部内网</option><option value="Core">Core</option><option value="FW">FW VIP</option>
+                  <option value="FW Unit">FW Unit</option><option value="Stage">Stage</option><option value="Dist" data-i18n="ping.cat.dist">Dist / 交换机</option>
                 </optgroup>
-                <option value="isp">ISP</option><option value="ap">AP ICMP</option><option value="server">服务器</option>
-                <optgroup label="Custom"><option value="custom">全部自定义目标</option>
+                <option value="isp">ISP</option><option value="ap">AP ICMP</option><option value="server" data-i18n="ping.cat.server">服务器</option>
+                <optgroup label="Custom"><option value="custom" data-i18n="ping.cat.customAll">全部自定义目标</option>
                   <option value="custom-Remote">Remote</option><option value="custom-Server">Server</option>
                   <option value="custom-Other">Other</option></optgroup>
               </select></label>
-              <label>探测状态<select id="pingStatus">
-                <option value="">全部状态</option><option value="abnormal">全部异常</option>
-                <option value="UP">在线</option><option value="DOWN">离线</option>
-                <option value="DEGRADED">质量异常</option><option value="UNKNOWN">未知</option>
+              <label><span data-i18n="ping.status">探测状态</span><select id="pingStatus">
+                <option value="" data-i18n="ping.status.all">全部状态</option><option value="abnormal" data-i18n="ping.status.abnormal">全部异常</option>
+                <option value="UP" data-i18n="ping.status.UP">在线</option><option value="DOWN" data-i18n="ping.status.DOWN">离线</option>
+                <option value="DEGRADED" data-i18n="ping.status.DEGRADED">质量异常</option><option value="UNKNOWN" data-i18n="ping.status.UNKNOWN">未知</option>
               </select></label>
-              <label class="ping-search">搜索<input id="pingSearch" type="search" placeholder="名称或 IP" maxlength="160" /></label>
-              <button type="button" id="pingRefresh">刷新</button>
+              <label class="ping-search"><span data-i18n="app.search">搜索</span><input id="pingSearch" type="search" data-i18n-placeholder="ping.searchPlaceholder" placeholder="名称或 IP" maxlength="160" /></label>
+              <button type="button" id="pingRefresh" data-i18n="app.refresh">刷新</button>
               <button type="button" id="pingComparison" disabled>查看历史 / 对比（0/4）</button>
             </div>
             <details class="ping-policy">
-              <summary>历史目标快照</summary>
+              <summary data-i18n="ping.snapshotSummary">历史目标快照</summary>
               <div class="ping-toolbar">
-                <label>快照时间<input id="pingSnapshotAt" type="datetime-local" step="1" /></label>
-                <button type="button" id="pingSnapshotApply">查看快照</button>
-                <button type="button" id="pingSnapshotLive">返回实时</button>
+                <label><span data-i18n="ping.snapshotTime">快照时间</span><input id="pingSnapshotAt" type="datetime-local" step="1" /></label>
+                <button type="button" id="pingSnapshotApply" data-i18n="ping.snapshotApply">查看快照</button>
+                <button type="button" id="pingSnapshotLive" data-i18n="ping.snapshotLive">返回实时</button>
               </div>
             </details>
             <p class="ping-error" id="pingError" role="alert"></p>
@@ -161,135 +167,135 @@
             </div>
             <p class="ping-counts" id="pingCoverage" role="status"></p>
             <p class="ping-counts" id="pingCustomNotice" role="status"></p>
-            <div class="ping-wall-legend" aria-label="小图图例">
-              <span><i class="ping-legend-trace"></i>RTT · 共用刻度 0 / 25 / 100 / 500 / 2000 ms</span>
-              <span><i class="ping-legend-loss"></i>ICMP 丢包</span>
-              <span><i class="ping-legend-scrape"></i>抓取失败</span>
-              <span><i class="ping-legend-missing"></i>缺样</span>
-              <span><i class="ping-legend-clipped"></i>超过刻度</span>
+            <div class="ping-wall-legend" data-i18n-aria-label="ping.legendAria" aria-label="小图图例">
+              <span><i class="ping-legend-trace"></i><span data-i18n="ping.legend.rtt">RTT · 共用刻度 0 / 25 / 100 / 500 / 2000 ms</span></span>
+              <span><i class="ping-legend-loss"></i><span data-i18n="ping.legend.loss">ICMP 丢包</span></span>
+              <span><i class="ping-legend-scrape"></i><span data-i18n="ping.legend.scrape">抓取失败</span></span>
+              <span><i class="ping-legend-missing"></i><span data-i18n="ping.legend.missing">缺样</span></span>
+              <span><i class="ping-legend-clipped"></i><span data-i18n="ping.legend.clipped">超过刻度</span></span>
             </div>
-            <p class="ping-wall-note">AP 仅显示 ICMP，控制器在线状态见 <a href="/wireless">无线总览</a>。</p>
+            <p class="ping-wall-note"><span data-i18n="ping.apNotePrefix">AP 仅显示 ICMP，控制器在线状态见 </span><a href="/wireless" data-i18n="ping.apNoteLink">无线总览</a><span data-i18n="ping.apNoteSuffix">。</span></p>
             <div class="ping-wall" id="pingWall"></div>
             <p class="ping-empty" id="pingEmpty" role="status"></p>
           </section>
-            <details class="ping-policy"><summary>统计说明</summary><p id="pingPolicy"></p></details>
+            <details class="ping-policy"><summary data-i18n="ping.policySummary">统计说明</summary><p id="pingPolicy"></p></details>
           </div>
           <dialog class="ping-custom-dialog" id="pingCustomDialog" aria-labelledby="pingCustomTitle">
             <header class="ping-custom-header">
-              <h3 id="pingCustomTitle">管理自定义目标</h3>
-              <button type="button" id="pingCustomClose" autofocus>关闭</button>
+              <h3 id="pingCustomTitle" data-i18n="ping.custom.title">管理自定义目标</h3>
+              <button type="button" id="pingCustomClose" data-i18n="app.close" autofocus>关闭</button>
             </header>
             <p id="pingCustomInventory"></p>
             <p id="pingCustomMessage" class="ping-custom-message" role="status" tabindex="-1"></p>
             <form id="pingCustomLogin" class="ping-custom-form" hidden>
-              <label>管理员账号<input id="pingCustomUser" autocomplete="username" required></label>
-              <label>密码<input id="pingCustomPass" type="password" autocomplete="current-password" required></label>
-              <button id="pingCustomLoginSubmit" type="submit">登录</button>
+              <label><span data-i18n="ping.custom.adminUser">管理员账号</span><input id="pingCustomUser" autocomplete="username" required></label>
+              <label><span data-i18n="ping.custom.password">密码</span><input id="pingCustomPass" type="password" autocomplete="current-password" required></label>
+              <button id="pingCustomLoginSubmit" type="submit" data-i18n="ping.custom.login">登录</button>
             </form>
             <div class="ping-custom-actions">
-              <button type="button" id="pingCustomNew" hidden>新建目标</button>
-              <button type="button" id="pingCustomLogout" hidden>退出登录</button>
+              <button type="button" id="pingCustomNew" data-i18n="ping.custom.newTarget" hidden>新建目标</button>
+              <button type="button" id="pingCustomLogout" data-i18n="ping.custom.logout" hidden>退出登录</button>
             </div>
             <form id="pingCustomForm" class="ping-custom-form" hidden>
-              <h4 id="pingCustomEditorTitle">添加目标</h4>
-              <label>友好名称（可选）<input id="pingCustomName" maxlength="160" placeholder="默认使用目标地址"></label>
-              <label>目标地址（IPv4 或域名）<input id="pingCustomIP" maxlength="254" autocapitalize="none" spellcheck="false" required></label>
-              <details id="pingCustomPrivate" hidden><summary>高级：授权域名解析到私网</summary>
-                <label>授权的私网 CIDR<input id="pingCustomCIDRs" maxlength="512" autocapitalize="none" spellcheck="false" aria-describedby="pingCustomPrivateHelp"></label>
-                <small id="pingCustomPrivateHelp">仅在该域名需要探测私网时填写，例如 10.70.0.0/24。多项用逗号或空格分隔。</small>
+              <h4 id="pingCustomEditorTitle" data-i18n="ping.custom.addTitle">添加目标</h4>
+              <label><span data-i18n="ping.custom.friendlyName">友好名称（可选）</span><input id="pingCustomName" maxlength="160" data-i18n-placeholder="ping.custom.friendlyPlaceholder" placeholder="默认使用目标地址"></label>
+              <label><span data-i18n="ping.custom.addressLabel">目标地址（IPv4 或域名）</span><input id="pingCustomIP" maxlength="254" autocapitalize="none" spellcheck="false" required></label>
+              <details id="pingCustomPrivate" hidden><summary data-i18n="ping.custom.privateSummary">高级：授权域名解析到私网</summary>
+                <label><span data-i18n="ping.custom.privateCidrs">授权的私网 CIDR</span><input id="pingCustomCIDRs" maxlength="512" autocapitalize="none" spellcheck="false" aria-describedby="pingCustomPrivateHelp"></label>
+                <small id="pingCustomPrivateHelp" data-i18n="ping.custom.privateHelp">仅在该域名需要探测私网时填写，例如 10.70.0.0/24。多项用逗号或空格分隔。</small>
               </details>
-              <label>分组<select id="pingCustomGroup"><option>Remote</option><option>Server</option><option>Other</option></select></label>
+              <label><span data-i18n="ping.custom.group">分组</span><select id="pingCustomGroup"><option>Remote</option><option>Server</option><option>Other</option></select></label>
               <div class="ping-custom-actions">
-                <button type="submit" id="pingCustomSave">保存</button>
-                <button type="button" id="pingCustomEditorCancel">取消编辑</button>
+                <button type="submit" id="pingCustomSave" data-i18n="app.save">保存</button>
+                <button type="button" id="pingCustomEditorCancel" data-i18n="ping.custom.cancelEdit">取消编辑</button>
               </div>
             </form>
             <section id="pingCustomConfirm" class="ping-custom-confirm" aria-labelledby="pingCustomDeleteText" hidden>
               <p id="pingCustomDeleteText"></p>
               <div class="ping-custom-actions">
-                <button type="button" id="pingCustomCancelDelete">取消删除</button>
-                <button type="button" id="pingCustomDelete">确认删除</button>
+                <button type="button" id="pingCustomCancelDelete" data-i18n="ping.custom.cancelDelete">取消删除</button>
+                <button type="button" id="pingCustomDelete" data-i18n="ping.custom.confirmDelete">确认删除</button>
               </div>
             </section>
             <div id="pingCustomConflict" class="ping-custom-actions" hidden>
-              <button type="button" id="pingCustomReview">核对并采用最新版本</button>
+              <button type="button" id="pingCustomReview" data-i18n="ping.custom.reviewConflict">核对并采用最新版本</button>
             </div>
             <div class="ping-custom-actions">
-              <button type="button" id="pingCustomRetry" hidden>重试原请求</button>
-              <button type="button" id="pingCustomDismiss" hidden>放弃重试并刷新</button>
+              <button type="button" id="pingCustomRetry" data-i18n="ping.custom.retry" hidden>重试原请求</button>
+              <button type="button" id="pingCustomDismiss" data-i18n="ping.custom.dismiss" hidden>放弃重试并刷新</button>
             </div>
-            <ul id="pingCustomRows" class="ping-custom-rows" aria-label="自定义目标清单"></ul>
+            <ul id="pingCustomRows" class="ping-custom-rows" data-i18n-aria-label="ping.custom.listAria" aria-label="自定义目标清单"></ul>
           </dialog>
           <section class="ping-surface ping-detail" id="pingDetail" aria-labelledby="pingHistoryTitle" hidden>
             <header class="ping-detail-header">
-              <h2 id="pingHistoryTitle" tabindex="-1">Ping 历史</h2>
-              <button type="button" id="pingBackToWall">返回监控墙</button>
+              <h2 id="pingHistoryTitle" tabindex="-1" data-i18n="ping.history.title">Ping 历史</h2>
+              <button type="button" id="pingBackToWall" data-i18n="ping.history.back">返回监控墙</button>
             </header>
             <p class="ping-empty" id="pingHistoryEmpty" hidden></p>
             <div id="pingHistoryBody">
               <div class="ping-selection ping-history-targets" id="pingSelected"></div>
               <details id="pingDnsHistory" class="ping-policy ping-dns-history" hidden>
-                <summary>域名解析分段</summary><div id="pingDnsSegments"></div>
+                <summary data-i18n="ping.history.dnsSegments">域名解析分段</summary><div id="pingDnsSegments"></div>
               </details>
               <div id="pingPresets">
                 <div class="ping-history-controls">
-                  <div class="ping-history-actions" role="group" aria-label="快捷时间范围">
+                  <div class="ping-history-actions" role="group" data-i18n-aria-label="ping.history.quickRangesAria" aria-label="快捷时间范围">
                     <button type="button" data-span="5m">5m</button><button type="button" data-span="15m">15m</button>
                     <button type="button" data-span="1h">1h</button><button type="button" data-span="6h">6h</button>
                   </div>
                   <div class="ping-history-actions">
-                    <button type="button" id="pingPrevRange">上一层</button>
-                    <button type="button" id="pingResetRange">重置缩放</button>
-                    <button type="button" id="pingHistoryRefresh">刷新</button>
+                    <button type="button" id="pingPrevRange" data-i18n="ping.history.prevRange">上一层</button>
+                    <button type="button" id="pingResetRange" data-i18n="ping.history.resetRange">重置缩放</button>
+                    <button type="button" id="pingHistoryRefresh" data-i18n="app.refresh">刷新</button>
                   </div>
                 </div>
                 <details class="ping-policy ping-history-advanced">
-                  <summary>自定义时间 / 24h / 7d</summary>
-                  <div class="ping-history-actions" role="group" aria-label="长时间范围">
+                  <summary data-i18n="ping.history.advancedSummary">自定义时间 / 24h / 7d</summary>
+                  <div class="ping-history-actions" role="group" data-i18n-aria-label="ping.history.longRangesAria" aria-label="长时间范围">
                     <button type="button" data-span="24h">24h</button><button type="button" data-span="7d">7d</button>
                   </div>
                   <div class="ping-toolbar">
-                    <label>起点<input id="pingRangeStart" type="datetime-local" step="1" /></label>
-                    <label>终点<input id="pingRangeEnd" type="datetime-local" step="1" /></label>
-                    <button type="button" id="pingHistoryApply">应用时间范围</button>
+                    <label><span data-i18n="ping.history.rangeStart">起点</span><input id="pingRangeStart" type="datetime-local" step="1" /></label>
+                    <label><span data-i18n="ping.history.rangeEnd">终点</span><input id="pingRangeEnd" type="datetime-local" step="1" /></label>
+                    <button type="button" id="pingHistoryApply" data-i18n="ping.history.applyRange">应用时间范围</button>
                   </div>
                 </details>
               </div>
               <p class="ping-error" id="pingHistoryError" role="alert"></p>
               <div class="ping-history-controls ping-history-window">
                 <p id="pingHistoryCaption" role="status"></p>
-                <div class="ping-history-actions" role="group" aria-label="移动查询窗口">
+                <div class="ping-history-actions" role="group" data-i18n-aria-label="ping.history.moveWindowAria" aria-label="移动查询窗口">
                   <button type="button" id="pingGoEarlier"></button>
                   <button type="button" id="pingGoLater"></button>
                 </div>
               </div>
-              <p class="ping-chart-instructions" id="pingChartInstructions">悬停查样本，点击或 Enter 固定，拖选松开后放大。方向键浏览，Esc 解除。</p>
+              <p class="ping-chart-instructions" id="pingChartInstructions" data-i18n="ping.history.instructions">悬停查样本，点击或 Enter 固定，拖选松开后放大。方向键浏览，Esc 解除。</p>
               <div id="pingOverviewChart"></div>
-              <h4>丢包热力图</h4>
-              <div class="ping-heat-legend"><span class="clear">0%</span><span class="loss">有丢包</span><span class="high">≥50%</span><span class="unknown">N/A</span></div>
+              <h4 data-i18n="ping.history.lossTitle">丢包热力图</h4>
+              <div class="ping-heat-legend"><span class="clear">0%</span><span class="loss" data-i18n="ping.history.heatLoss">有丢包</span><span class="high">≥50%</span><span class="unknown">N/A</span></div>
               <div id="pingOverviewLoss"></div>
-              <h4 class="ping-history-stat-title">当前区间统计</h4>
+              <h4 class="ping-history-stat-title" data-i18n="ping.history.rangeStatsTitle">当前区间统计</h4>
               <div class="ping-metrics" id="pingMetrics"></div>
               <div class="ping-toolbar ping-detail-toolbar">
-                <label>查询时间点<input id="pingCursor" type="datetime-local" step="1" /></label>
-                <button type="button" id="pingLocate">定位</button>
-                <label>固定点原始窗口<select id="pingStatsWindow"><option value="60">1 分钟</option><option value="300" selected>5 分钟</option>
-                  <option value="900">15 分钟</option><option value="3600">1 小时</option></select></label>
-                <button type="button" id="pingClearPin" hidden>解除固定</button>
-                <button type="button" id="pingExport" disabled>导出原始 CSV（UTC）</button>
+                <label><span data-i18n="ping.history.cursorLabel">查询时间点</span><input id="pingCursor" type="datetime-local" step="1" /></label>
+                <button type="button" id="pingLocate" data-i18n="ping.history.locate">定位</button>
+                <label><span data-i18n="ping.history.statsWindowLabel">固定点原始窗口</span><select id="pingStatsWindow"><option value="60" data-i18n="ping.history.win1m">1 分钟</option><option value="300" selected data-i18n="ping.history.win5m">5 分钟</option>
+                  <option value="900" data-i18n="ping.history.win15m">15 分钟</option><option value="3600" data-i18n="ping.history.win1h">1 小时</option></select></label>
+                <button type="button" id="pingClearPin" data-i18n="ping.history.clearPin" hidden>解除固定</button>
+                <button type="button" id="pingExport" data-i18n="ping.history.exportCsv" disabled>导出原始 CSV（UTC）</button>
               </div>
               <div id="pingPinned" class="ping-pinned" role="status"></div>
               <p id="pingDrillCaption"></p>
-              <div class="ping-distribution" id="pingDistribution" aria-label="原始 RTT 时间线"></div>
-              <section id="pingDrillStatistics" aria-label="固定点原始窗口统计" hidden>
-                <h4 class="ping-history-stat-title">固定点原始窗口统计</h4>
+              <div class="ping-distribution" id="pingDistribution" data-i18n-aria-label="ping.history.rawTimelineAria" aria-label="原始 RTT 时间线"></div>
+              <section id="pingDrillStatistics" data-i18n-aria-label="ping.history.drillStatsTitle" aria-label="固定点原始窗口统计" hidden>
+                <h4 class="ping-history-stat-title" data-i18n="ping.history.drillStatsTitle">固定点原始窗口统计</h4>
                 <div id="pingDrillMetrics" class="ping-metrics"></div>
               </section>
               <details class="ping-events">
-                <summary>探测记录（最多 20 条）</summary>
-                <label class="ping-check"><input id="pingFailures" type="checkbox" /> 仅失败或未知</label>
+                <summary data-i18n="ping.history.eventsSummary">探测记录（最多 20 条）</summary>
+                <label class="ping-check"><input id="pingFailures" type="checkbox" /> <span data-i18n="ping.history.failuresOnly">仅失败或未知</span></label>
                 <div class="ping-table-wrap"><table class="ping-table">
-                  <thead><tr><th>本地时间</th><th>目标</th><th>结果</th><th>RTT <small>ms</small></th></tr></thead>
+                  <thead><tr><th data-i18n="ping.history.colTime">本地时间</th><th data-i18n="ping.history.colTarget">目标</th><th data-i18n="ping.history.colResult">结果</th><th>RTT <small>ms</small></th></tr></thead>
                   <tbody id="pingEvents"></tbody>
                 </table></div>
               </details>
@@ -297,63 +303,63 @@
           </section>
         </div>
       </section>
-      <section class="evidence-panel" id="evidencePanel" aria-label="延迟查询" hidden>
+      <section class="evidence-panel" id="evidencePanel" data-i18n-aria-label="evidence.aria" aria-label="延迟查询" hidden>
         <form class="evidence-controls" id="evidenceForm">
-          <label>队伍 <input id="evidenceTeam" type="number" min="1" max="16" value="1" /></label>
-          <label>座位 <input id="evidenceSeat" type="number" min="1" max="5" value="1" /></label>
-          <label>网络
+          <label><span data-i18n="evidence.team">队伍</span> <input id="evidenceTeam" type="number" min="1" max="16" value="1" /></label>
+          <label><span data-i18n="evidence.seat">座位</span> <input id="evidenceSeat" type="number" min="1" max="5" value="1" /></label>
+          <label><span data-i18n="evidence.network">网络</span>
             <select id="evidenceNetwork">
-              <option value="wired">有线</option>
-              <option value="wireless">无线</option>
-              <option value="all">全部</option>
+              <option value="wired" data-i18n="net.wired">有线</option>
+              <option value="wireless" data-i18n="net.wireless">无线</option>
+              <option value="all" data-i18n="net.all">全部</option>
             </select>
           </label>
-          <label>IP（留空自动查询当前座位 IP；填写后按指定 IP 查询） <input id="evidenceIp" type="text" /></label>
-          <label>查询时间 <input id="evidenceAt" type="datetime-local" /></label>
-          <label title="以“查询时间”为中心的总时间窗">查询范围
+          <label data-i18n-title="evidence.ipTitle" title="留空自动查询当前座位 IP；填写后按指定 IP 查询"><span data-i18n="evidence.ipLabel">IP（留空自动查询当前座位 IP；填写后按指定 IP 查询）</span> <input id="evidenceIp" type="text" /></label>
+          <label><span data-i18n="evidence.at">查询时间</span> <input id="evidenceAt" type="datetime-local" /></label>
+          <label data-i18n-title="evidence.windowTitle" title="以“查询时间”为中心的总时间窗"><span data-i18n="evidence.window">查询范围</span>
             <select id="evidenceWindow">
-              <option value="5">5 分钟</option>
-              <option value="10" selected>10 分钟</option>
-              <option value="30">30 分钟</option>
+              <option value="5" data-i18n="evidence.win5">5 分钟</option>
+              <option value="10" selected data-i18n="evidence.win10">10 分钟</option>
+              <option value="30" data-i18n="evidence.win30">30 分钟</option>
             </select>
           </label>
-          <button type="submit">查询</button>
-          <button type="button" id="evidenceExport" title="把当前查询到的延迟/在线原始数据导出为 CSV">导出 CSV</button>
+          <button type="submit" data-i18n="evidence.query">查询</button>
+          <button type="button" id="evidenceExport" data-i18n="evidence.export" data-i18n-title="evidence.exportTitle" title="把当前查询到的延迟/在线原始数据导出为 CSV">导出 CSV</button>
         </form>
         <div class="evidence-summary" id="evidenceSummary"></div>
         <section class="chart-panel evidence-latency-panel" aria-labelledby="evidenceLatencyTitle">
-          <h2 id="evidenceLatencyTitle">延迟趋势</h2>
+          <h2 id="evidenceLatencyTitle" data-i18n="evidence.latencyTitle">延迟趋势</h2>
           <div class="chart-body" id="evidenceLatencyChart"></div>
         </section>
         <section class="chart-panel evidence-success-panel" aria-labelledby="evidenceSuccessTitle">
-          <h2 id="evidenceSuccessTitle">在线状态</h2>
+          <h2 id="evidenceSuccessTitle" data-i18n="evidence.successTitle">在线状态</h2>
           <div class="chart-body" id="evidenceSuccessChart"></div>
         </section>
       </section>
-      <section class="wireless-panel" id="wirelessPanel" aria-label="无线异常总览" hidden>
-        <button type="button" class="tournament-refresh" id="wirelessRescan" title="立即重扫目标" aria-label="立即重扫目标">↻</button>
+      <section class="wireless-panel" id="wirelessPanel" data-i18n-aria-label="wireless.aria" aria-label="无线异常总览" hidden>
+        <button type="button" class="tournament-refresh" id="wirelessRescan" data-i18n-title="wireless.rescan" title="立即重扫目标" data-i18n-aria-label="wireless.rescan" aria-label="立即重扫目标">↻</button>
         <div class="wireless-controls" id="wirelessControls"></div>
         <div class="wireless-summary" id="wirelessSummary"></div>
         <div class="wireless-board" id="wirelessBoard"></div>
-        <section class="ap-placement" id="apPlacementSection" aria-label="AP 定位" hidden>
+        <section class="ap-placement" id="apPlacementSection" data-i18n-aria-label="apPlace.title" aria-label="AP 定位" hidden>
           <div class="ap-placement-head">
             <div>
-              <h2>AP 定位</h2>
-              <p class="ap-placement-hint">P1 影子定位证据，不驱动拓扑连线；ICMP 可达性未接入（#140）。</p>
+              <h2 data-i18n="apPlace.title">AP 定位</h2>
+              <p class="ap-placement-hint" data-i18n="apPlace.hint">P1 影子定位证据，不驱动拓扑连线；ICMP 可达性未接入（#140）。</p>
             </div>
-            <button type="button" id="apPlacementRefresh" class="ap-placement-refresh">刷新</button>
+            <button type="button" id="apPlacementRefresh" class="ap-placement-refresh" data-i18n="app.refresh">刷新</button>
           </div>
           <div class="ap-placement-toolbar">
-            <label>搜索
-              <input type="search" id="apPlacementSearch" placeholder="AP 名称 / IP / 交换机 / 端口" />
+            <label><span data-i18n="app.search">搜索</span>
+              <input type="search" id="apPlacementSearch" data-i18n-placeholder="apPlace.searchPlaceholder" placeholder="AP 名称 / IP / 交换机 / 端口" />
             </label>
-            <label>定位等级
+            <label><span data-i18n="apPlace.levelLabel">定位等级</span>
               <select id="apPlacementLevelFilter">
-                <option value="">全部等级</option>
-                <option value="confirmed-direct">已确认直连</option>
-                <option value="observed-attachment">已验证转发出口</option>
-                <option value="ambiguous">多候选或证据冲突</option>
-                <option value="unresolved">暂无可靠定位</option>
+                <option value="" data-i18n="apPlace.levelAll">全部等级</option>
+                <option value="confirmed-direct" data-i18n="apPlace.level.confirmed-direct">已确认直连</option>
+                <option value="observed-attachment" data-i18n="apPlace.level.observed-attachment">已验证转发出口</option>
+                <option value="ambiguous" data-i18n="apPlace.level.ambiguous">多候选或证据冲突</option>
+                <option value="unresolved" data-i18n="apPlace.level.unresolved">暂无可靠定位</option>
               </select>
             </label>
           </div>
@@ -363,22 +369,22 @@
         </section>
         <aside class="topology-detail wireless-inspector" id="wirelessInspector" hidden></aside>
       </section>
-      <section class="control-panel" id="controlPanel" aria-label="赛事控制台" hidden>
+      <section class="control-panel" id="controlPanel" data-i18n-aria-label="control.aria" aria-label="赛事控制台" hidden>
         <div class="network-read-status" id="controlNetworkStatus" role="status" hidden></div>
         <div class="control-auth" id="controlAuth" hidden>
           <section class="auth-card" aria-labelledby="controlAuthTitle">
             <div class="auth-heading">
-              <strong id="controlAuthTitle">赛事控制台登录</strong>
-              <span id="controlAuthHint">输入账号密码后继续</span>
+              <strong id="controlAuthTitle" data-i18n="control.loginTitle">赛事控制台登录</strong>
+              <span id="controlAuthHint" data-i18n="control.loginHint">输入账号密码后继续</span>
             </div>
             <form class="auth-form" id="controlLoginForm">
-              <label>账号
+              <label><span data-i18n="control.username">账号</span>
                 <input id="controlLoginUser" type="text" autocomplete="username" placeholder="admin" />
               </label>
-              <label>密码
+              <label><span data-i18n="control.password">密码</span>
                 <input id="controlLoginPassword" type="password" autocomplete="current-password" />
               </label>
-              <button type="submit">登录</button>
+              <button type="submit" data-i18n="control.login">登录</button>
             </form>
             <div class="auth-message" id="controlAuthMessage"></div>
           </section>
@@ -386,31 +392,31 @@
         <div class="control-shell" id="controlShell">
           <div class="control-toolbar">
             <div class="control-title">
-              <strong>赛事控制台</strong>
-              <span>基础配置、问题清单、事故和赛前工具</span>
+              <strong data-i18n="control.title">赛事控制台</strong>
+              <span data-i18n="control.subtitle">基础配置、问题清单、事故和赛前工具</span>
             </div>
             <div class="control-actions">
-              <button type="button" id="controlRescan" title="立即重扫座位目标">重扫</button>
-              <button type="button" id="controlRefresh" title="刷新控制台">刷新</button>
-              <button type="button" id="controlLogout" title="退出赛事控制台">退出</button>
+              <button type="button" id="controlRescan" data-i18n="control.rescan" data-i18n-title="control.rescanTitle" title="立即重扫座位目标">重扫</button>
+              <button type="button" id="controlRefresh" data-i18n="app.refresh" data-i18n-title="control.refreshTitle" title="刷新控制台">刷新</button>
+              <button type="button" id="controlLogout" data-i18n="control.logout" data-i18n-title="control.logoutTitle" title="退出赛事控制台">退出</button>
             </div>
           </div>
           <div class="control-grid">
             <div class="control-stack control-stack-left">
               <article class="control-card control-readiness-card">
-                <h2>需要关注</h2>
+                <h2 data-i18n="control.card.attention">需要关注</h2>
                 <div class="readiness-missing" id="controlReadinessMissing"></div>
               </article>
               <article class="control-card control-config-editor-card">
-                <h2>基础配置</h2>
+                <h2 data-i18n="control.card.baseConfig">基础配置</h2>
                 <div class="control-form" id="controlConfigForm"></div>
                 <div class="control-button-row">
-                  <button type="button" id="controlConfigValidate">验证</button>
-                  <button type="button" id="controlConfigSave">保存</button>
-                  <button type="button" id="controlConfigApply">应用配置</button>
-                  <button type="button" id="controlConfigRollback">回滚</button>
-                  <button type="button" id="controlConfigImport">导入配置</button>
-                  <a id="controlConfigExport" href="/platform-api/config/download">导出配置</a>
+                  <button type="button" id="controlConfigValidate" data-i18n="control.btn.validate">验证</button>
+                  <button type="button" id="controlConfigSave" data-i18n="control.btn.save">保存</button>
+                  <button type="button" id="controlConfigApply" data-i18n="control.btn.apply">应用配置</button>
+                  <button type="button" id="controlConfigRollback" data-i18n="control.btn.rollback">回滚</button>
+                  <button type="button" id="controlConfigImport" data-i18n="control.btn.import">导入配置</button>
+                  <a id="controlConfigExport" href="/platform-api/config/download" data-i18n="control.btn.export">导出配置</a>
                   <input id="controlConfigImportFile" type="file" accept=".yml,.yaml,text/yaml" hidden />
                 </div>
                 <div class="control-list" id="controlConfigResult"></div>
@@ -418,73 +424,73 @@
             </div>
             <div class="control-stack control-stack-right">
               <article class="control-card">
-                <h2>配置中心</h2>
+                <h2 data-i18n="control.card.configCenter">配置中心</h2>
                 <div class="control-config" id="controlConfig"></div>
               </article>
               <article class="control-card">
-                <h2>拓扑诊断</h2>
+                <h2 data-i18n="control.card.topoDiag">拓扑诊断</h2>
                 <div class="control-list" id="controlTopology"></div>
               </article>
               <article class="control-card">
-                <h2>事故流转</h2>
+                <h2 data-i18n="control.card.incidentFlow">事故流转</h2>
                 <div class="control-flow" id="controlIncidentFlow"></div>
               </article>
               <article class="control-card">
-                <h2>事故库</h2>
+                <h2 data-i18n="control.card.incidentList">事故库</h2>
                 <div class="incident-create">
-                  <input id="controlIncidentTitle" type="text" placeholder="事故标题" />
-                  <button type="button" id="controlIncidentCreate">创建</button>
+                  <input id="controlIncidentTitle" type="text" data-i18n-placeholder="control.incidentPlaceholder" placeholder="事故标题" />
+                  <button type="button" id="controlIncidentCreate" data-i18n="control.btn.create">创建</button>
                 </div>
                 <div class="control-list" id="controlIncidentList"></div>
               </article>
               <article class="control-card control-lint-card">
-                <h2>交换机配置巡检</h2>
+                <h2 data-i18n="control.card.switchLint">交换机配置巡检</h2>
                 <div class="lint-panes">
                   <div class="lint-pane">
-                    <label class="lint-pane-label">核心交换机</label>
-                    <textarea class="control-textarea" id="controlCoreConfig" spellcheck="false" placeholder="粘贴核心 show run 片段"></textarea>
+                    <label class="lint-pane-label" data-i18n="control.lint.core">核心交换机</label>
+                    <textarea class="control-textarea" id="controlCoreConfig" spellcheck="false" data-i18n-placeholder="control.lint.corePlaceholder" placeholder="粘贴核心 show run 片段"></textarea>
                   </div>
                   <div class="lint-pane">
-                    <label class="lint-pane-label">分线交换机</label>
-                    <textarea class="control-textarea" id="controlSwitchConfig" spellcheck="false" placeholder="粘贴当前分线 show run 片段，核对后换下一台"></textarea>
+                    <label class="lint-pane-label" data-i18n="control.lint.dist">分线交换机</label>
+                    <textarea class="control-textarea" id="controlSwitchConfig" spellcheck="false" data-i18n-placeholder="control.lint.distPlaceholder" placeholder="粘贴当前分线 show run 片段，核对后换下一台"></textarea>
                   </div>
                 </div>
                 <div class="control-list" id="controlLintResult"></div>
               </article>
               <article class="control-card">
-                <h2>赛前工具</h2>
+                <h2 data-i18n="control.card.delivery">赛前工具</h2>
                 <div class="control-list" id="controlDelivery"></div>
               </article>
             </div>
           </div>
         </div>
       </section>
-      <section class="dhcp-panel" id="dhcpPanel" aria-label="DHCP 地址池" hidden>
+      <section class="dhcp-panel" id="dhcpPanel" data-i18n-aria-label="dhcp.aria" aria-label="DHCP 地址池" hidden>
         <div class="dhcp-toolbar">
           <div>
-            <strong>核心交换机 DHCP</strong>
-            <span id="dhcpConnection">等待查询 DHCP 信息</span>
+            <strong data-i18n="dhcp.title">核心交换机 DHCP</strong>
+            <span id="dhcpConnection" data-i18n="dhcp.waitConnection">等待查询 DHCP 信息</span>
           </div>
           <span class="dhcp-actions">
-            <span id="dhcpBindingsStatus">进入页面后自动查询租约与 ARP</span>
-            <button type="button" id="dhcpBindings" title="读取 DHCP 租约明细和 ARP 表，为每个地址格标记当前使用情况">刷新租约 / ARP</button>
-            <button type="button" id="dhcpRefresh" title="刷新地址池容量、已租数量、剩余、排除和冲突统计">刷新地址池统计</button>
+            <span id="dhcpBindingsStatus" data-i18n="dhcp.waitBindings">进入页面后自动查询租约与 ARP</span>
+            <button type="button" id="dhcpBindings" data-i18n="dhcp.refreshBindings" data-i18n-title="dhcp.refreshBindingsTitle" title="读取 DHCP 租约明细和 ARP 表，为每个地址格标记当前使用情况">刷新租约 / ARP</button>
+            <button type="button" id="dhcpRefresh" data-i18n="dhcp.refreshPools" data-i18n-title="dhcp.refreshPoolsTitle" title="刷新地址池容量、已租数量、剩余、排除和冲突统计">刷新地址池统计</button>
           </span>
         </div>
-        <div class="dhcp-status" id="dhcpStatus">打开页面后自动读取，离开页面即停止刷新。</div>
+        <div class="dhcp-status" id="dhcpStatus" data-i18n="dhcp.initialStatus">打开页面后自动读取，离开页面即停止刷新。</div>
         <div class="dhcp-summary" id="dhcpSummary"></div>
         <div class="dhcp-pool-tools">
           <label>
-            <span>查找网段</span>
-            <input type="search" id="dhcpPoolSearch" autocomplete="off" placeholder="输入名称、网段或任意 IP">
+            <span data-i18n="dhcp.searchLabel">查找网段</span>
+            <input type="search" id="dhcpPoolSearch" autocomplete="off" data-i18n-placeholder="dhcp.searchPlaceholder" placeholder="输入名称、网段或任意 IP">
           </label>
           <label>
-            <span>筛选</span>
+            <span data-i18n="app.filter">筛选</span>
             <select id="dhcpPoolFilter">
-              <option value="all">全部网段</option>
-              <option value="active">已有地址使用</option>
-              <option value="excluded">包含排除地址</option>
-              <option value="attention">需要关注</option>
+              <option value="all" data-i18n="dhcp.filter.all">全部网段</option>
+              <option value="active" data-i18n="dhcp.filter.active">已有地址使用</option>
+              <option value="excluded" data-i18n="dhcp.filter.excluded">包含排除地址</option>
+              <option value="attention" data-i18n="dhcp.filter.attention">需要关注</option>
             </select>
           </label>
           <span id="dhcpPoolCount"></span>
@@ -492,15 +498,15 @@
         <div class="dhcp-pools" id="dhcpPools"></div>
         <div class="dhcp-footnote" id="dhcpFootnote"></div>
       </section>
-      <section class="topology-panel" id="topologyPanel" aria-label="网络拓扑" hidden>
+      <section class="topology-panel" id="topologyPanel" data-i18n-aria-label="topo.aria" aria-label="网络拓扑" hidden>
         <div class="topology-header">
           <div class="network-read-status" id="topologyNetworkStatus" role="status" hidden></div>
           <div class="topology-toolbar">
             <span class="topology-legend">
-              <i class="dot good"></i> 在线
-              <i class="dot warn"></i> 高延迟
-              <i class="dot bad"></i> 离线
-              <i class="dot none"></i> 无数据
+              <i class="dot good"></i> <span data-i18n="topo.legend.online">在线</span>
+              <i class="dot warn"></i> <span data-i18n="topo.legend.highLatency">高延迟</span>
+              <i class="dot bad"></i> <span data-i18n="topo.legend.offline">离线</span>
+              <i class="dot none"></i> <span data-i18n="topo.legend.noData">无数据</span>
             </span>
             <button type="button" id="topologyApToggle" aria-pressed="false">AP: 隐藏</button>
             <span id="topologyApCount" hidden></span>
@@ -509,60 +515,61 @@
         </div>
         <div class="topology-canvas" id="topologyCanvas"></div>
         <aside class="topology-detail" id="topologyDetail"></aside>
-        <aside class="topology-port-panel" id="topologyPortPanel" aria-label="端口面板" hidden></aside>
+        <aside class="topology-port-panel" id="topologyPortPanel" data-i18n-aria-label="topo.portPanelAria" aria-label="端口面板" hidden></aside>
       </section>
     </main>
     <script src="./config.js?v=20261122a"></script>
+    <script src="./i18n.js?v=20261201i18n"></script>
     <script src="./config/config-model.js?v=20261125bc"></script>
     <script src="./config/config-editor.js?v=20261126a"></script>
     <script src="./dhcp/dhcp-model.js?v=20260827a"></script>
-    <script src="./dhcp/dhcp-panel.js?v=20260911a"></script>
+    <script src="./dhcp/dhcp-panel.js?v=20261201i18n"></script>
     <script src="./pages.js?v=20261116a"></script>
-    <script src="./utils.js?v=20260904a"></script>
-    <script src="./charts/line-chart.js?v=20260908a"></script>
+    <script src="./utils.js?v=20261201i18n"></script>
+    <script src="./charts/line-chart.js?v=20261201i18n"></script>
     <script src="./charts/ping-chart.js?v=20260826a"></script>
-    <script src="./charts/loss-heatmap.js?v=20260826a"></script>
-    <script src="./charts/isp-chart.js?v=20260905a"></script>
-    <script src="./charts/evidence-chart.js?v=20260826a"></script>
-    <script src="./evidence/evidence-panel.js?v=20260911a"></script>
+    <script src="./charts/loss-heatmap.js?v=20261201i18n"></script>
+    <script src="./charts/isp-chart.js?v=20261201i18n"></script>
+    <script src="./charts/evidence-chart.js?v=20261201i18n"></script>
+    <script src="./evidence/evidence-panel.js?v=20261201i18n"></script>
     <script src="./metrics/ping-transform.js?v=20260826b"></script>
     <script src="./isp-carousel.js?v=20260731a"></script>
-    <script src="./api.js?v=20261122a"></script>
-    <script src="./ping/model.js?v=20261124a"></script>
-    <script src="./ping/custom-dns.js?v=20261119d3"></script>
-    <script src="./ping/data.js?v=20261124a"></script>
-    <script src="./ping/charts.js?v=20261119history118b"></script>
+    <script src="./api.js?v=20261201i18n"></script>
+    <script src="./ping/model.js?v=20261201i18n"></script>
+    <script src="./ping/custom-dns.js?v=20261201i18n"></script>
+    <script src="./ping/data.js?v=20261201i18n"></script>
+    <script src="./ping/charts.js?v=20261201i18n"></script>
     <script src="./ping/trends.js?v=20261119minihttp"></script>
-    <script src="./ping/wall.js?v=20261119d3"></script>
-    <script src="./ping/history.js?v=20261119history118b"></script>
+    <script src="./ping/wall.js?v=20261201i18n"></script>
+    <script src="./ping/history.js?v=20261201i18n"></script>
     <script src="./ping/custom-history.js?v=20261119history118a"></script>
-    <script src="./ping/timeline.js?v=20261119history118a"></script>
-    <script src="./ping/detail.js?v=20261119history118b"></script>
+    <script src="./ping/timeline.js?v=20261201i18n"></script>
+    <script src="./ping/detail.js?v=20261201i18n"></script>
     <script src="./ping/custom-api.js?v=20261119d3"></script>
     <script src="./ping/custom-model.js?v=20261119d3p2"></script>
-    <script src="./ping/custom-manager.js?v=20261119d3"></script>
-    <script src="./ping/panel.js?v=20261119minihttp"></script>
+    <script src="./ping/custom-manager.js?v=20261201i18n"></script>
+    <script src="./ping/panel.js?v=20261201i18n"></script>
     <script src="./infra/overview-model.js?v=20261116c"></script>
     <script src="./infra/overview-data.js?v=20261125b"></script>
-    <script src="./infra/overview-controller.js?v=20261125bc2"></script>
-    <script src="./infra/traffic-bc.js?v=20261125bc2"></script>
-    <script src="./infra/overview-view.js?v=20261125bc2"></script>
-    <script src="./network-read.js?v=20260929a"></script>
-    <script src="./players.js?v=20260802a"></script>
-    <script src="./tournament/tournament-panel.js?v=20260828a"></script>
-    <script src="./wireless/wireless-panel.js?v=20261001c"></script>
-    <script src="./ap-placement.js?v=20261122a"></script>
+    <script src="./infra/overview-controller.js?v=20261201i18n"></script>
+    <script src="./infra/traffic-bc.js?v=20261201i18n"></script>
+    <script src="./infra/overview-view.js?v=20261201i18n"></script>
+    <script src="./network-read.js?v=20261201i18n"></script>
+    <script src="./players.js?v=20261201i18n"></script>
+    <script src="./tournament/tournament-panel.js?v=20261201i18n"></script>
+    <script src="./wireless/wireless-panel.js?v=20261201i18n"></script>
+    <script src="./ap-placement.js?v=20261201i18n"></script>
     <script src="./ap-topology.js?v=20261001e"></script>
-    <script src="./topology.js?v=20261001e"></script>
-    <script src="./charts/port-panel.js?v=20260930a"></script>
-    <script src="./charts/topology-panel.js?v=20261001e"></script>
+    <script src="./topology.js?v=20261201i18n"></script>
+    <script src="./charts/port-panel.js?v=20261201i18n"></script>
+    <script src="./charts/topology-panel.js?v=20261201i18n"></script>
     <script src="./platform.js?v=20260911a"></script>
     <script src="./iperf.js?v=20260912a"></script>
     <script src="./control/iperf-controller.js?v=20260912a"></script>
     <script src="./control/delivery-panel.js?v=20260912b"></script>
     <script src="./control/auth-controller.js?v=20260908a"></script>
     <script src="./control/incident-registry.js?v=20260828a"></script>
-    <script src="./infra/infra-controller.js?v=20260828a"></script>
-    <script src="./app.js?v=20261124a"></script>
+    <script src="./infra/infra-controller.js?v=20261201i18n"></script>
+    <script src="./app.js?v=20261201i18n"></script>
   </body>
 </html>

@@ -4,6 +4,24 @@
   const { groups } = window.BSPingCustomModel;
   const dns = window.BSPingCustomDNS;
 
+  function i18n() {
+    return typeof window !== "undefined" ? window.BSI18n : null;
+  }
+
+  function tr(key, fallback, params) {
+    const mod = i18n();
+    if (mod && typeof mod.t === "function") return mod.t(key, params);
+    if (!params) return fallback;
+    return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (params[k] != null ? String(params[k]) : m));
+  }
+
+  function trEnum(group, value) {
+    if (!value) return "";
+    const mod = i18n();
+    if (mod && typeof mod.translateEnum === "function") return mod.translateEnum(group, value);
+    return value;
+  }
+
   const errors = {
     custom_ping_auth_required: "会话已结束，请重新登录。",
     custom_ping_auth_disabled: "平台鉴权已关闭，自定义目标为只读。",
@@ -27,6 +45,17 @@
     network: "请求中断，保存结果暂未确认。",
     invalid_response: "服务端响应无效，保存结果暂未确认。"
   };
+
+  function errorByCode(code) {
+    if (!code || !Object.hasOwn(errors, code)) return "";
+    return tr(`ping.custom.err.${code}`, errors[code]);
+  }
+
+  function codedError(code) {
+    const err = new Error(errorByCode(code));
+    err.code = code;
+    return err;
+  }
 
   function createManager({ byId, client, monitor, auth }) {
     const el = (name) => byId("Custom" + name);
@@ -68,15 +97,29 @@
     let rowSignature = null;
     let loginBusy = false;
     let catalogCurrent = false;
+    let lastAnnouncement = null;
 
     const open = () => dialog.open;
     const latest = (id) => view.catalog?.targets.find((row) => row.id === id);
     const canModify = () => !!token && !!view.catalog && catalogCurrent && !writeRequest && !retry && !conflict;
-    const message = (error, fallback) => errors[error?.code] ||
-      (error?.status === 503 ? "自定义目标服务暂不可用。" : fallback);
+    const message = (error, fallback) => errorByCode(error?.code) ||
+      (error?.status === 503 ? tr("ping.custom.serviceUnavailable", "自定义目标服务暂不可用。") : fallback);
 
-    function announce(text, focus = false) {
-      el("Message").textContent = text;
+    function renderAnnouncement() {
+      if (!lastAnnouncement) {
+        el("Message").textContent = "";
+        return;
+      }
+      if (typeof lastAnnouncement === "function") {
+        el("Message").textContent = lastAnnouncement();
+      } else {
+        el("Message").textContent = String(lastAnnouncement);
+      }
+    }
+
+    function announce(textOrResolver, focus = false) {
+      lastAnnouncement = textOrResolver || null;
+      renderAnnouncement();
       if (focus) el("Message").focus();
     }
 
@@ -91,15 +134,23 @@
 
     function render() {
       if (!open()) return;
+      const locale = i18n()?.getLocale?.() || "zh-CN";
       const list = view.catalog?.targets || [];
       const count = list.filter((row) => row.enabled).length;
-      const publication = view.sync === "待发现" ? "已发布 · 待发现" : view.sync || "正在读取清单";
+      const publication = view.sync === "待发现"
+        ? tr("ping.custom.pubPendingDisc", "已发布 · 待发现")
+        : trEnum("customSync", view.sync) || tr("ping.custom.loadingCatalog", "正在读取清单");
+      const noticeText = trEnum("customNotice", view.notice);
       el("Inventory").textContent = view.catalog
-        ? count + " / 100 启用 · " + list.length + " / 300 总数 · " + publication + (view.notice ? " · " + view.notice : "")
-        : view.notice || publication;
+        ? tr("ping.custom.inventory", "{enabled} / 100 启用 · {total} / 300 总数 · {pub}", {
+            enabled: count,
+            total: list.length,
+            pub: publication
+          }) + (noticeText ? " · " + noticeText : "")
+        : noticeText || publication;
       const status = new Map(view.items.map((item) => [item.metric.custom_id, item]));
       const writable = canModify();
-      const fingerprint = JSON.stringify([writable, !!token, list.map(({ id, name, ip, address, resolvedIp, group, enabled, revision }) =>
+      const fingerprint = JSON.stringify([locale, writable, !!token, list.map(({ id, name, ip, address, resolvedIp, group, enabled, revision }) =>
         [id, name, ip, address, resolvedIp, group, enabled, revision, status.get(id)?.sync, status.get(id)?.status])]);
       if (rowSignature !== fingerprint) {
         let focused = null;
@@ -109,14 +160,20 @@
           const line = document.createElement("li");
           const caption = document.createElement("span");
           const state = status.get(row.id);
+          const syncText = trEnum("customSync", state?.sync || "待发现");
           caption.textContent = [row.address || row.name, row.address ? row.name : row.ip,
-            row.address && row.resolvedIp, row.group, row.enabled ? (state?.sync || "待发现") +
-            " · " + (state?.status || "UNKNOWN") : "已停用"].filter(Boolean).join(" · ");
+            row.address && row.resolvedIp, row.group, row.enabled ? syncText +
+            " · " + (state?.status || "UNKNOWN") : tr("ping.custom.disabled", "已停用")].filter(Boolean).join(" · ");
           line.append(caption);
           if (token) {
             const actions = document.createElement("div");
             actions.className = "ping-custom-actions";
-            for (const [label, action] of [["编辑", "edit"], [row.enabled ? "停用" : "恢复", "toggle"], ["删除", "delete"]]) {
+            const pairs = [
+              [tr("ping.custom.actionEdit", "编辑"), "edit"],
+              [row.enabled ? tr("ping.custom.actionDisable", "停用") : tr("ping.custom.actionEnable", "恢复"), "toggle"],
+              [tr("ping.custom.actionDelete", "删除"), "delete"]
+            ];
+            for (const [label, action] of pairs) {
               const control = button(label, action, row.id);
               control.setAttribute("aria-label", label + " " + row.name);
               control.disabled = !writable;
@@ -131,6 +188,18 @@
             !item.disabled && item.dataset.id === focused.id && item.dataset.action === focused.action);
           (replacement || el("Message")).focus({ preventScroll: true });
         }
+      }
+      if (showEditor) {
+        el("EditorTitle").textContent = editing
+          ? tr("ping.custom.editTitle", "编辑目标")
+          : tr("ping.custom.addTitle", "添加目标");
+      }
+      if (deleting) {
+        el("DeleteText").textContent = tr(
+          "ping.custom.deleteConfirm",
+          "删除 “{name}”（{addr}）？已采集的历史仍可通过原链接查看。",
+          { name: deleting.name, addr: deleting.address || deleting.ip }
+        );
       }
       form.hidden = !token || !showEditor;
       for (const field of formFields) field.disabled = !writable;
@@ -157,22 +226,22 @@
         const session = await auth.fetchPlatformAuthStatus();
         if (request.signal.aborted || !open()) return;
         if (session.enabled !== true || session.ok !== true) {
-          throw new Error(session.enabled === false ? errors.custom_ping_auth_disabled : errors.custom_ping_auth_unavailable);
+          throw codedError(session.enabled === false ? "custom_ping_auth_disabled" : "custom_ping_auth_unavailable");
         }
         if (!session.authenticated) {
           login.hidden = false;
-          if (!keepMessage) announce("登录管理员会话后可以修改目标。");
+          if (!keepMessage) announce(() => tr("ping.custom.loginHint", "登录管理员会话后可以修改目标。"));
           return;
         }
         const result = await client.csrf(request.signal);
         if (request.signal.aborted || !open()) return;
-        if (!/^[0-9a-f]{64}$/.test(result.csrfToken || "")) throw new Error(errors.invalid_response);
+        if (!/^[0-9a-f]{64}$/.test(result.csrfToken || "")) throw codedError("invalid_response");
         token = result.csrfToken;
         if (!keepMessage) announce("");
         render();
         if (showEditor && catalogCurrent) name.focus();
       } catch (error) {
-        if (!request.signal.aborted && open()) announce(message(error, error.message), true);
+        if (!request.signal.aborted && open()) announce(() => message(error, error.message), true);
       } finally {
         if (accessRequest === request && open()) render();
       }
@@ -188,7 +257,9 @@
       privateOptions.open = !!cidrs.value;
       updatePrivate();
       group.value = row?.group || groups[0];
-      el("EditorTitle").textContent = row ? "编辑目标" : "添加目标";
+      el("EditorTitle").textContent = row
+        ? tr("ping.custom.editTitle", "编辑目标")
+        : tr("ping.custom.addTitle", "添加目标");
       render();
       name.focus();
     }
@@ -199,7 +270,7 @@
       showEditor = add;
       if (add) beginEditor();
       dialog.showModal();
-      announce("正在检查会话…");
+      announce(() => tr("ping.custom.checkingSession", "正在检查会话…"));
       render();
       void verifyAccess();
     }
@@ -210,6 +281,7 @@
       accessRequest = writeRequest = null;
       token = null;
       retry = conflict = deleting = null;
+      lastAnnouncement = null;
       loginBusy = false;
       el("LoginSubmit").disabled = false;
       rowSignature = null;
@@ -229,7 +301,7 @@
         retry = null;
         if (operation.method === "POST" || operation.method === "PATCH" && showEditor) showEditor = false;
         deleting = null;
-        announce("已保存。", true);
+        announce(() => tr("ping.custom.saved", "已保存。"), true);
       } catch (error) {
         if (request.signal.aborted || !open()) return;
         if (error.status === 401 || error.code === "custom_ping_csrf_rejected" ||
@@ -246,7 +318,7 @@
         } else if (error.status === 503 || error.status >= 500 || ["network", "timeout", "invalid_response"].includes(error.code)) {
           retry = operation;
         } else retry = null;
-        announce(message(error, "操作失败，请检查输入后重试。"), true);
+        announce(() => message(error, tr("ping.custom.opFailed", "操作失败，请检查输入后重试。")), true);
       } finally {
         if (writeRequest === request) {
           writeRequest = null;
@@ -258,7 +330,7 @@
     function submit(method, row, payload) {
       if (!canModify()) return;
       try { void send(client.operation(method, row, payload)); }
-      catch (error) { announce(message(error, "无法准备请求。"), true); }
+      catch (error) { announce(() => message(error, tr("ping.custom.prepareFailed", "无法准备请求。")), true); }
     }
 
     el("Add").addEventListener("click", (event) => openDialog(event, true));
@@ -294,7 +366,9 @@
           await verifyAccess();
         }
       } catch (error) {
-        if (open() && !request?.signal.aborted) announce(error.message || "登录失败。", true);
+        if (open() && !request?.signal.aborted) {
+          announce(() => error.message || tr("ping.custom.loginFailed", "登录失败。"), true);
+        }
       } finally {
         if (!request?.signal.aborted) {
           loginBusy = false;
@@ -316,7 +390,9 @@
         await auth.logoutPlatformAuth();
         if (open() && !request.signal.aborted) await verifyAccess();
       } catch {
-        if (open() && !request.signal.aborted) announce("注销暂不可确认，请关闭窗口后重新检查会话。", true);
+        if (open() && !request.signal.aborted) {
+          announce(() => tr("ping.custom.logoutUncertain", "注销暂不可确认，请关闭窗口后重新检查会话。"), true);
+        }
       }
     });
 
@@ -325,20 +401,20 @@
       if (!canModify()) return;
       const parsed = updatePrivate();
       if (!parsed) {
-        announce("请输入合法的 IPv4 或 DNS 主机名。");
+        announce(() => tr("ping.custom.invalidHost", "请输入合法的 IPv4 或 DNS 主机名。"));
         ip.focus();
         return;
       }
       const networks = parsed.kind === "dns" ? dns.privateCidrs(cidrs.value) : [];
       if (!networks) {
-        announce("请输入有效的 RFC1918 私网 CIDR，最多 16 项。");
+        announce(() => tr("ping.custom.invalidCidrs", "请输入有效的 RFC1918 私网 CIDR，最多 16 项。"));
         privateOptions.open = true;
         cidrs.focus();
         return;
       }
       const payload = dns.editPayload(name.value, parsed, group.value, networks);
       if (!payload) {
-        announce("名称须为 1–80 个字符且最多 240 字节，不含控制字符。");
+        announce(() => tr("ping.custom.invalidName", "名称须为 1–80 个字符且最多 240 字节，不含控制字符。"));
         name.focus();
         return;
       }
@@ -354,7 +430,11 @@
       if (control.dataset.action === "toggle") submit("PATCH", row, { enabled: !row.enabled });
       if (control.dataset.action === "delete") {
         deleting = row;
-        el("DeleteText").textContent = "删除 “" + row.name + "”（" + (row.address || row.ip) + "）？已采集的历史仍可通过原链接查看。";
+        el("DeleteText").textContent = tr(
+          "ping.custom.deleteConfirm",
+          "删除 “{name}”（{addr}）？已采集的历史仍可通过原链接查看。",
+          { name: row.name, addr: row.address || row.ip }
+        );
         render();
         el("CancelDelete").focus();
       }
@@ -382,11 +462,23 @@
       conflict = deleting = null;
       if (editing) editing = changed || null;
       if (!changed && hadSelection) showEditor = false;
-      announce(changed ? "已采用最新版本，请核对清单和保留的草稿后再次操作。" : "请核对最新清单后重新选择操作。", true);
+      announce(
+        () => changed
+          ? tr("ping.custom.conflictReviewed", "已采用最新版本，请核对清单和保留的草稿后再次操作。")
+          : tr("ping.custom.conflictRefresh", "请核对最新清单后重新选择操作。"),
+        true
+      );
       render();
     });
 
-    return { stop, update(update) {
+    function redraw() {
+      if (!open()) return;
+      renderAnnouncement();
+      rowSignature = null;
+      render();
+    }
+
+    return { stop, redraw, update(update) {
       view = update;
       catalogCurrent = !!view.catalog?.complete && !view.notice.startsWith("自定义清单");
       render();

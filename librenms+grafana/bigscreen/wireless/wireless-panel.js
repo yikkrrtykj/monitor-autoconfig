@@ -1,6 +1,19 @@
 ;(function () {
   'use strict';
 
+  function getI18n() {
+    if (typeof window !== 'undefined' && window.BSI18n) return window.BSI18n;
+    if (typeof globalThis !== 'undefined' && globalThis.BSI18n) return globalThis.BSI18n;
+    return null;
+  }
+
+  function tr(key, fallback, params) {
+    const mod = getI18n();
+    if (mod && typeof mod.t === 'function') return mod.t(key, params);
+    if (!params) return fallback;
+    return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (params[k] != null ? String(params[k]) : m));
+  }
+
   function createWirelessPanel(dependencies) {
     const {
       document,
@@ -24,6 +37,41 @@
 
     let wirelessTimer = null;
     let inspectorRequest = 0;
+    let lastOverview = null;
+    let lastInspector = null;
+
+    function renderInspectorState(state) {
+      const detail = document.getElementById("wirelessInspector");
+      if (!detail || !state) return;
+      detail.hidden = false;
+      if (state.mode === "auth") {
+        detail.innerHTML = `<p>${escapeHtml(tr("wireless.inspector.loginRequired", "登录后可查看 AP 详情"))}</p>`;
+        return;
+      }
+      if (state.mode === "error") {
+        detail.innerHTML = `<p class="topology-inspector-warnings">${escapeHtml(tr("wireless.inspector.unavailable", "AP 详情暂不可用"))}</p>`;
+        return;
+      }
+      const data = state.data;
+      const value = (item) => escapeHtml(item == null || item === "" ? "—" : String(item));
+      const statusText = data.online === "up"
+        ? tr("app.online", "在线")
+        : data.online === "down" ? tr("app.offline", "离线") : tr("app.unknown", "未知");
+      detail.innerHTML = `<header><strong>${value(data.name)}</strong><button type="button" class="topology-detail-close" aria-label="${escapeHtml(tr("topo.detail.closeAria", "关闭详情"))}">×</button></header>
+        <dl><dt>IP</dt><dd>${value(data.ip)}</dd><dt>${escapeHtml(tr("topo.detail.model", "型号"))}</dt><dd>${value(data.model)}</dd>
+        <dt>${escapeHtml(tr("topo.detail.status", "状态"))}</dt><dd>${escapeHtml(statusText)}</dd>
+        <dt>${escapeHtml(tr("topo.detail.clients", "客户端"))}</dt><dd>${value(data.clients)}</dd><dt>${escapeHtml(tr("wireless.inspector.uplink", "上联"))}</dt><dd>${value(data.uplink)}</dd>
+        <dt>${escapeHtml(tr("wireless.inspector.radio", "射频"))}</dt><dd>${value(data.radio)}</dd></dl>
+        ${(data.warnings || []).map((warning) => `<p class="topology-inspector-warnings">${value(warning)}</p>`).join("")}`;
+      const closeBtn = detail.querySelector(".topology-detail-close");
+      if (closeBtn) {
+        closeBtn.onclick = () => {
+          inspectorRequest += 1;
+          lastInspector = null;
+          detail.hidden = true;
+        };
+      }
+    }
 
     function bindApInspector() {
       const board = document.getElementById("wirelessBoard");
@@ -37,21 +85,12 @@
         try {
           const data = await fetchNodeInspector(chip.dataset.ip);
           if (request !== inspectorRequest) return;
-          const value = (item) => escapeHtml(item == null || item === "" ? "—" : String(item));
-          detail.hidden = false;
-          detail.innerHTML = `<header><strong>${value(data.name)}</strong><button type="button" class="topology-detail-close" aria-label="关闭详情">×</button></header>
-            <dl><dt>IP</dt><dd>${value(data.ip)}</dd><dt>型号</dt><dd>${value(data.model)}</dd>
-            <dt>状态</dt><dd>${data.online === "up" ? "在线" : data.online === "down" ? "离线" : "未知"}</dd>
-            <dt>客户端</dt><dd>${value(data.clients)}</dd><dt>上联</dt><dd>${value(data.uplink)}</dd>
-            <dt>射频</dt><dd>${value(data.radio)}</dd></dl>
-            ${(data.warnings || []).map((warning) => `<p class="topology-inspector-warnings">${value(warning)}</p>`).join("")}`;
-          detail.querySelector(".topology-detail-close").onclick = () => { inspectorRequest += 1; detail.hidden = true; };
+          lastInspector = { mode: "data", data };
+          renderInspectorState(lastInspector);
         } catch (error) {
           if (request !== inspectorRequest) return;
-          detail.hidden = false;
-          detail.innerHTML = error.status === 401 || error.status === 403
-            ? '<p>登录后可查看 AP 详情</p>'
-            : '<p class="topology-inspector-warnings">AP 详情暂不可用</p>';
+          lastInspector = { mode: error.status === 401 || error.status === 403 ? "auth" : "error", data: null };
+          renderInspectorState(lastInspector);
         }
       });
     }
@@ -68,12 +107,15 @@
 
     function renderWirelessControls() {
       const controls = document.getElementById("wirelessControls");
-      if (controls.dataset.mode === "wireless") return;
-      controls.dataset.mode = "wireless";
+      if (!controls) return;
+      const locale = getI18n()?.getLocale?.() || "zh-CN";
+      const modeKey = `wireless:${locale}`;
+      if (controls.dataset.mode === modeKey) return;
+      controls.dataset.mode = modeKey;
       controls.innerHTML = `
         <div class="wireless-title">
-          <strong>无线异常总览</strong>
-          <span>只统计无线选手，用来确认是否有人连入 WiFi，以及是否出现高延迟或离线。</span>
+          <strong>${escapeHtml(tr("wireless.title", "无线异常总览"))}</strong>
+          <span>${escapeHtml(tr("wireless.subtitle", "只统计无线选手，用来确认是否有人连入 WiFi，以及是否出现高延迟或离线。"))}</span>
         </div>
       `;
     }
@@ -81,24 +123,29 @@
     function renderWirelessBoard(players) {
       const board = document.getElementById("wirelessBoard");
       if (!players.length) {
-        renderNoData(board, "当前没有无线选手");
+        renderNoData(board, tr("wireless.noPlayers", "当前没有无线选手"));
         return;
       }
+      const colTeam = tr("wireless.col.team", "队伍");
+      const colSeat = tr("wireless.col.seat", "座位");
+      const colIp = tr("wireless.col.ip", "IP");
+      const colLatency = tr("wireless.col.latency", "延迟");
+      const colStatus = tr("wireless.col.status", "状态");
       const rows = players
         .slice()
         .sort((a, b) => Number(a.success) - Number(b.success) || (b.latency || 0) - (a.latency || 0) || a.team - b.team || a.seat - b.seat)
         .map((player) => `
           <a class="wireless-table-row ${latencyLevel(player)}" href="${escapeHtml(latencyUrlForPlayer(player))}">
-            <span data-label="队伍">${escapeHtml(teamName({ id: "" }, player.team))}</span>
-            <span data-label="座位">${escapeHtml(seatLabel(player.seat))}</span>
+            <span data-label="${escapeHtml(colTeam)}">${escapeHtml(teamName({ id: "" }, player.team))}</span>
+            <span data-label="${escapeHtml(colSeat)}">${escapeHtml(seatLabel(player.seat))}</span>
             <span data-label="IP">${escapeHtml(player.ip)}</span>
-            <span data-label="延迟">${escapeHtml(Number.isFinite(player.latency) ? formatPingText(player.latency) : "-")}</span>
-            <span data-label="状态">${escapeHtml(playerStatusText(player))}</span>
+            <span data-label="${escapeHtml(colLatency)}">${escapeHtml(Number.isFinite(player.latency) ? formatPingText(player.latency) : "-")}</span>
+            <span data-label="${escapeHtml(colStatus)}">${escapeHtml(playerStatusText(player))}</span>
           </a>
         `).join("");
       board.innerHTML = `
         <div class="wireless-table">
-          <div class="wireless-table-head"><span>队伍</span><span>座位</span><span>IP</span><span>延迟</span><span>状态</span></div>
+          <div class="wireless-table-head"><span>${escapeHtml(colTeam)}</span><span>${escapeHtml(colSeat)}</span><span>${escapeHtml(colIp)}</span><span>${escapeHtml(colLatency)}</span><span>${escapeHtml(colStatus)}</span></div>
           ${rows}
         </div>
       `;
@@ -207,19 +254,52 @@
       if (!board || !aps.length) return;
       const onlineCount = aps.filter((ap) => ap.online).length;
       const totalClients = aps.reduce((sum, ap) => sum + (ap.online ? ap.clients : 0), 0);
+      const onlineLabel = tr("app.online", "在线");
+      const offlineLabel = tr("app.offline", "离线");
       const chips = aps.map((ap) => `
-        <button type="button" class="ap-chip ${ap.online ? "online" : "offline"}" data-ip="${escapeHtml(ap.ip)}" ${ap.ip ? "" : "disabled"} title="${escapeHtml(`${ap.name} · ${ap.online ? "在线" : "离线"}${ap.model ? ` · ${ap.model}` : ""}`)}">
+        <button type="button" class="ap-chip ${ap.online ? "online" : "offline"}" data-ip="${escapeHtml(ap.ip)}" ${ap.ip ? "" : "disabled"} title="${escapeHtml(`${ap.name} · ${ap.online ? onlineLabel : offlineLabel}${ap.model ? ` · ${ap.model}` : ""}`)}">
           <i class="dot"></i>
           <span class="ap-name">${escapeHtml(ap.name)}</span>
-          <span class="ap-clients">${ap.online ? `<b>${ap.clients}</b> 人` : "离线"}</span>
+          <span class="ap-clients">${ap.online ? tr("wireless.apClients", "<b>{n}</b> 人", { n: escapeHtml(ap.clients) }) : escapeHtml(offlineLabel)}</span>
         </button>
       `).join("");
+      const headText = tr("wireless.apStripHead", "无线 AP：{online} 台在线 / {total} 台 · {clients} 客户端", {
+        online: onlineCount,
+        total: aps.length,
+        clients: totalClients
+      });
       board.insertAdjacentHTML("afterbegin", `
         <div class="ap-strip">
-          <div class="ap-strip-head">无线 AP：${onlineCount} 台在线 / ${aps.length} 台 · ${totalClients} 客户端</div>
+          <div class="ap-strip-head">${escapeHtml(headText)}</div>
           <div class="ap-grid">${chips}</div>
         </div>
       `);
+    }
+
+    function renderOverviewFromCache() {
+      renderWirelessControls();
+      if (!lastOverview) return;
+      if (lastOverview.failed) {
+        renderNoData(document.getElementById("wirelessSummary"), tr("app.queryFailed", "查询失败"));
+        renderNoData(document.getElementById("wirelessBoard"));
+        return;
+      }
+      const { players, aps, gatewayCount } = lastOverview;
+      const online = players.filter((player) => player.success).length;
+      const high = players.filter((player) => player.success && Number.isFinite(player.latency) && player.latency >= 0.08).length;
+      const maxLatency = players
+        .filter((player) => Number.isFinite(player.latency))
+        .map((player) => player.latency)
+        .sort((a, b) => b - a)[0];
+      renderWirelessKpis([
+        { label: tr("wireless.kpi.targets", "无线目标"), value: players.length, note: tr("wireless.kpi.targetsNote", "当前识别到的无线选手") },
+        { label: tr("wireless.kpi.online", "在线"), value: online, level: !players.length || online === players.length ? "good" : "warn", note: tr("wireless.kpi.onlineNote", "当前可达") },
+        { label: tr("wireless.kpi.high", "高延迟"), value: high, level: high ? "warn" : "good", note: ">= 80 ms" },
+        { label: tr("wireless.kpi.gateway", "疑似网关"), value: gatewayCount, level: gatewayCount ? "bad" : "good", note: ".254" },
+        { label: tr("wireless.kpi.maxLatency", "最高延迟"), value: Number.isFinite(maxLatency) ? formatPingText(maxLatency) : "-", level: maxLatency >= 0.08 ? "warn" : "good" }
+      ]);
+      renderWirelessBoard(players);
+      renderApStrip(aps);
     }
 
     async function refreshWirelessOverview() {
@@ -231,32 +311,27 @@
         ]);
         const rawItems = [...snapshot.latencyItems, ...snapshot.successItems];
         const gatewayIps = new Set(rawItems.map((item) => item.metric.instance).filter(isGatewayAddress));
-        const players = snapshot.players;
-        const online = players.filter((player) => player.success).length;
-        const high = players.filter((player) => player.success && Number.isFinite(player.latency) && player.latency >= 0.08).length;
-        const maxLatency = players
-          .filter((player) => Number.isFinite(player.latency))
-          .map((player) => player.latency)
-          .sort((a, b) => b - a)[0];
-        renderWirelessKpis([
-          { label: "无线目标", value: players.length, note: "当前识别到的无线选手" },
-          { label: "在线", value: online, level: !players.length || online === players.length ? "good" : "warn", note: "当前可达" },
-          { label: "高延迟", value: high, level: high ? "warn" : "good", note: ">= 80 ms" },
-          { label: "疑似网关", value: gatewayIps.size, level: gatewayIps.size ? "bad" : "good", note: ".254" },
-          { label: "最高延迟", value: Number.isFinite(maxLatency) ? formatPingText(maxLatency) : "-", level: maxLatency >= 0.08 ? "warn" : "good" }
-        ]);
-        renderWirelessBoard(players);
-        renderApStrip(aps);
+        lastOverview = { players: snapshot.players, aps, gatewayCount: gatewayIps.size, failed: false };
+        renderOverviewFromCache();
         onDataSuccess();
       } catch (error) {
-        renderNoData(document.getElementById("wirelessSummary"), "查询失败");
-        renderNoData(document.getElementById("wirelessBoard"));
+        lastOverview = { players: [], aps: [], gatewayCount: 0, failed: true };
+        renderOverviewFromCache();
         console.error(error);
+      }
+    }
+
+    function redraw() {
+      renderOverviewFromCache();
+      const detail = document.getElementById("wirelessInspector");
+      if (lastInspector && detail && !detail.hidden) {
+        renderInspectorState(lastInspector);
       }
     }
 
     function clearInspector() {
       inspectorRequest += 1;
+      lastInspector = null;
       const detail = document.getElementById("wirelessInspector");
       if (detail) detail.hidden = true;
     }
@@ -289,7 +364,7 @@
       return Boolean(wirelessTimer);
     }
 
-    return { start, stop, hasScheduledRefresh, clearInspector, fetchApStatus };
+    return { start, stop, redraw, hasScheduledRefresh, clearInspector, fetchApStatus };
   }
 
   const ns = { createWirelessPanel };

@@ -33,11 +33,19 @@
         });
         return buckets;
       };
+      const tr = (key, fallback, params) => {
+        const mod = (typeof window !== "undefined" && window.BSI18n) || (typeof globalThis !== "undefined" && globalThis.BSI18n);
+        if (mod && typeof mod.t === "function") return mod.t(key, params);
+        if (!params) return fallback;
+        return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (params[k] != null ? String(params[k]) : m));
+      };
       const renderRows = (items) => items.map((item) => {
         const cells = bucketize(item.values).map((point) => {
           const missing = point.count === 0 || point.v === null;
           const level = missing ? "missing" : point.v > 0.5 ? "bad" : point.v > 0.01 ? "warn" : "good";
-          const title = missing ? `${formatTime(point.t)} 无数据` : `${formatTime(point.t)} 丢包 ${(point.v * 100).toFixed(1)}%`;
+          const title = missing
+            ? tr("chart.heatmapNoData", "{time} 无数据", { time: formatTime(point.t) })
+            : tr("chart.heatmapLoss", "{time} 丢包 {pct}%", { time: formatTime(point.t), pct: (point.v * 100).toFixed(1) });
           return `<span class="heatmap-cell ${level}" title="${escapeHtml(title)}"></span>`;
         }).join("");
         return `

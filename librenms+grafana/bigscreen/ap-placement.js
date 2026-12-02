@@ -5,6 +5,19 @@
   // from the authenticated /platform-api/network/ap-placement snapshot; this
   // module never reads the raw shadow file and never drives topology edges.
 
+  function getI18n() {
+    if (typeof window !== 'undefined' && window.BSI18n) return window.BSI18n;
+    if (typeof globalThis !== 'undefined' && globalThis.BSI18n) return globalThis.BSI18n;
+    return null;
+  }
+
+  function tr(key, fallback, params) {
+    const mod = getI18n();
+    if (mod && typeof mod.t === 'function') return mod.t(key, params);
+    if (!params) return fallback;
+    return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (params[k] != null ? String(params[k]) : m));
+  }
+
   const LEVELS = ['confirmed-direct', 'observed-attachment', 'ambiguous', 'unresolved'];
   const LEVEL_LABELS = {
     'confirmed-direct': '已确认直连',
@@ -34,6 +47,21 @@
   const MAX_DETAIL_LINES = 40;
   const MAX_SNAPSHOT_AGE_SECONDS = 86400;
   const MAX_PLACEMENT_ENTRIES = 512;
+
+  function levelLabel(level) {
+    if (!Object.prototype.hasOwnProperty.call(LEVEL_LABELS, level)) return level;
+    return tr(`apPlace.levelFull.${level}`, LEVEL_LABELS[level]);
+  }
+
+  function onlineText(state) {
+    const key = Object.prototype.hasOwnProperty.call(ONLINE_LABELS, state) ? state : 'unknown';
+    return tr(`apPlace.online.${key}`, ONLINE_LABELS[key]);
+  }
+
+  function coverageTextFor(status) {
+    const key = Object.prototype.hasOwnProperty.call(COVERAGE_LABELS, status) ? status : 'unknown';
+    return tr(`apPlace.cov.${key}`, COVERAGE_LABELS[key]);
+  }
 
   function invalidSnapshot(code) {
     const error = new Error('invalid ap placement snapshot');
@@ -93,28 +121,33 @@
   }
 
   function formatAge(value) {
-    if (value == null || value === '') return '未知';
+    if (value == null || value === '') return tr('app.unknown', '未知');
     const age = Number(value);
-    if (!Number.isFinite(age) || age < 0) return '未知';
+    if (!Number.isFinite(age) || age < 0) return tr('app.unknown', '未知');
     const total = Math.round(age);
-    if (total < 60) return `${total} 秒`;
+    const secUnit = tr('unit.second', '秒');
+    const minUnit = tr('unit.minShort', '分');
+    const hrUnit = tr('unit.hour', '小时');
+    if (total < 60) return `${total} ${secUnit}`;
     const minutes = Math.floor(total / 60);
     const seconds = total % 60;
-    if (minutes < 60) return seconds ? `${minutes} 分 ${seconds} 秒` : `${minutes} 分`;
+    if (minutes < 60) return seconds ? `${minutes} ${minUnit} ${seconds} ${secUnit}` : `${minutes} ${minUnit}`;
     const hours = Math.floor(minutes / 60);
     const rest = minutes % 60;
-    return rest ? `${hours} 小时 ${rest} 分` : `${hours} 小时`;
+    return rest ? `${hours} ${hrUnit} ${rest} ${minUnit}` : `${hours} ${hrUnit}`;
   }
 
   function formatClock(timestamp) {
     const seconds = Number(timestamp);
-    if (!Number.isFinite(seconds) || seconds <= 0) return '未知';
+    if (!Number.isFinite(seconds) || seconds <= 0) return tr('app.unknown', '未知');
     try {
       const date = new Date(seconds * 1000);
-      if (!Number.isFinite(date.getTime())) return '未知';
+      if (!Number.isFinite(date.getTime())) return tr('app.unknown', '未知');
+      const mod = getI18n();
+      if (mod && typeof mod.fmt === 'function') return mod.fmt().timeSec.format(date);
       return date.toLocaleTimeString('zh-CN', { hour12: false });
     } catch (error) {
-      return '未知';
+      return tr('app.unknown', '未知');
     }
   }
 
@@ -142,6 +175,8 @@
     let inFlight = null;
     let lastSuccessAt = 0;
     let lastPayload = null;
+    let lastStatusResolver = null;
+    let lastStatusTone = '';
     let displayExpiresAt = 0;
     let searchText = '';
     let levelFilter = '';
@@ -169,11 +204,18 @@
       return escapeHtml(clipped(value));
     }
 
-    function setStatus(message, tone) {
+    function renderStatus() {
       const status = doc.getElementById('apPlacementStatus');
       if (!status) return;
-      status.textContent = message || '';
-      status.dataset.tone = tone || '';
+      const text = typeof lastStatusResolver === 'function' ? lastStatusResolver() : (lastStatusResolver || '');
+      status.textContent = text;
+      status.dataset.tone = lastStatusTone || '';
+    }
+
+    function setStatus(messageOrResolver, tone) {
+      lastStatusResolver = messageOrResolver == null ? '' : messageOrResolver;
+      lastStatusTone = tone || '';
+      renderStatus();
     }
 
     function showSection() {
@@ -186,14 +228,18 @@
       if (section) section.hidden = true;
     }
 
-    function clearContent(message, tone) {
+    function clearContent(messageOrResolver, tone) {
       const elements = getElements();
       if (elements.list) elements.list.innerHTML = '';
       if (elements.summary) elements.summary.innerHTML = '';
       lastPayload = null;
       lastSuccessAt = 0;
       displayExpiresAt = 0;
-      if (message != null) setStatus(message, tone);
+      if (messageOrResolver != null) setStatus(messageOrResolver, tone);
+      else {
+        lastStatusResolver = '';
+        lastStatusTone = '';
+      }
     }
 
     function clear() {
@@ -243,12 +289,11 @@
     }
 
     function coverageLabel(row) {
-      const status = String(row.coverage_status || 'unknown');
-      return COVERAGE_LABELS[status] || COVERAGE_LABELS.unknown;
+      return coverageTextFor(String(row.coverage_status || 'unknown'));
     }
 
     function onlineLabel(row) {
-      return ONLINE_LABELS[row.online] || '未知（无可靠心跳）';
+      return onlineText(row.online);
     }
 
     function evidenceLines(row) {
@@ -263,31 +308,34 @@
       const online = evidence.online && typeof evidence.online === 'object' ? evidence.online : {};
       const coverage = evidence.coverage && typeof evidence.coverage === 'object'
         ? evidence.coverage : {};
+      const sep = getI18n()?.isEnglish?.() ? '; ' : '；';
       const lines = [
         ['AP MAC', row.ap_mac || '—'],
-        ['FDB 状态', fdb.status || '—'],
-        ['FDB 候选年龄', fdb.candidate_age_seconds == null ? '—' : formatAge(fdb.candidate_age_seconds)],
-        ['FDB 候选数', fdb.raw_candidates == null ? '—' : fdb.raw_candidates],
-        ['Exact 状态', exact.status || '—'],
-        ['Exact 验证时间', formatClock(exact.validated_at)],
-        ['Exact 验证年龄', exact.validation_age_seconds == null ? '—' : formatAge(exact.validation_age_seconds)],
+        [tr('apPlace.ev.fdbStatus', 'FDB 状态'), fdb.status || '—'],
+        [tr('apPlace.fact.fdbAge', 'FDB 候选年龄'), fdb.candidate_age_seconds == null ? '—' : formatAge(fdb.candidate_age_seconds)],
+        [tr('apPlace.ev.fdbCount', 'FDB 候选数'), fdb.raw_candidates == null ? '—' : fdb.raw_candidates],
+        [tr('apPlace.ev.exactStatus', 'Exact 状态'), exact.status || '—'],
+        [tr('apPlace.ev.exactAt', 'Exact 验证时间'), formatClock(exact.validated_at)],
+        [tr('apPlace.fact.exactAge', 'Exact 验证年龄'), exact.validation_age_seconds == null ? '—' : formatAge(exact.validation_age_seconds)],
         ['Manual Confirmation', manual.status || '—'],
         ['Direct Neighbor', `${direct.status || '—'}${direct.source ? ` · ${direct.source}` : ''}`],
         ['Online evidence', `${online.status || '—'}${online.source ? ` · ${online.source}` : ''}`],
-        ['Coverage', `${COVERAGE_LABELS[coverage.status] || COVERAGE_LABELS.unknown}`
+        ['Coverage', `${coverageTextFor(coverage.status)}`
           + (Array.isArray(coverage.reasons) && coverage.reasons.length
-            ? ` · ${coverage.reasons.join('；')}` : '')]
+            ? ` · ${coverage.reasons.join(sep)}` : '')]
       ];
       if (Array.isArray(row.warnings) && row.warnings.length) {
-        lines.push(['Warnings', row.warnings.join('；')]);
+        lines.push(['Warnings', row.warnings.join(sep)]);
       }
       const last = row.last_observed && typeof row.last_observed === 'object' ? row.last_observed : null;
       if (last) {
-        lines.push(['历史位置（非当前）', [
+        lines.push([tr('apPlace.ev.lastObserved', '历史位置（非当前）'), [
           last.switch_ip || '—',
           last.switch_port || '—',
           last.vlan == null ? 'VLAN —' : `VLAN ${last.vlan}`,
-          last.evidence_age_seconds == null ? '年龄 —' : `年龄 ${formatAge(last.evidence_age_seconds)}`
+          last.evidence_age_seconds == null
+            ? tr('apPlace.ev.ageUnknown', '年龄 —')
+            : tr('apPlace.ev.age', '年龄 {age}', { age: formatAge(last.evidence_age_seconds) })
         ].join(' · ')]);
       }
       return lines.slice(0, MAX_DETAIL_LINES);
@@ -307,25 +355,25 @@
       return `<article class="ap-placement-row level-${escaped(level)} ${tone}" data-mac="${escaped(normalizeMac(row.ap_mac))}">
   <div class="ap-placement-row-head">
     <div class="ap-placement-identity">
-      <strong>${escaped(row.ap_name || '未命名 AP')}</strong>
+      <strong>${escaped(row.ap_name || tr('apPlace.unnamed', '未命名 AP'))}</strong>
       <span>${escaped(row.ap_ip || '—')}</span>
     </div>
-    <span class="ap-placement-level ${tone}">${escaped(LEVEL_LABELS[level] || level)}</span>
+    <span class="ap-placement-level ${tone}">${escaped(levelLabel(level))}</span>
   </div>
   <dl class="ap-placement-facts">
-    ${fact('交换机', row.switch_ip || '—')}
-    ${fact('端口', row.switch_port || '—')}
+    ${fact(tr('apPlace.fact.switch', '交换机'), row.switch_ip || '—')}
+    ${fact(tr('apPlace.fact.port', '端口'), row.switch_port || '—')}
     ${fact('VLAN', row.vlan == null ? '—' : row.vlan)}
-    ${fact('在线状态', onlineLabel(row))}
-    ${fact('Exact 验证年龄', row.evidence_age_seconds == null ? '—' : formatAge(row.evidence_age_seconds))}
-    ${fact('FDB 候选年龄', row.evidence && row.evidence.fdb
+    ${fact(tr('apPlace.fact.online', '在线状态'), onlineLabel(row))}
+    ${fact(tr('apPlace.fact.exactAge', 'Exact 验证年龄'), row.evidence_age_seconds == null ? '—' : formatAge(row.evidence_age_seconds))}
+    ${fact(tr('apPlace.fact.fdbAge', 'FDB 候选年龄'), row.evidence && row.evidence.fdb
       && row.evidence.fdb.candidate_age_seconds != null
       ? formatAge(row.evidence.fdb.candidate_age_seconds) : '—')}
-    ${fact('采集覆盖', coverageLabel(row))}
-    ${fact('定位原因', reason)}
+    ${fact(tr('apPlace.fact.coverage', '采集覆盖'), coverageLabel(row))}
+    ${fact(tr('apPlace.fact.reason', '定位原因'), reason)}
   </dl>
   <details class="ap-placement-evidence">
-    <summary>证据详情</summary>
+    <summary>${escaped(tr('apPlace.evidenceSummary', '证据详情'))}</summary>
     <dl class="ap-placement-detail">${details}</dl>
   </details>
 </article>`;
@@ -384,7 +432,7 @@
         return haystack.includes(needle);
       });
       if (!filtered.length) {
-        list.innerHTML = '<div class="ap-placement-empty">没有匹配的 AP</div>';
+        list.innerHTML = `<div class="ap-placement-empty">${escaped(tr('apPlace.empty', '没有匹配的 AP'))}</div>`;
         return;
       }
       list.innerHTML = filtered.map(rowHtml).join('');
@@ -396,21 +444,29 @@
       if (!summary) return;
       const counts = payload.counts && typeof payload.counts === 'object' ? payload.counts : {};
       const coverage = payload.coverage && typeof payload.coverage === 'object' ? payload.coverage : {};
-      const coverageText = COVERAGE_LABELS[coverage.status] || COVERAGE_LABELS.unknown;
+      const coverageText = coverageTextFor(coverage.status);
       const warnings = Array.isArray(payload.warnings) ? payload.warnings : [];
+      const metaText = tr(
+        'apPlace.meta',
+        '采集覆盖：{cov}{partial} · 数据时间：{time} · 文件年龄：{age}{warnings}',
+        {
+          cov: coverageText,
+          partial: coverage.status === 'partial' ? tr('apPlace.metaPartial', '（证据不完整）') : '',
+          time: formatClock(payload.generated_at),
+          age: formatAge(payload.file_age_seconds),
+          warnings: warnings.length ? tr('apPlace.metaWarnings', ' · 警告 {n} 条', { n: warnings.length }) : ''
+        }
+      );
       summary.innerHTML = `
         <div class="ap-placement-chips">
-          ${countChip('台 AP', counts.total == null ? 0 : counts.total, '')}
-          ${countChip('已确认直连', counts.confirmed_direct == null ? 0 : counts.confirmed_direct, 'good')}
-          ${countChip('已验证转发出口', counts.observed_attachment == null ? 0 : counts.observed_attachment, 'warn')}
-          ${countChip('多候选/冲突', counts.ambiguous == null ? 0 : counts.ambiguous, 'warn')}
-          ${countChip('暂无可靠定位', counts.unresolved == null ? 0 : counts.unresolved, 'bad')}
-          ${countChip('在线/离线/未知', `${counts.online == null ? 0 : counts.online} / ${counts.offline == null ? 0 : counts.offline} / ${counts.unknown == null ? 0 : counts.unknown}`, '')}
+          ${countChip(tr('apPlace.chip.total', '台 AP'), counts.total == null ? 0 : counts.total, '')}
+          ${countChip(tr('apPlace.level.confirmed-direct', '已确认直连'), counts.confirmed_direct == null ? 0 : counts.confirmed_direct, 'good')}
+          ${countChip(tr('apPlace.level.observed-attachment', '已验证转发出口'), counts.observed_attachment == null ? 0 : counts.observed_attachment, 'warn')}
+          ${countChip(tr('apPlace.chip.ambiguous', '多候选/冲突'), counts.ambiguous == null ? 0 : counts.ambiguous, 'warn')}
+          ${countChip(tr('apPlace.level.unresolved', '暂无可靠定位'), counts.unresolved == null ? 0 : counts.unresolved, 'bad')}
+          ${countChip(tr('apPlace.chip.onlineTriple', '在线/离线/未知'), `${counts.online == null ? 0 : counts.online} / ${counts.offline == null ? 0 : counts.offline} / ${counts.unknown == null ? 0 : counts.unknown}`, '')}
         </div>
-        <p class="ap-placement-meta">采集覆盖：${escaped(coverageText)}${coverage.status === 'partial' ? '（证据不完整）' : ''}
-          · 数据时间：${escaped(formatClock(payload.generated_at))}
-          · 文件年龄：${escaped(formatAge(payload.file_age_seconds))}
-          ${warnings.length ? ` · 警告 ${warnings.length} 条` : ''}</p>`;
+        <p class="ap-placement-meta">${escaped(metaText)}</p>`;
     }
 
     function render(payload, meta) {
@@ -423,20 +479,36 @@
       renderSummary(payload);
       renderRows();
       const warnings = Array.isArray(payload.warnings) ? payload.warnings : [];
-      const parts = [warnings.length
-        ? `数据已降级，存在 ${warnings.length} 条警告。`
-        : `已更新 · ${formatClock(payload.generated_at)}`];
-      if (duplicates) parts.push(`已忽略 ${duplicates} 个重复 AP 身份。`);
-      setStatus(parts.join(' '), warnings.length ? 'warn' : '');
+      setStatus(() => {
+        const parts = [warnings.length
+          ? tr('apPlace.status.degraded', '数据已降级，存在 {n} 条警告。', { n: warnings.length })
+          : tr('apPlace.status.updated', '已更新 · {time}', { time: formatClock(payload.generated_at) })];
+        if (duplicates) parts.push(tr('apPlace.status.duplicates', '已忽略 {n} 个重复 AP 身份。', { n: duplicates }));
+        return parts.join(' ');
+      }, warnings.length ? 'warn' : '');
     }
 
     function failureMessage(error) {
       if (error && (error.status === 401 || error.status === 403)) {
-        return { message: '登录状态已失效，请重新登录后查看 AP 定位。', tone: 'bad', auth: true };
+        return {
+          message: () => tr('apPlace.status.authExpired', '登录状态已失效，请重新登录后查看 AP 定位。'),
+          tone: 'bad',
+          auth: true
+        };
       }
       const code = safeErrorCode(error && error.payload && error.payload.code);
-      if (code) return { message: `AP 定位数据不可用（${code}）。`, tone: 'bad', auth: false };
-      return { message: 'AP 定位请求失败，请稍后重试。', tone: 'bad', auth: false };
+      if (code) {
+        return {
+          message: () => tr('apPlace.status.unavailableCode', 'AP 定位数据不可用（{code}）。', { code }),
+          tone: 'bad',
+          auth: false
+        };
+      }
+      return {
+        message: () => tr('apPlace.status.failed', 'AP 定位请求失败，请稍后重试。'),
+        tone: 'bad',
+        auth: false
+      };
     }
 
     async function refresh() {
@@ -446,7 +518,7 @@
       if (!elements.section) return;
       const requestLifecycle = lifecycle;
       if (lastPayload && displayExpiresAt && now() > displayExpiresAt) {
-        clearContent('数据已过期，正在重新读取…', 'loading');
+        clearContent(() => tr('apPlace.status.staleReload', '数据已过期，正在重新读取…'), 'loading');
       }
       const token = ++sequence;
       inFlight = { lifecycle: requestLifecycle, token };
@@ -465,7 +537,7 @@
           return;
         }
         showSection();
-        if (!lastPayload) setStatus('正在读取 AP 定位…', 'loading');
+        if (!lastPayload) setStatus(() => tr('apPlace.status.loading', '正在读取 AP 定位…'), 'loading');
         const payload = await fetchApPlacement();
         if (!isCurrent()) return;
         const meta = validateSnapshot(payload);
@@ -498,9 +570,9 @@
         return;
       }
       if (lastSuccessAt && now() - lastSuccessAt > staleAfterMs) {
-        clearContent('数据已过期，正在重新读取…', 'loading');
+        clearContent(() => tr('apPlace.status.staleReload', '数据已过期，正在重新读取…'), 'loading');
       } else if (lastPayload && displayExpiresAt && now() > displayExpiresAt) {
-        clearContent('数据已过期，正在重新读取…', 'loading');
+        clearContent(() => tr('apPlace.status.staleReload', '数据已过期，正在重新读取…'), 'loading');
       }
       refresh();
       if (!timer) timer = win.setInterval(refresh, intervalMs);
@@ -526,6 +598,17 @@
           refresh();
         });
       }
+    }
+
+    function redraw() {
+      if (!enabled) return;
+      const elements = getElements();
+      if (!elements.section || elements.section.hidden) return;
+      if (lastPayload) {
+        renderSummary(lastPayload);
+        renderRows();
+      }
+      renderStatus();
     }
 
     function start() {
@@ -566,6 +649,7 @@
       stop,
       refresh,
       clear,
+      redraw,
       hasScheduledRefresh: () => Boolean(timer)
     };
   }

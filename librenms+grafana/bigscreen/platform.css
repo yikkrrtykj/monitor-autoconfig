@@ -43,7 +43,7 @@
 }
 
 .screen.home-mode .topbar {
-  grid-template-columns: 220px minmax(0, 1fr) 220px;
+  grid-template-columns: 220px minmax(0, 1fr) 250px;
   padding: 0 8px;
   color: var(--linear-ink);
 }
@@ -3400,6 +3400,19 @@ a.seat-slot:hover {
     font-size: 13px;
     line-height: 1.4;
     white-space: normal;
+  }
+
+  .topbar-right {
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    width: 100%;
+  }
+
+  .lang-switch-btn {
+    padding: 5px 10px;
+    min-height: 26px;
+    font-size: 12px;
   }
 
   .clock {
