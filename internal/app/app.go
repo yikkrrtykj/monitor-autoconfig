@@ -131,7 +131,17 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 				closeAll()
 				return nil, err
 			}
+			var targetDir *infra.TargetDir
+			if cfg.InfraAPTargetDir != "" {
+				d, err := infra.OpenTargetDir(cfg.InfraAPTargetDir)
+				if err != nil {
+					closeAll()
+					return nil, err
+				}
+				targetDir = &d
+			}
 			a.Infra = infra.NewRuntime(infra.Options{Reader: infraClient, Store: infra.InventoryStore{Store: store},
+				Attributor: infra.StoreAttributor{Store: store}, TargetDir: targetDir,
 				Interval: cfg.InfraRefreshInterval.D(), Logger: logger})
 		}
 	}

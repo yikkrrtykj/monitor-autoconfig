@@ -22,7 +22,8 @@ func dline(target string, ifIndex int, name, wanIP, gw string) DiscoveredLine {
 }
 
 func discover(inv Inventory, target string, at time.Time, complete bool, ports map[int]string, device string, lines ...DiscoveredLine) Inventory {
-	return ApplyDiscovery(inv, Discovery{Target: target, At: at, Complete: complete, Lines: lines, Ports: ports, DeviceID: device})
+	out, _ := ApplyDiscovery(inv, Discovery{Target: target, At: at, Complete: complete, Lines: lines, Ports: ports, DeviceID: device, Confirmed: true})
+	return out
 }
 
 func byID(inv Inventory) map[string]Line {
@@ -59,6 +60,9 @@ func TestInventoryHADedupAndCounting(t *testing.T) {
 	}
 }
 
+// B2-R03: a WAN IP shared by two logical lines without cluster or line
+// evidence is ambiguous: neither is counted, no first-wins hides an exit,
+// and the WAN total is not complete.
 func TestInventoryDuplicateWANIPOnTwoLogicalTargets(t *testing.T) {
 	cfg := baseConfig()
 	cfg.Firewall = nil
@@ -69,17 +73,14 @@ func TestInventoryDuplicateWANIPOnTwoLogicalTargets(t *testing.T) {
 	if n := len(inv.Lines); n != 2 {
 		t.Fatalf("lines %d", n)
 	}
-	dups := 0
 	for _, l := range inv.Lines {
-		if l.DuplicateOf != "" {
-			dups++
-			if l.Counted() {
-				t.Fatal("duplicate counted")
-			}
+		if !l.Ambiguous || l.Counted() || l.DuplicateOf != "" {
+			t.Fatalf("shared WAN IP not ambiguous: %+v", l)
 		}
 	}
-	if dups != 1 {
-		t.Fatalf("duplicates %d", dups)
+	tot := wanTotal([]WANLine{{Line: inv.Lines[0]}, {Line: inv.Lines[1]}}, end)
+	if tot.Complete || tot.Ambiguous != 2 || tot.InBPS != nil {
+		t.Fatalf("total: %+v", tot)
 	}
 }
 
@@ -122,7 +123,7 @@ func TestInventoryFrozenIdentityGenerations(t *testing.T) {
 func TestInventoryPartialTimeoutAndStaleDiscovery(t *testing.T) {
 	cfg := baseConfig()
 	// First failure: no inventory, error status, no invented success.
-	inv := ApplyDiscovery(Inventory{}, Discovery{Target: "192.0.2.1", At: t0, Error: "timeout"})
+	inv, _ := ApplyDiscovery(Inventory{}, Discovery{Target: "192.0.2.1", At: t0.Add(-time.Minute), Error: "timeout"})
 	inv = Reconcile(cfg, inv, t0)
 	if len(inv.Lines) != 0 || inv.Discovery[0].Status != "error" || inv.Discovery[0].LastSuccess != "" {
 		t.Fatalf("first failure: %+v", inv)
@@ -195,5 +196,80 @@ func TestCapacityResolution(t *testing.T) {
 		if got.State != c.state || !samePtr(got.DownBps, c.down) || !samePtr(got.UpBps, c.up) {
 			t.Errorf("%s: %+v", c.name, got)
 		}
+	}
+}
+
+// B2-R03: generations follow every trusted binding change, including
+// gaining and losing it.
+func TestInventoryGenerationOnBindingGainedAndLost(t *testing.T) {
+	cfg := baseConfig()
+	l := dline("192.0.2.1", 7, "电信", "100.64.1.2", "100.64.1.1")
+	inv := Reconcile(cfg, discover(Inventory{}, "192.0.2.1", t0, true, nil, "", l), t0)
+	if got := byID(inv)["wan:192.0.2.1#7"]; got.Generation != 1 || got.DeviceID != "" {
+		t.Fatalf("none: %+v", got)
+	}
+	t1 := t0.Add(time.Minute)
+	inv = Reconcile(cfg, discover(inv, "192.0.2.1", t1, true, map[int]string{7: "port-1"}, "dev-1", l), t1)
+	if got := byID(inv)["wan:192.0.2.1#7"]; got.Generation != 2 || got.DeviceID != "dev-1" || inv.History[0].StateReason != "binding_gained" {
+		t.Fatalf("gained: %+v %+v", got, inv.History)
+	}
+	t2 := t0.Add(2 * time.Minute)
+	inv = Reconcile(cfg, discover(inv, "192.0.2.1", t2, true, nil, "", l), t2)
+	got := byID(inv)["wan:192.0.2.1#7"]
+	if got.Generation != 3 || got.DeviceID != "" || got.PortID != "" || inv.History[0].StateReason != "binding_lost" {
+		t.Fatalf("lost: %+v %+v", got, inv.History)
+	}
+	for _, c := range got.Conflicts {
+		if c == "port_binding_unconfirmed" {
+			t.Fatal("a lost binding is kept silently")
+		}
+	}
+	// Manual fixed lines take their device / port from the trusted binding.
+	cfg.ISP.Lines = []ISPLineFile{{Name: "fixed", MetricTarget: "192.0.2.9", MetricIfIndex: 3}}
+	t3 := t0.Add(3 * time.Minute)
+	inv = ReconcileWith(cfg, inv, map[string]Seg{"wan:192.0.2.9#3": seg("dev-9", "port-9", 3)}, t3)
+	if m := byID(inv)["wan:192.0.2.9#3"]; m.DeviceID != "dev-9" || m.PortID != "port-9" || m.Generation != 1 {
+		t.Fatalf("manual bound: %+v", m)
+	}
+	t4 := t0.Add(4 * time.Minute)
+	inv = ReconcileWith(cfg, inv, map[string]Seg{"wan:192.0.2.9#3": seg("dev-10", "port-10", 3)}, t4)
+	if m := byID(inv)["wan:192.0.2.9#3"]; m.DeviceID != "dev-10" || m.Generation != 2 {
+		t.Fatalf("manual replaced: %+v", m)
+	}
+}
+
+// B2-R03: an isolated / late / failed identity never yields trusted WAN
+// lines; watermarks never move backwards.
+func TestDiscoveryUnconfirmedAndWatermarks(t *testing.T) {
+	cfg := baseConfig()
+	l := dline("192.0.2.1", 1, "电信", "100.64.1.2", "100.64.1.1")
+	inv, ok := ApplyDiscovery(Inventory{}, Discovery{Target: "192.0.2.1", At: t0, Complete: true, Lines: []DiscoveredLine{l}, Reason: "identity_isolated"})
+	inv = Reconcile(cfg, inv, t0)
+	if !ok || len(inv.Lines) != 0 || inv.Discovery[0].Status != "unconfirmed" || len(inv.Discovery[0].Unconfirmed) != 1 ||
+		inv.Discovery[0].UnconfirmedReason != "identity_isolated" || inv.Discovery[0].LastSuccess != "" {
+		t.Fatalf("isolated first discovery trusted: %+v", inv)
+	}
+	// First accepted identity: the lines become trusted with the device.
+	t1 := t0.Add(time.Minute)
+	inv, _ = ApplyDiscovery(inv, Discovery{Target: "192.0.2.1", At: t1, Complete: true, Lines: []DiscoveredLine{l}, DeviceID: "dev-1",
+		Ports: map[int]string{1: "port-1"}, Confirmed: true})
+	inv = Reconcile(cfg, inv, t1)
+	if got := byID(inv)["wan:192.0.2.1#1"]; got.DeviceID != "dev-1" || got.PortID != "port-1" || !got.Counted() || inv.Discovery[0].Unconfirmed != nil {
+		t.Fatalf("accepted: %+v %+v", got, inv.Discovery[0])
+	}
+	// A later unconfirmed run keeps the trusted lines, marks them stale.
+	t2 := t0.Add(2 * time.Minute)
+	inv, _ = ApplyDiscovery(inv, Discovery{Target: "192.0.2.1", At: t2, Complete: true, Lines: []DiscoveredLine{l}, Reason: "identity_late"})
+	inv = Reconcile(cfg, inv, t2)
+	if got := byID(inv)["wan:192.0.2.1#1"]; got.DeviceID != "dev-1" || got.State != LineStale || inv.Discovery[0].LastSuccess != stamp(t1) {
+		t.Fatalf("late run replaced trusted lines: %+v %+v", got, inv.Discovery[0])
+	}
+	// R03-b: 10:05 then 10:00: the older report is rejected and counted.
+	t5 := t0.Add(5 * time.Minute)
+	inv, _ = ApplyDiscovery(inv, Discovery{Target: "192.0.2.1", At: t5, Complete: true, Lines: []DiscoveredLine{l}, DeviceID: "dev-1", Confirmed: true})
+	inv, ok = ApplyDiscovery(inv, Discovery{Target: "192.0.2.1", At: t0, Complete: true, Lines: []DiscoveredLine{l}, DeviceID: "dev-1", Confirmed: true})
+	td := inv.Discovery[0]
+	if ok || td.LastAttempt != stamp(t5) || td.LastSuccess != stamp(t5) || td.Rejected != 1 {
+		t.Fatalf("watermark moved back: %+v", td)
 	}
 }

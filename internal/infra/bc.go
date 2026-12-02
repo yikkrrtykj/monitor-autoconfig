@@ -145,7 +145,14 @@ func matchesName(s Series, names []string) bool {
 }
 
 // ComputeBC computes one domain from the series of BCQueries.
-func ComputeBC(domain string, items []bcItem, series []Series, fetchErr string, interval time.Duration, end, now time.Time) BCResult {
+//
+// The interface behind a card is the one the B0 binding history names
+// (port_names -> stable port -> port_index_map ifIndex windows of one
+// boot epoch, on the verified device holding the target address): a
+// sample is used only when it comes from the ifIndex its segment maps at
+// that time. An interface renumbered or reused is split at the segment
+// boundary, never stitched; a name no trusted port carries yields no data.
+func ComputeBC(domain string, items []bcItem, series []Series, fetchErr string, bind Bindings, interval time.Duration, end, now time.Time) BCResult {
 	j := bcJobs[domain]
 	res := BCResult{State: "ready", MaxAgeSecs: int(j.maxAge / time.Second), Items: []BCItem{}, Error: fetchErr}
 	if len(items) == 0 {
@@ -179,8 +186,28 @@ func ComputeBC(domain string, items []bcItem, series []Series, fetchErr string, 
 			res.Items = append(res.Items, card)
 			continue
 		}
+		b := bind.Get(it.ID)
+		fail := func(reason string) {
+			card.Reason = reason
+			card.RX, card.TX = emptyDirection(Direction{}, reason, end), emptyDirection(Direction{}, reason, end)
+			res.Items = append(res.Items, card)
+		}
+		if !bind.Active {
+			fail("workspace_inactive")
+			continue
+		}
+		if b.State != BindingBound {
+			fail("binding_" + b.State)
+			continue
+		}
+		seg, ok := b.SegmentAt(end)
+		if !ok {
+			fail("binding_not_current")
+			continue
+		}
+		card.DeviceID, card.PortID, card.IfIndex = seg.DeviceID, seg.PortID, seg.IfIndex
 		var up []Series
-		var ports []Series
+		ports := map[string][]Series{} // metric|ifIndex -> series
 		for _, s := range series {
 			if s.Labels["job"] != j.job || s.Labels[j.label] != it.Target {
 				continue
@@ -188,43 +215,41 @@ func ComputeBC(domain string, items []bcItem, series []Series, fetchErr string, 
 			if s.Labels["__name__"] == "up" {
 				up = append(up, s)
 			} else if matchesName(s, it.Names) {
-				ports = append(ports, s)
+				k := s.Labels["__name__"] + "|" + s.Labels["ifIndex"]
+				ports[k] = append(ports[k], s)
 			}
 		}
-		ifIndex, reason := chooseIfIndex(ports, j.maxAge, now)
-		if ifIndex == "" || len(up) != 1 {
-			if reason == "" {
-				reason = "scrape_status_missing_or_duplicate"
-			}
-			card.Reason = reason
-			card.RX, card.TX = emptyDirection(Direction{}, reason, end), emptyDirection(Direction{}, reason, end)
-			res.Items = append(res.Items, card)
+		if len(up) != 1 {
+			fail("scrape_status_missing_or_duplicate")
 			continue
 		}
-		card.IfIndex, _ = strconv.Atoi(ifIndex)
-		if reason != "" {
-			card.Reason = reason
+		indexes := map[int]bool{}
+		for _, sg := range b.Segments {
+			indexes[sg.IfIndex] = true
 		}
-		field := func(metric string) ([]Sample, bool) {
-			var found []Series
-			for _, s := range ports {
-				if s.Labels["ifIndex"] == ifIndex && s.Labels["__name__"] == metric {
-					found = append(found, s)
+		// merged returns the samples of metric taken, at each time, from
+		// the ifIndex the binding maps then.
+		duplicate := false
+		merged := func(metric string) []Sample {
+			var out []Sample
+			for idx := range indexes {
+				found := ports[metric+"|"+strconv.Itoa(idx)]
+				if len(found) > 1 {
+					duplicate = true
+					return nil
+				}
+				for _, x := range samplesOf(found) {
+					if sg, ok := b.SegmentAt(x.At); ok && sg.IfIndex == idx {
+						out = append(out, x)
+					}
 				}
 			}
-			if len(found) > 1 {
-				return nil, false
-			}
-			return samplesOf(found), true
+			sort.Slice(out, func(i, j int) bool { return out[i].At.Before(out[j].At) })
+			return out
 		}
-		in, ok1 := field("ifHCInOctets")
-		out, ok2 := field("ifHCOutOctets")
-		oper, ok3 := field("ifOperStatus")
-		disc, ok4 := field("ifCounterDiscontinuityTime")
-		if !ok1 || !ok2 || !ok3 || !ok4 {
-			card.Reason = "duplicate_series"
-			card.RX, card.TX = emptyDirection(Direction{}, card.Reason, end), emptyDirection(Direction{}, card.Reason, end)
-			res.Items = append(res.Items, card)
+		in, out, oper, disc := merged("ifHCInOctets"), merged("ifHCOutOctets"), merged("ifOperStatus"), merged("ifCounterDiscontinuityTime")
+		if duplicate {
+			fail("duplicate_series")
 			continue
 		}
 		upS := up[0].Samples
@@ -234,15 +259,25 @@ func ComputeBC(domain string, items []bcItem, series []Series, fetchErr string, 
 			return ok && ok2 && o == 1 && u == 1
 		}
 		requireDisc := domain == DomainBusinessVLAN || len(disc) > 0
-		var epoch Epoch
-		if requireDisc {
-			epoch = func(at time.Time) (string, bool) {
-				v, ok := valueAt(disc, at)
-				return strconv.FormatFloat(v, 'f', -1, 64), ok
+		ev := Evidence{Active: active}
+		ev.Segment = func(at time.Time) (string, bool) {
+			sg, ok := b.SegmentAt(at)
+			if !ok {
+				return "", false
 			}
+			if !requireDisc {
+				return sg.Key(), true
+			}
+			v, ok := valueAt(disc, at)
+			return sg.Key() + "|d" + strconv.FormatFloat(v, 'f', -1, 64), ok
 		}
-		card.RX = ComputeDirection(in, active, epoch, rules, end, now)
-		card.TX = ComputeDirection(out, active, epoch, rules, end, now)
+		ev.Confirmed = func(at time.Time) bool {
+			_, ok := valueAt(disc, at)
+			u, ok2 := valueAt(upS, at)
+			return ok && ok2 && u == 1
+		}
+		card.RX = ComputeDirection(in, ev, rules, end, now)
+		card.TX = ComputeDirection(out, ev, rules, end, now)
 		switch {
 		case card.RX.Validity == "valid" && card.TX.Validity == "valid":
 			card.TrafficValidity = "valid"
@@ -254,8 +289,8 @@ func ComputeBC(domain string, items []bcItem, series []Series, fetchErr string, 
 		case card.RX.Validity == "stale" || card.TX.Validity == "stale":
 			card.TrafficValidity = "stale"
 		}
-		// Interface status: the newest oper sample whose scrape was up,
-		// within the max age.
+		// Interface status: the newest attributed oper sample whose scrape
+		// was up, within the max age.
 		if last, ok := latest(oper); ok {
 			u, okU := valueAt(upS, last.At)
 			if okU && u == 1 && now.Sub(last.At) <= j.maxAge && !last.At.After(now) {
@@ -281,53 +316,4 @@ func minDur(a, b time.Duration) time.Duration {
 		return a
 	}
 	return b
-}
-
-// chooseIfIndex returns the single ifIndex behind the interface name. Two
-// ifIndexes that were both live within the max age are ambiguous (two
-// interfaces with one name): Unknown, as in V1. When one series ended
-// before the other started, the ifIndex changed (reboot renumbering or
-// reuse): only the newest is used and the trend starts with it (V1
-// reported Unknown for the whole window; labelled difference).
-func chooseIfIndex(ports []Series, maxAge time.Duration, now time.Time) (string, string) {
-	type span struct {
-		first, last time.Time
-	}
-	spans := map[string]*span{}
-	for _, s := range ports {
-		idx := s.Labels["ifIndex"]
-		n, err := strconv.Atoi(idx)
-		if err != nil || n <= 0 || n > 1<<31-1 || strconv.Itoa(n) != idx || len(s.Samples) == 0 {
-			return "", "invalid_ifindex"
-		}
-		sp := spans[idx]
-		if sp == nil {
-			sp = &span{first: s.Samples[0].At, last: s.Samples[len(s.Samples)-1].At}
-			spans[idx] = sp
-		}
-		if s.Samples[0].At.Before(sp.first) {
-			sp.first = s.Samples[0].At
-		}
-		if l := s.Samples[len(s.Samples)-1].At; l.After(sp.last) {
-			sp.last = l
-		}
-	}
-	if len(spans) == 0 {
-		return "", "interface_not_found"
-	}
-	keys := make([]string, 0, len(spans))
-	for k := range spans {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool { return spans[keys[i]].last.Before(spans[keys[j]].last) })
-	if len(keys) == 1 {
-		return keys[0], ""
-	}
-	newest := spans[keys[len(keys)-1]]
-	for _, k := range keys[:len(keys)-1] {
-		if !spans[k].last.Before(newest.first) {
-			return "", "interface_name_ambiguous"
-		}
-	}
-	return keys[len(keys)-1], "ifindex_changed"
 }

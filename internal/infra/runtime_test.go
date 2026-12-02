@@ -137,14 +137,16 @@ func runtimeConfig() Config {
 	cfg.WorkspaceID = "ws"
 	cfg.FirewallScrapeInterval, cfg.SwitchIfmibInterval = 10*time.Second, 30*time.Second
 	cfg.Tunnels = []Tunnel{{ID: "ob-1", TunnelFile: TunnelFile{Name: "OB", Target: "192.0.2.1", Interface: "tunnel1"}}}
-	cfg.Gateways = []Gateway{{ID: "icmp:core", Job: "infra-core-ping", Key: true, GatewayFile: GatewayFile{Name: "core", Kind: "core", Address: "192.0.2.50"}}}
+	cfg.Gateways = []Gateway{{ID: "icmp:core", Job: "infra-core-ping", Key: true, GatewayFile: GatewayFile{Name: "core", Kind: "core", Address: "192.0.2.50"}},
+		{ID: "icmp:vip", Job: "infra-fw-ping", Key: true, GatewayFile: GatewayFile{Name: "vip", Kind: "firewall_vip", Address: "192.0.2.1"}}}
+	cfg.ICMP = ICMPConfig{Quality: v1Quality}
 	return cfg
 }
 
 // wanReport: one public address on a WAN-named interface with a default
 // route through it (V1 route_ifindex_wan_filter).
 func wanReport(target string, at time.Time) WANReport {
-	return WANReport{Target: target, At: at, Complete: true,
+	return WANReport{Target: target, At: at, Complete: true, Confirmed: true, DeviceID: "dev:" + target,
 		Interfaces: []snmp.IfRow{{IfIndex: 1, Name: "wan1-telecom", Type: 6}},
 		Evidence: snmp.WANEvidence{Addresses: []snmp.IPAddrRow{{Address: "203.0.113.2", IfIndex: 1, Mask: "255.255.255.252"}},
 			Routes:         []snmp.DefaultRoute{{NextHop: "203.0.113.1", IfIndex: 1, Table: "cidr"}},
@@ -162,7 +164,9 @@ func fixtureSeries() []Series {
 	}
 	s = append(s, port(DomainRemoteOB, "192.0.2.1", "tunnel1", "12", 8, from, end)...)
 	s = append(s, icmp("infra-core-ping", "192.0.2.50", end.Add(-2*time.Minute), end, 2*time.Second, always(1), nil, 3)...)
-	s = append(s, icmp("infra-isp-ping", "203.0.113.1", end.Add(-2*time.Minute), end, 2*time.Second, always(1), nil, 3)...)
+	s = append(s, icmp("infra-fw-ping", "192.0.2.1", end.Add(-2*time.Minute), end, 2*time.Second, always(1), nil, 3)...)
+	s = append(s, icmp("infra-isp-ping", "203.0.113.1", end.Add(-2*time.Minute), end, time.Second, always(1), nil, 3)...)
+	s = append(s, evidenceSeries("192.0.2.1", 1, from, end, end.Add(-time.Hour))...)
 	return s
 }
 
@@ -170,7 +174,7 @@ func TestRuntimeRefreshPublishAndReadsDoNoIO(t *testing.T) {
 	rd := &fakeReader{series: fixtureSeries()}
 	st := &memStore{inv: map[string]Inventory{}}
 	clock := end
-	rt := NewRuntime(Options{Reader: rd, Store: st, Now: func() time.Time { return clock }})
+	rt := NewRuntime(Options{Reader: rd, Store: st, Attributor: &autoAttributor{ifIndex: map[string]int{"ob-1": 12}}, Now: func() time.Time { return clock }})
 	rt.Apply(Plan{Workspaces: []Config{runtimeConfig()}})
 	if _, ok := rt.Get("ws", true); ok {
 		t.Fatal("published before any refresh")
@@ -212,8 +216,9 @@ func TestRuntimeRefreshPublishAndReadsDoNoIO(t *testing.T) {
 	}
 	// Age: stale after StaleAfter, last known state kept.
 	clock = end.Add(5 * time.Minute)
-	if v, _ := rt.Get("ws", true); v.Freshness != "stale" || v.State != Stale || v.LastKnownState != Healthy {
-		t.Fatalf("stale view %+v", v)
+	if v, _ := rt.Get("ws", true); v.Freshness != "stale" || v.State != Unknown || v.AllGood || v.Confidence != ConfidenceNone ||
+		v.LastKnownState != Healthy || len(v.ExpiredDomains) == 0 {
+		t.Fatalf("stale view %s %v %s %s %v", v.State, v.AllGood, v.Confidence, v.LastKnownState, v.ExpiredDomains)
 	}
 	// Removal: never served again.
 	rt.Apply(Plan{})
@@ -225,7 +230,7 @@ func TestRuntimeRefreshPublishAndReadsDoNoIO(t *testing.T) {
 func TestRuntimeDomainIsolationAndStoreFailures(t *testing.T) {
 	rd := &fakeReader{series: fixtureSeries(), fail: map[string]error{HAJob: &prom.QueryError{Kind: "timeout"}}}
 	st := &memStore{inv: map[string]Inventory{}}
-	rt := NewRuntime(Options{Reader: rd, Store: st, Now: func() time.Time { return end }})
+	rt := NewRuntime(Options{Reader: rd, Store: st, Attributor: &autoAttributor{ifIndex: map[string]int{"ob-1": 12}}, Now: func() time.Time { return end }})
 	rt.Apply(Plan{Workspaces: []Config{runtimeConfig()}})
 	rt.SubmitWAN("ws", wanReport("192.0.2.1", end.Add(-time.Minute)))
 	if err := rt.Refresh(context.Background(), "ws"); err != nil {
@@ -241,7 +246,7 @@ func TestRuntimeDomainIsolationAndStoreFailures(t *testing.T) {
 	}
 	// Load failure: nothing published from an empty inventory, reports kept.
 	st2 := &memStore{inv: map[string]Inventory{}, load: errors.New("disk")}
-	rt2 := NewRuntime(Options{Reader: rd, Store: st2, Now: func() time.Time { return end }})
+	rt2 := NewRuntime(Options{Reader: rd, Store: st2, Attributor: &autoAttributor{ifIndex: map[string]int{"ob-1": 12}}, Now: func() time.Time { return end }})
 	rt2.Apply(Plan{Workspaces: []Config{runtimeConfig()}})
 	rt2.SubmitWAN("ws", wanReport("192.0.2.1", end.Add(-time.Minute)))
 	if err := rt2.Refresh(context.Background(), "ws"); err == nil {

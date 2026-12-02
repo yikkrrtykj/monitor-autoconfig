@@ -132,9 +132,15 @@ type Config struct {
 	// B2 infrastructure monitoring (COLLECTION-CONTRACT "B2 基础设施").
 	// Off unless enabled; needs prometheus_url. The file lists ISP, HA,
 	// tunnel, VLAN, gateway, resource and wireless configuration.
-	InfraEnabled         bool     `json:"infra_enabled"`
-	InfraFile            string   `json:"infra_file"`
+	InfraEnabled bool   `json:"infra_enabled"`
+	InfraFile    string `json:"infra_file"`
+	// InfraRefreshInterval is the scheduler tick; each domain refreshes at
+	// its own cadence (gateway ICMP 5 s, WAN / tunnels 10 s, others 30 s).
 	InfraRefreshInterval Duration `json:"infra_refresh_interval"`
+	// InfraAPTargetDir is the controlled directory of the per-Workspace AP
+	// target files (empty: AP targets are never written). It must not
+	// overlap the V1 topology target directory.
+	InfraAPTargetDir string `json:"infra_ap_target_dir"`
 }
 
 // Default returns the defaults used for any field the file omits.
@@ -187,7 +193,7 @@ func Default() Config {
 		CollectionQueueLimit:     4096,
 		CollectionReloadInterval: Duration(time.Minute),
 
-		InfraRefreshInterval: Duration(30 * time.Second),
+		InfraRefreshInterval: Duration(5 * time.Second),
 	}
 }
 
@@ -344,8 +350,11 @@ func (c Config) Validate() error {
 	if c.InfraEnabled && (c.InfraFile == "" || !filepath.IsAbs(c.InfraFile) || c.PrometheusURL == "") {
 		problems = append(problems, "infra_file must be an absolute path and prometheus_url set when infra_enabled is true")
 	}
-	if c.InfraRefreshInterval.D() < 10*time.Second || c.InfraRefreshInterval.D() > 10*time.Minute {
-		problems = append(problems, "infra_refresh_interval must be 10s..10m")
+	if c.InfraRefreshInterval.D() < time.Second || c.InfraRefreshInterval.D() > 30*time.Second {
+		problems = append(problems, "infra_refresh_interval must be 1s..30s")
+	}
+	if c.InfraAPTargetDir != "" && !filepath.IsAbs(c.InfraAPTargetDir) {
+		problems = append(problems, "infra_ap_target_dir must be an absolute path")
 	}
 	if len(problems) > 0 {
 		return errors.New("invalid config: " + strings.Join(problems, "; "))

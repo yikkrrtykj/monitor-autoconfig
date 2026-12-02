@@ -1,11 +1,10 @@
 package infra
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -27,9 +26,10 @@ const (
 	WirelessJob    = "unifi"
 	APPingJob      = "infra-ap-ping"
 	V1APTargetFile = "/etc/prometheus/targets/topology/ap-ping-targets.json"
+	V1APTargetDir  = "/etc/prometheus/targets/topology"
 	// APTargetMaxStale: after this long without a successful controller
-	// read the held targets are expired (still published, AP summary
-	// Unknown).
+	// read the held targets are expired: the published file is emptied
+	// and the list is never shown as current (B2-R05).
 	APTargetMaxStale = time.Hour
 	// A new set losing at least half of a previous set of at least
 	// MassDropMin targets is held until a second consecutive read confirms
@@ -39,10 +39,19 @@ const (
 	apInfoAge   = 90 * time.Second
 )
 
-// WirelessQueries: the controller identities and scrape status.
-func WirelessQueries() []Query {
+// WirelessQueries: the AP identities of the Workspace's controller and
+// sites, and the controller's scrape status (B2-R05: always scoped to the
+// configured controller instance; never every unifi series).
+func WirelessQueries(w Wireless) []Query {
+	if !w.Enabled || w.Controller == "" || len(w.Sites) == 0 {
+		return nil
+	}
 	var out []Query
-	if sel, err := selector([]string{"unpoller_device_info", "up"}, WirelessJob, [][3]string{inSet("type", []string{"uap", ""}, false)}, apInfoAge); err == nil {
+	if sel, err := selector([]string{"unpoller_device_info"}, WirelessJob, [][3]string{equal("instance", w.Controller),
+		inSet("site_name", w.Sites, false), equal("type", "uap")}, apInfoAge); err == nil {
+		out = append(out, Query{Domain: "wireless", PromQL: sel})
+	}
+	if sel, err := selector([]string{"up"}, WirelessJob, [][3]string{equal("instance", w.Controller)}, apInfoAge); err == nil {
 		out = append(out, Query{Domain: "wireless", PromQL: sel})
 	}
 	return out
@@ -70,19 +79,26 @@ type APTargetSet struct {
 	// Excluded counts identities left out, by reason.
 	Excluded    map[string]int `json:"excluded"`
 	SourceError string         `json:"source_error,omitempty"`
-	// pendingDrop is the size of an unconfirmed large drop.
-	PendingDrop int `json:"pending_drop,omitempty"`
+	// PendingDrop is the digest of an unconfirmed large drop: only the
+	// same target set on the next consecutive successful read confirms
+	// it (a different set, or any failed read in between, does not).
+	PendingDrop string `json:"pending_drop,omitempty"`
 }
 
 // BuildAPTargets derives the next target set from the controller series.
 // A failed read never empties a valid set (V1 published an empty list on
 // failure; labelled difference); duplicates are excluded, never chosen.
-func BuildAPTargets(prev APTargetSet, series []Series, fetchErr string, now time.Time) APTargetSet {
+//
+// Only identities of the configured controller and sites with an address
+// inside the Workspace's AP ranges are trusted; exclude names a reason to
+// leave an address out (held by another Workspace, a gateway target).
+func BuildAPTargets(prev APTargetSet, series []Series, fetchErr string, w Wireless, exclude func(ip string) string, now time.Time) APTargetSet {
 	next := prev
 	next.Excluded = map[string]int{}
 	next.SourceError = ""
 	held := func(reason string) APTargetSet {
 		next.SourceError = reason
+		next.PendingDrop = ""
 		last := parseStamp(prev.LastSuccess)
 		switch {
 		case len(prev.Targets) == 0 && prev.LastSuccess == "":
@@ -97,7 +113,7 @@ func BuildAPTargets(prev APTargetSet, series []Series, fetchErr string, now time
 	if fetchErr != "" {
 		return held(fetchErr)
 	}
-	ups := pick(series, map[string]string{"__name__": "up", "job": WirelessJob})
+	ups := pick(series, map[string]string{"__name__": "up", "job": WirelessJob, "instance": w.Controller})
 	if len(ups) != 1 {
 		return held("controller_scrape_missing")
 	}
@@ -106,7 +122,8 @@ func BuildAPTargets(prev APTargetSet, series []Series, fetchErr string, now time
 	}
 	byMAC := map[string][]APTarget{}
 	for _, s := range series {
-		if s.Labels["__name__"] != "unpoller_device_info" || s.Labels["job"] != WirelessJob || s.Labels["type"] != "uap" {
+		if s.Labels["__name__"] != "unpoller_device_info" || s.Labels["job"] != WirelessJob || s.Labels["type"] != "uap" ||
+			s.Labels["instance"] != w.Controller || !inStrings(w.Sites, s.Labels["site_name"]) {
 			continue
 		}
 		if l, ok := latest(s.Samples); !ok || now.Sub(l.At) > apInfoAge {
@@ -118,6 +135,16 @@ func BuildAPTargets(prev APTargetSet, series []Series, fetchErr string, now time
 		if mac == "" || err != nil || !ip.Is4() || ip.IsUnspecified() || ip.IsLoopback() {
 			next.Excluded["invalid_identity"]++
 			continue
+		}
+		if !inRanges(w.APRanges, ip) {
+			next.Excluded["outside_ap_ranges"]++
+			continue
+		}
+		if exclude != nil {
+			if why := exclude(ip.String()); why != "" {
+				next.Excluded[why]++
+				continue
+			}
 		}
 		byMAC[mac] = append(byMAC[mac], APTarget{MAC: mac, IP: ip.String(), Name: s.Labels["name"], Site: s.Labels["site_name"]})
 	}
@@ -151,13 +178,13 @@ func BuildAPTargets(prev APTargetSet, series []Series, fetchErr string, now time
 	if targets == nil {
 		targets = []APTarget{}
 	}
-	if n := len(prev.Targets); n >= MassDropMin && len(targets)*2 <= n && prev.PendingDrop != len(targets)+1 {
-		// First sight of a large drop: hold the previous set.
-		next.State, next.PendingDrop = "held_mass_drop", len(targets)+1
+	if n := len(prev.Targets); n >= MassDropMin && len(targets)*2 <= n && prev.PendingDrop != digest(targets) {
+		// First sight of this large drop: hold the previous set.
+		next.State, next.PendingDrop = "held_mass_drop", digest(targets)
 		next.SourceError = ""
 		return next
 	}
-	next.PendingDrop = 0
+	next.PendingDrop = ""
 	next.LastSuccess = stamp(now)
 	next.State = "current"
 	if len(targets) == 0 {
@@ -171,6 +198,24 @@ func BuildAPTargets(prev APTargetSet, series []Series, fetchErr string, now time
 		next.Targets = []APTarget{}
 	}
 	return next
+}
+
+func inRanges(rs []netip.Prefix, ip netip.Addr) bool {
+	for _, r := range rs {
+		if r.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// digest identifies a target set (sorted MAC / IP pairs).
+func digest(ts []APTarget) string {
+	h := sha256.New()
+	for _, t := range ts {
+		h.Write([]byte(t.MAC + "|" + t.IP + "\n"))
+	}
+	return hex.EncodeToString(h.Sum(nil))[:32]
 }
 
 func normalizeMAC(s string) string {
@@ -225,46 +270,6 @@ func FileSD(set APTargetSet) ([]byte, error) {
 	return json.Marshal(groups)
 }
 
-// PublishAPTargets atomically replaces path with the set (temporary file
-// in the same directory, fsync, rename, directory fsync). A failed write
-// leaves the previous file untouched.
-func PublishAPTargets(path string, set APTargetSet) error {
-	body, err := FileSD(set)
-	if err != nil {
-		return err
-	}
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".ap-targets-*.tmp")
-	if err != nil {
-		return fmt.Errorf("ap targets: create: %w", err)
-	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	if _, err := f.Write(body); err != nil {
-		f.Close()
-		return fmt.Errorf("ap targets: write: %w", err)
-	}
-	if err := f.Chmod(0o644); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return fmt.Errorf("ap targets: sync: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("ap targets: rename: %w", err)
-	}
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		d.Close()
-	}
-	return nil
-}
-
 // WirelessSummary is the wireless domain of a snapshot.
 type WirelessSummary struct {
 	State      string `json:"state"` // ready, unconfigured, error
@@ -305,11 +310,16 @@ func ComputeWireless(enabled bool, set APTargetSet, series []Series, fetchErr st
 	if fetchErr != "" {
 		w.State = "error"
 	} else if ups := pick(series, map[string]string{"__name__": "up", "job": WirelessJob}); len(ups) == 1 {
+		// (the request is scoped to the configured controller instance)
 		if u, ok := latest(ups[0].Samples); ok && now.Sub(u.At) <= apInfoAge {
 			w.Controller.Scrape = map[bool]string{true: "up", false: "down"}[u.V == 1]
 		}
 	}
 	w.Controller.APsReported = len(set.Targets)
+	if set.State == "expired" || set.State == "retired" {
+		// An expired or retired list is never current state.
+		w.Controller.APsReported = 0
+	}
 	w.Targets = set
 	for _, r := range icmp {
 		w.ICMP.Total++
@@ -332,8 +342,12 @@ func ComputeWireless(enabled bool, set APTargetSet, series []Series, fetchErr st
 }
 
 // APGatewayTargets turns the published AP targets into ICMP targets of the
-// V1 infra-ap-ping job (never key infrastructure targets).
+// V1 infra-ap-ping job (never key infrastructure targets). An expired or
+// retired list has none.
 func APGatewayTargets(set APTargetSet) []GatewayTarget {
+	if set.State == "expired" || set.State == "retired" {
+		return []GatewayTarget{}
+	}
 	out := make([]GatewayTarget, 0, len(set.Targets))
 	for _, t := range set.Targets {
 		out = append(out, GatewayTarget{ID: "ap:" + t.MAC, Name: t.Name, Kind: "ap", Address: t.IP, Job: APPingJob, Origin: "ap_targets"})

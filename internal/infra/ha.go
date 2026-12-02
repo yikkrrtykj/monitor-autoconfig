@@ -150,6 +150,9 @@ func evaluate(res *HAResult, previousActive string) {
 	}
 	masters, backups := roles["master"], roles["backup"]
 	if res.VIPReach.State == "down" {
+		// The VIP (the business path through the cluster) does not answer:
+		// a separate fact that roles never mask (B2-R04).
+		res.Notes = append(res.Notes, "vip_unreachable")
 		up := 0
 		for _, u := range res.Units {
 			if u.Reachability.State == "up" {

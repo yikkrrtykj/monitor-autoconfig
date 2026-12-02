@@ -7,26 +7,76 @@ import (
 )
 
 // Gateway ICMP (B1 icmp_* templates, V1 Blackbox jobs with module icmp,
-// address in target_ip). Over a 60 s window ending at the refresh:
-//   - a valid sample is a probe_success sample whose scrape (up) at the
-//     same timestamp was 1; a failed scrape is not a failed probe and
-//     never counts as loss;
-//   - loss = failed probes / valid samples (nil below MinValidSamples);
-//   - RTT = probe_icmp_duration_seconds{phase="rtt"} of successful
-//     probes: last, mean and population standard deviation;
-//   - state: up (newest valid probe succeeded), lossy (newest failed,
-//     fewer than DownConsecutive in a row), down (DownConsecutive or
-//     more newest probes failed), stale (newest valid sample older than
-//     GatewayFreshAge), unknown (no valid sample).
+// address in target_ip), following the frozen V1 ping contract
+// (bigscreen/ping/model.js, #104) with stricter evidence rules:
+//
+// Reachability comes from the newest scrape only. It is fresh when its
+// age is at most max(10 s, 3 x the job interval). A newest scrape that
+// failed (up != 1) is an exporter / scrape failure, not an ICMP failure:
+// Unknown (scrape_failed), never masked by older successful scrapes. A
+// newest probe_success of 0 at that scrape is Down; 1 is Up.
+//
+// Quality is a separate fact over the loss window (60 s; 300 s for AP
+// targets) of valid probes (probe_success with up == 1 at the same
+// timestamp): loss needs coverage (valid x interval / window) of at least
+// 0.8; the newest RTT must be a finite value > 0 at the newest probe;
+// mean and standard deviation need at least 30 such RTTs (N/A below).
+// Degraded when loss >= loss_pct or the newest RTT >= rtt_ms (the
+// configured thresholds, V1 BIGSCREEN_PING_QUALITY_LOSS_PCT / _RTT_MS);
+// Good only when both are known and below; otherwise Unknown. Thresholds
+// are never invented: without them quality is Unknown
+// (thresholds_unconfigured). Insufficient samples never prove health
+// (V1 treated an unknown loss as not degraded; labelled difference).
+//
+// ConsecutiveFailures counts the newest failed probes back to the first
+// success or hole (a gap larger than 1.5 intervals or a failed scrape):
+// failures are never counted across unknown holes.
 //
 // An ISP gateway that answers does not prove the public route works.
 const (
 	GatewayWindow    = 60 * time.Second
-	GatewayFreshAge  = 15 * time.Second
-	MinValidSamples  = 3
-	DownConsecutive  = 3
+	APWindow         = 300 * time.Second
+	MinCoverage      = 0.8
+	MinRTTSamples    = 30
 	gatewayChunkSize = 200
 )
+
+// ICMPQuality are the configured quality thresholds; nil: not configured.
+type ICMPQuality struct {
+	LossPct *float64
+	RTTMs   *float64
+}
+
+// jobInterval is the V1 scrape interval of an ICMP job
+// (prometheus-gen-config.sh: ISP 1 s, AP 5 s, every other 2 s), unless
+// configured.
+func jobInterval(job string, configured map[string]time.Duration) time.Duration {
+	if d, ok := configured[job]; ok && d > 0 {
+		return d
+	}
+	switch job {
+	case "infra-isp-ping":
+		return time.Second
+	case APPingJob:
+		return 5 * time.Second
+	}
+	return 2 * time.Second
+}
+
+func lossWindow(job string) time.Duration {
+	if job == APPingJob {
+		return APWindow
+	}
+	return GatewayWindow
+}
+
+// FreshAge is the V1 freshness of the newest scrape of a job.
+func FreshAge(interval time.Duration) time.Duration {
+	if d := 3 * interval; d > 10*time.Second {
+		return d
+	}
+	return 10 * time.Second
+}
 
 var gatewayMetrics = []string{"probe_success", "probe_icmp_duration_seconds", "up"}
 
@@ -41,6 +91,9 @@ type GatewayTarget struct {
 	// Origin: configured or isp_inventory (the gateway of a discovered
 	// WAN line, V1 ISP_TARGETS_FILE).
 	Origin string `json:"origin"`
+	// Scope: the target scope check of the address (B2-R01): ok, or
+	// target_scope_conflict / held_by_other_workspace.
+	Scope string `json:"scope,omitempty"`
 }
 
 // GatewayTargets returns the configured targets plus the gateways of the
@@ -64,10 +117,13 @@ func GatewayTargets(cfg []Gateway, lines []Line) []GatewayTarget {
 }
 
 // GatewayQueries groups targets by job and chunks addresses so a request
-// stays bounded.
+// stays bounded. Targets outside their scope are not requested.
 func GatewayQueries(ts []GatewayTarget) []Query {
 	byJob := map[string][]string{}
 	for _, t := range ts {
+		if t.Scope != "" && t.Scope != "ok" {
+			continue
+		}
 		byJob[t.Job] = append(byJob[t.Job], t.Address)
 	}
 	jobs := make([]string, 0, len(byJob))
@@ -77,14 +133,13 @@ func GatewayQueries(ts []GatewayTarget) []Query {
 	sort.Strings(jobs)
 	var out []Query
 	for _, j := range jobs {
-		addrs := byJob[j]
-		sort.Strings(addrs)
+		addrs := uniqueStrings(byJob[j])
 		for i := 0; i < len(addrs); i += gatewayChunkSize {
 			k := i + gatewayChunkSize
 			if k > len(addrs) {
 				k = len(addrs)
 			}
-			sel, err := selector(gatewayMetrics, j, [][3]string{inSet("target_ip", addrs[i:k], false), inSet("phase", []string{"", "rtt"}, false)}, GatewayWindow)
+			sel, err := selector(gatewayMetrics, j, [][3]string{inSet("target_ip", addrs[i:k], false), inSet("phase", []string{"", "rtt"}, false)}, lossWindow(j))
 			if err == nil {
 				out = append(out, Query{Domain: "gateway", PromQL: sel})
 			}
@@ -93,33 +148,61 @@ func GatewayQueries(ts []GatewayTarget) []Query {
 	return out
 }
 
-// GatewayResult is the ICMP quality of one target.
+// GatewayResult is the ICMP result of one target.
 type GatewayResult struct {
 	GatewayTarget
-	State          string   `json:"state"` // up, lossy, down, stale, unknown
-	Reason         string   `json:"reason,omitempty"`
-	RTTms          *float64 `json:"rtt_ms"`
-	RTTMeanMs      *float64 `json:"rtt_mean_ms"`
-	RTTStddevMs    *float64 `json:"rtt_stddev_ms"`
-	Loss           *float64 `json:"loss"`
-	ValidSamples   int      `json:"valid_samples"`
-	ScrapeFailures int      `json:"scrape_failures"`
-	WindowSeconds  int      `json:"window_seconds"`
-	SampleAt       *string  `json:"sample_at"`
-	Source         string   `json:"source"`
+	// State combines both facts: down / unknown / stale from
+	// reachability; up with degraded quality is degraded; up otherwise
+	// (quality may still be unknown: see Quality).
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
+	// Reachability of the newest scrape: up, down, unknown, stale.
+	Reachability       string `json:"reachability"`
+	ReachabilityReason string `json:"reachability_reason,omitempty"`
+	// Quality: good, degraded, unknown.
+	Quality       string   `json:"quality"`
+	QualityReason string   `json:"quality_reason,omitempty"`
+	RTTms         *float64 `json:"rtt_ms"`
+	RTTMeanMs     *float64 `json:"rtt_mean_ms"`
+	RTTStddevMs   *float64 `json:"rtt_stddev_ms"`
+	RTTSamples    int      `json:"rtt_samples"`
+	// Loss is a fraction (0..1); nil below MinCoverage.
+	Loss                *float64 `json:"loss"`
+	Coverage            float64  `json:"coverage"`
+	ValidSamples        int      `json:"valid_samples"`
+	ScrapeFailures      int      `json:"scrape_failures"`
+	ConsecutiveFailures int      `json:"consecutive_failures"`
+	WindowSeconds       int      `json:"window_seconds"`
+	IntervalSeconds     float64  `json:"interval_seconds"`
+	SampleAt            *string  `json:"sample_at"`
+	Source              string   `json:"source"`
 }
 
 // ComputeGateways computes every target. fetchErr maps a job to the
-// error of its request(s).
-func ComputeGateways(ts []GatewayTarget, series []Series, fetchErr map[string]string, now time.Time) []GatewayResult {
+// error of its request(s); intervals are the configured job intervals.
+func ComputeGateways(ts []GatewayTarget, series []Series, fetchErr map[string]string, q ICMPQuality, intervals map[string]time.Duration, now time.Time) []GatewayResult {
 	out := make([]GatewayResult, 0, len(ts))
-	from := now.Add(-GatewayWindow)
 	idx := byTarget(series, "target_ip")
 	for _, t := range ts {
-		r := GatewayResult{GatewayTarget: t, State: "unknown", WindowSeconds: int(GatewayWindow / time.Second), Source: "blackbox_icmp:" + t.Job}
-		if e := fetchErr[t.Job]; e != "" {
-			r.Reason = "source_error"
+		interval, window := jobInterval(t.Job, intervals), lossWindow(t.Job)
+		r := GatewayResult{GatewayTarget: t, State: Unknown, Reachability: Unknown, Quality: Unknown,
+			WindowSeconds: int(window / time.Second), IntervalSeconds: interval.Seconds(), Source: "blackbox_icmp:" + t.Job}
+		finish := func(reason string) {
+			if r.ReachabilityReason == "" {
+				r.ReachabilityReason = reason
+			}
+			if r.QualityReason == "" {
+				r.QualityReason = reason
+			}
+			r.Reason = reason
 			out = append(out, r)
+		}
+		if t.Scope != "" && t.Scope != "ok" {
+			finish(t.Scope)
+			continue
+		}
+		if e := fetchErr[t.Job]; e != "" {
+			finish("source_error")
 			continue
 		}
 		mine := idx[t.Job+"|"+t.Address]
@@ -128,69 +211,97 @@ func ComputeGateways(ts []GatewayTarget, series []Series, fetchErr map[string]st
 		upS := pick(mine, with(base, "__name__", "up"))
 		rtt := pick(mine, with(with(base, "__name__", "probe_icmp_duration_seconds"), "phase", "rtt"))
 		if len(succ) > 1 || len(upS) > 1 || len(rtt) > 1 {
-			r.Reason = "duplicate_series"
-			out = append(out, r)
+			finish("duplicate_series")
 			continue
 		}
-		var probes []Sample
-		ups := samplesOf(upS)
-		for _, s := range ups {
-			if !s.At.After(from) || s.At.After(now) {
-				continue
-			}
-			if s.V != 1 {
-				r.ScrapeFailures++
+		from := now.Add(-window)
+		var ups []Sample
+		for _, s := range samplesOf(upS) {
+			if s.At.After(from) && !s.At.After(now) {
+				ups = append(ups, s)
+				if s.V != 1 {
+					r.ScrapeFailures++
+				}
 			}
 		}
-		for _, s := range samplesOf(succ) {
-			if !s.At.After(from) || s.At.After(now) {
-				continue
-			}
-			if u, ok := valueAt(ups, s.At); !ok || u != 1 || (s.V != 0 && s.V != 1) {
-				continue
-			}
-			probes = append(probes, s)
-		}
-		r.ValidSamples = len(probes)
-		if len(probes) == 0 {
-			if len(samplesOf(succ)) > 0 {
-				r.State, r.Reason = "stale", "no_valid_sample_in_window"
-			} else {
-				r.Reason = "no_samples"
-			}
-			out = append(out, r)
+		ps, rs := samplesOf(succ), samplesOf(rtt)
+		// Reachability: the newest scrape decides.
+		newest, ok := latest(ups)
+		switch {
+		case !ok:
+			finish("no_samples")
+			continue
+		case now.Sub(newest.At) > FreshAge(interval):
+			r.State, r.Reachability = Stale, Stale
+			finish("newest_scrape_too_old")
+			continue
+		case newest.V != 1:
+			finish("scrape_failed")
 			continue
 		}
-		lastP := probes[len(probes)-1]
-		s := stamp(lastP.At)
+		pv, okP := valueAt(ps, newest.At)
+		if !okP || (pv != 0 && pv != 1) {
+			finish("probe_missing_at_scrape")
+			continue
+		}
+		s := stamp(newest.At)
 		r.SampleAt = &s
+		if pv == 1 {
+			r.Reachability = "up"
+		} else {
+			r.Reachability = Down
+		}
+		// Valid probes of the window, in time order.
+		type probe struct {
+			at       time.Time
+			ok, hole bool
+		}
+		var probes []probe
+		var rtts []float64
 		failed := 0
-		for _, p := range probes {
-			if p.V == 0 {
+		for _, u := range ups {
+			v, ok := valueAt(ps, u.At)
+			if u.V != 1 || !ok || (v != 0 && v != 1) {
+				// A failed scrape or a missing / invalid probe is a hole:
+				// neither a success nor a failure.
+				probes = append(probes, probe{at: u.At, hole: true})
+				continue
+			}
+			r.ValidSamples++
+			probes = append(probes, probe{at: u.At, ok: v == 1})
+			if v == 1 {
+				if x, ok := valueAt(rs, u.At); ok && x > 0 && !math.IsInf(x, 0) && !math.IsNaN(x) {
+					rtts = append(rtts, x*1000)
+				}
+			} else {
 				failed++
 			}
 		}
-		if len(probes) >= MinValidSamples {
-			l := float64(failed) / float64(len(probes))
+		// Consecutive failures: newest valid probes back to a success or a
+		// hole (failed scrape, missing probe or a gap over 1.5 intervals).
+		prevAt := time.Time{}
+		for i := len(probes) - 1; i >= 0; i-- {
+			p := probes[i]
+			if p.hole || p.ok || !prevAt.IsZero() && prevAt.Sub(p.at) > interval+interval/2 {
+				break
+			}
+			r.ConsecutiveFailures++
+			prevAt = p.at
+		}
+		r.Coverage = math.Min(1, float64(r.ValidSamples)*interval.Seconds()/window.Seconds())
+		if r.ValidSamples > 0 && r.Coverage >= MinCoverage {
+			l := float64(failed) / float64(r.ValidSamples)
 			r.Loss = &l
 		}
-		var rtts []float64
-		rs := samplesOf(rtt)
-		for _, p := range probes {
-			if p.V != 1 {
-				continue
-			}
-			if v, ok := valueAt(rs, p.At); ok && v >= 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
-				rtts = append(rtts, v*1000)
+		r.RTTSamples = len(rtts)
+		if pv == 1 {
+			if x, ok := valueAt(rs, newest.At); ok && x > 0 && !math.IsInf(x, 0) && !math.IsNaN(x) {
+				ms := x * 1000
+				r.RTTms = &ms
 			}
 		}
-		if n := len(rtts); n > 0 {
-			if lastP.V == 1 {
-				if v, ok := valueAt(rs, lastP.At); ok {
-					ms := v * 1000
-					r.RTTms = &ms
-				}
-			}
+		rttCoverage := float64(len(rtts)) * interval.Seconds() / window.Seconds()
+		if n := len(rtts); n >= MinRTTSamples && rttCoverage >= MinCoverage {
 			var sum float64
 			for _, v := range rtts {
 				sum += v
@@ -203,22 +314,30 @@ func ComputeGateways(ts []GatewayTarget, series []Series, fetchErr map[string]st
 			sd := math.Sqrt(sq / float64(n))
 			r.RTTMeanMs, r.RTTStddevMs = &mean, &sd
 		}
+		// Quality.
 		switch {
-		case now.Sub(lastP.At) > GatewayFreshAge:
-			r.State, r.Reason = "stale", "newest_probe_too_old"
-			r.RTTms = nil
-		case lastP.V == 1:
-			r.State = "up"
+		case r.Reachability == Down:
+			r.Quality, r.QualityReason = Unknown, "target_down"
+		case q.LossPct == nil || q.RTTMs == nil:
+			r.Quality, r.QualityReason = Unknown, "thresholds_unconfigured"
+		case r.Loss != nil && *r.Loss*100 >= *q.LossPct:
+			r.Quality, r.QualityReason = Degraded, "loss_over_threshold"
+		case r.RTTms != nil && *r.RTTms >= *q.RTTMs:
+			r.Quality, r.QualityReason = Degraded, "rtt_over_threshold"
+		case r.Loss == nil:
+			r.Quality, r.QualityReason = Unknown, "insufficient_coverage"
+		case r.RTTms == nil:
+			r.Quality, r.QualityReason = Unknown, "newest_rtt_invalid"
 		default:
-			run := 0
-			for i := len(probes) - 1; i >= 0 && probes[i].V == 0; i-- {
-				run++
-			}
-			if run >= DownConsecutive {
-				r.State = "down"
-			} else {
-				r.State = "lossy"
-			}
+			r.Quality = "good"
+		}
+		switch {
+		case r.Reachability == Down:
+			r.State, r.Reason = Down, "newest_probe_failed"
+		case r.Quality == Degraded:
+			r.State, r.Reason = Degraded, r.QualityReason
+		default:
+			r.State = "up"
 		}
 		out = append(out, r)
 	}
@@ -226,19 +345,15 @@ func ComputeGateways(ts []GatewayTarget, series []Series, fetchErr map[string]st
 }
 
 // ReachabilityOf returns the ICMP facts of the given jobs by address
-// (firewall VIP / unit jobs for HA, remote jobs for tunnels). A lossy
-// target still answers: up.
+// (firewall VIP / unit jobs for HA, remote jobs for tunnels): the
+// reachability fact only (a degraded target still answers: up).
 func ReachabilityOf(rs []GatewayResult, jobs ...string) map[string]Reachability {
 	out := map[string]Reachability{}
 	for _, r := range rs {
 		if !inStrings(jobs, r.Job) {
 			continue
 		}
-		st := r.State
-		if st == "lossy" {
-			st = "up"
-		}
-		out[r.Address] = Reachability{State: st, SampleAt: r.SampleAt}
+		out[r.Address] = Reachability{State: r.Reachability, SampleAt: r.SampleAt}
 	}
 	return out
 }

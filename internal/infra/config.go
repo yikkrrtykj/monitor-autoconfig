@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -57,6 +56,8 @@ type WorkspaceFile struct {
 	Gateways      []GatewayFile  `json:"gateways"`
 	Resources     []ResourceFile `json:"resources"`
 	Wireless      *WirelessFile  `json:"wireless,omitempty"`
+	// ICMP configures the ICMP quality thresholds and job intervals.
+	ICMP *ICMPFile `json:"icmp,omitempty"`
 	// FirewallScrapeInterval is the firewall-snmp scrape interval (V1
 	// global scrape_interval, default 10s); SwitchIfmibInterval the
 	// infra-switch-ifmib interval (V1 default 30s).
@@ -162,12 +163,45 @@ type ResourceFile struct {
 	Vendor  string `json:"vendor"`
 }
 
-// WirelessFile configures the wireless summary.
+// ICMPFile configures ICMP quality (B2-R04). The thresholds mirror the
+// V1 settings BIGSCREEN_PING_QUALITY_LOSS_PCT / _RTT_MS (V1 .env.example
+// ships 5 and 50); they are never assumed: without them quality is
+// Unknown. Intervals override the V1 job intervals (ISP 1 s, AP 5 s,
+// other 2 s) when the deployment changed them.
+type ICMPFile struct {
+	LossPct   *float64                   `json:"loss_pct,omitempty"`
+	RTTMs     *float64                   `json:"rtt_ms,omitempty"`
+	Intervals map[string]config.Duration `json:"intervals,omitempty"`
+}
+
+// WirelessFile configures the wireless summary (B2-R05). The controller
+// scope is explicit: the unpoller exporter address (instance label of the
+// unifi job) and the UniFi sites of this Workspace; only AP addresses
+// inside APRanges are trusted. A (controller, site) pair belongs to one
+// Workspace. PublishTargets writes the AP ICMP target list to the
+// Workspace's own file in the application's controlled target directory
+// (infra_ap_target_dir): no path is configured here.
 type WirelessFile struct {
-	Enabled bool `json:"enabled"`
-	// APTargetFile is where the AP ICMP target list is published (file_sd
-	// JSON, atomic replace). Empty: targets are computed but not written.
-	APTargetFile string `json:"ap_target_file,omitempty"`
+	Enabled        bool     `json:"enabled"`
+	Controller     string   `json:"controller,omitempty"`
+	Sites          []string `json:"sites,omitempty"`
+	APRanges       []string `json:"ap_ranges,omitempty"`
+	PublishTargets bool     `json:"publish_targets,omitempty"`
+}
+
+// Wireless is the validated wireless section.
+type Wireless struct {
+	Enabled        bool
+	Controller     string
+	Sites          []string
+	APRanges       []netip.Prefix
+	PublishTargets bool
+}
+
+// ICMPConfig is the validated ICMP section.
+type ICMPConfig struct {
+	Quality   ICMPQuality
+	Intervals map[string]time.Duration
 }
 
 // Gateway kinds and their V1 ICMP jobs (prometheus-gen-config.sh).
@@ -177,9 +211,27 @@ var gatewayJobs = map[string]string{
 	"server": "infra-srv-ping", "remote": "custom-ping",
 }
 
+// icmpJobs are the ICMP jobs (gateway kinds and AP).
+var icmpJobs = func() map[string]bool {
+	m := map[string]bool{APPingJob: true}
+	for _, j := range gatewayJobs {
+		m[j] = true
+	}
+	return m
+}()
+
 var vlanPurposes = map[string]bool{"player": true, "production": true, "media": true, "server": true, "ob": true, "other": true}
 
 var interfacePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._/-]{0,62}$`)
+
+// sitePattern bounds UniFi site names (selector values are escaped).
+var sitePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$`)
+
+// controllerPattern is the unpoller exporter address (host:port or IPv4).
+var controllerPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,252}(:[0-9]{1,5})?$`)
+
+// MaxAPRanges bounds the AP address ranges of one Workspace.
+const MaxAPRanges = 32
 
 // Config is a validated Workspace configuration.
 type Config struct {
@@ -190,7 +242,8 @@ type Config struct {
 	VLANs                  []VLAN
 	Gateways               []Gateway
 	Resources              []Resource
-	Wireless               WirelessFile
+	Wireless               Wireless
+	ICMP                   ICMPConfig
 	FirewallScrapeInterval time.Duration
 	SwitchIfmibInterval    time.Duration
 }
@@ -430,15 +483,53 @@ func Validate(w WorkspaceFile) (Config, error) {
 		r.Vendor = strings.ToLower(strings.TrimSpace(r.Vendor))
 		c.Resources = append(c.Resources, Resource{ID: "res:" + a, ResourceFile: r})
 	}
-	if w.Wireless != nil {
-		c.Wireless = *w.Wireless
-		if c.Wireless.APTargetFile != "" && (!strings.HasPrefix(c.Wireless.APTargetFile, "/") || filepath.Clean(c.Wireless.APTargetFile) != c.Wireless.APTargetFile) {
-			return c, errors.New("wireless ap_target_file must be a clean absolute path")
+	if w.Wireless != nil && w.Wireless.Enabled {
+		wl := Wireless{Enabled: true, Controller: strings.TrimSpace(w.Wireless.Controller), PublishTargets: w.Wireless.PublishTargets}
+		if !controllerPattern.MatchString(wl.Controller) {
+			return c, errors.New("wireless needs the controller exporter address (instance of the unifi job)")
 		}
-		if c.Wireless.APTargetFile == V1APTargetFile {
-			// The V1 generator owns that file; two writers would fight and a
-			// second job on the same targets would scrape twice.
-			return c, errors.New("wireless ap_target_file must not be the V1 topology AP target file")
+		if len(w.Wireless.Sites) == 0 || len(w.Wireless.Sites) > 16 {
+			return c, errors.New("wireless needs 1..16 sites")
+		}
+		seen := map[string]bool{}
+		for _, site := range w.Wireless.Sites {
+			if !sitePattern.MatchString(site) || seen[site] {
+				return c, errors.New("wireless sites must be distinct site names")
+			}
+			seen[site] = true
+			wl.Sites = append(wl.Sites, site)
+		}
+		sort.Strings(wl.Sites)
+		if len(w.Wireless.APRanges) == 0 || len(w.Wireless.APRanges) > MaxAPRanges {
+			return c, fmt.Errorf("wireless needs 1..%d ap_ranges", MaxAPRanges)
+		}
+		for _, r := range w.Wireless.APRanges {
+			p, err := netip.ParsePrefix(strings.TrimSpace(r))
+			if err != nil || !p.Addr().Is4() || p.Bits() < 8 || p.Masked() != p {
+				return c, errors.New("wireless ap_ranges must be IPv4 networks (prefix /8 or longer, host bits zero)")
+			}
+			wl.APRanges = append(wl.APRanges, p)
+		}
+		c.Wireless = wl
+	}
+	if w.ICMP != nil {
+		for _, v := range []*float64{w.ICMP.LossPct} {
+			if v != nil && !(*v > 0 && *v <= 100) {
+				return c, errors.New("icmp loss_pct must be in (0, 100]")
+			}
+		}
+		if v := w.ICMP.RTTMs; v != nil && !(*v > 0 && *v <= 60000) {
+			return c, errors.New("icmp rtt_ms must be in (0, 60000]")
+		}
+		c.ICMP.Quality = ICMPQuality{LossPct: w.ICMP.LossPct, RTTMs: w.ICMP.RTTMs}
+		if len(w.ICMP.Intervals) > 0 {
+			c.ICMP.Intervals = map[string]time.Duration{}
+		}
+		for job, d := range w.ICMP.Intervals {
+			if !icmpJobs[job] || d.D() < time.Second || d.D() > time.Minute || d.D()%time.Second != 0 {
+				return c, errors.New("icmp intervals name a known ICMP job and a whole number of seconds 1s..1m")
+			}
+			c.ICMP.Intervals[job] = d.D()
 		}
 	}
 	return c, nil

@@ -3,9 +3,13 @@ package infra
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
+	"regexp"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,7 +19,11 @@ import (
 
 // WANReport is the WAN evidence of one B1 collector run (wan capability).
 // Complete is true only when IF-MIB and every WAN table were fully read.
-// DeviceID / Ports come from a confirmed B1 attribution; empty otherwise.
+// Confirmed is true only when this run's identity was accepted by the
+// identity intake (created, attached, refreshed, or a low-write refresh
+// applied); DeviceID / Ports are then the accepted device and its stable
+// ports in the current boot epoch. An isolated, late or failed identity
+// is reported unconfirmed with Reason (B2-R03).
 type WANReport struct {
 	Target     string
 	At         time.Time
@@ -25,6 +33,8 @@ type WANReport struct {
 	Evidence   snmp.WANEvidence
 	DeviceID   string
 	Ports      map[int]string
+	Confirmed  bool
+	Reason     string
 }
 
 // Manual returns the V1 ISP_NAMES / ISP_IPS metadata of the configuration.
@@ -43,19 +53,35 @@ func (c ISPConfig) Manual() ManualMetadata {
 type Options struct {
 	Reader Reader
 	Store  InventoryPersistence
-	// Interval between refreshes of one Workspace (default 30 s).
+	// Attributor resolves the B0 bindings of device metrics; nil binds
+	// nothing (no device metric is attributed).
+	Attributor Attributor
+	// TargetDir is the controlled AP target directory; nil: AP targets
+	// are computed but never written.
+	TargetDir *TargetDir
+	// Interval is the scheduler tick (default 5 s); every domain is
+	// refreshed at its own cadence (Cadence), never faster than a tick.
 	Interval time.Duration
 	// RequestTimeout bounds one Prometheus request (default 5 s);
 	// RefreshTimeout one whole refresh (default 20 s).
 	RequestTimeout time.Duration
 	RefreshTimeout time.Duration
-	// MaxConcurrent bounds parallel requests of one refresh (default 4).
-	MaxConcurrent int
-	// StaleAfter: a published snapshot older than this is served as
-	// stale (default 3 x Interval).
-	StaleAfter time.Duration
-	Now        func() time.Time
-	Logger     *slog.Logger
+	// MaxConcurrent bounds parallel requests of one Workspace's refresh
+	// (default 4); MaxGlobalConcurrent of every Workspace together
+	// (default 8): the infra client's total use is bounded whatever the
+	// number of Workspaces.
+	MaxConcurrent       int
+	MaxGlobalConcurrent int
+	// MaxRetainedSamples bounds the raw samples one Workspace keeps
+	// between refreshes (default 2,000,000); beyond it the due domains
+	// are a budget_exceeded source error and their cache is dropped.
+	MaxRetainedSamples int
+	// FullRefetch: a long-window domain is re-read in full at least this
+	// often (default 5 m); in between only the samples since the last
+	// read (plus an overlap) are requested.
+	FullRefetch time.Duration
+	Now         func() time.Time
+	Logger      *slog.Logger
 }
 
 // InventoryPersistence is the persistence the runtime needs
@@ -77,26 +103,57 @@ type Runtime struct {
 	mu  sync.Mutex
 	ws  map[string]*wsState
 	seq atomic.Int64
+	// claims maps a target key (job|address) to the Workspaces that
+	// request it (configured and inventory targets): a key claimed by two
+	// Workspaces is outside both scopes.
+	claims map[string]map[string]bool
+	// wirelessClaims maps controller|site to its Workspaces.
+	wirelessClaims map[string]map[string]bool
 
-	refreshes, failures atomic.Int64
-	redactKey           []byte
+	sem chan struct{} // global request slots
+
+	refreshes, failures, skipped atomic.Int64
+	redactKey                    []byte
 }
 
 type wsState struct {
-	gen     sync.Mutex // serialises refreshes of one Workspace
-	mu      sync.Mutex // guards cfg, pending
-	cfg     Config
-	pending map[string]WANReport
+	run sync.Mutex // serialises refreshes of one Workspace
+	mu  sync.Mutex // guards cfg, cfgGen, cfgDigest, removed, pending, dropped
+	cfg Config
+	// cfgGen increases on every configuration change of the Workspace;
+	// nothing computed for an older generation is saved or published.
+	cfgGen    int64
+	cfgDigest string
+	removed   bool
+	pending   map[string]WANReport
+	dropped   map[string]int64
 
-	// owned by the refresh (under gen)
+	running atomic.Bool
+
+	// owned by the refresh (under run)
 	inv         Inventory
 	loaded      bool
 	aps         APTargetSet
+	apsLoaded   bool
 	prevActive  string
 	lastSuccess map[string]string
+	cache       map[string]*domainData
+	bindChanges atomic.Int64
 
+	pub     sync.Mutex // orders publication with Apply's retirement
 	current atomic.Pointer[published]
 	lastErr atomic.Pointer[string]
+}
+
+// domainData is the cached raw data of one domain.
+type domainData struct {
+	at      time.Time
+	fullAt  time.Time
+	key     string // digest of the domain's queries
+	series  map[string]*Series
+	err     string
+	byJob   map[string]string
+	samples int
 }
 
 // published is one immutable snapshot with its two serialised bodies,
@@ -110,7 +167,7 @@ type published struct {
 // NewRuntime returns a runtime.
 func NewRuntime(o Options) *Runtime {
 	if o.Interval <= 0 {
-		o.Interval = 30 * time.Second
+		o.Interval = 5 * time.Second
 	}
 	if o.RequestTimeout <= 0 {
 		o.RequestTimeout = 5 * time.Second
@@ -121,8 +178,14 @@ func NewRuntime(o Options) *Runtime {
 	if o.MaxConcurrent <= 0 {
 		o.MaxConcurrent = 4
 	}
-	if o.StaleAfter <= 0 {
-		o.StaleAfter = 3 * o.Interval
+	if o.MaxGlobalConcurrent <= 0 {
+		o.MaxGlobalConcurrent = 8
+	}
+	if o.MaxRetainedSamples <= 0 {
+		o.MaxRetainedSamples = 2_000_000
+	}
+	if o.FullRefetch <= 0 {
+		o.FullRefetch = 5 * time.Minute
 	}
 	if o.Now == nil {
 		o.Now = time.Now
@@ -134,31 +197,163 @@ func NewRuntime(o Options) *Runtime {
 	if _, err := rand.Read(key); err != nil {
 		panic(err)
 	}
-	return &Runtime{o: o, ws: map[string]*wsState{}, redactKey: key}
+	return &Runtime{o: o, ws: map[string]*wsState{}, redactKey: key, claims: map[string]map[string]bool{},
+		wirelessClaims: map[string]map[string]bool{}, sem: make(chan struct{}, o.MaxGlobalConcurrent)}
 }
 
-// Apply installs a validated plan: new Workspaces start empty, removed
-// ones stop being served (their published snapshot is dropped).
+func configDigest(c Config) string {
+	b, _ := json.Marshal(c)
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
+// Apply installs a validated plan: new Workspaces start empty, a changed
+// configuration starts a new generation (a refresh of the old one
+// publishes nothing), removed ones stop being served (their published
+// snapshot is dropped and their AP target file emptied).
 func (r *Runtime) Apply(p Plan) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	keep := map[string]bool{}
+	type retired struct {
+		ws string
+		st *wsState
+	}
+	var retire []retired
+	r.wirelessClaims = map[string]map[string]bool{}
 	for _, c := range p.Workspaces {
 		keep[c.WorkspaceID] = true
 		st := r.ws[c.WorkspaceID]
 		if st == nil {
-			st = &wsState{pending: map[string]WANReport{}, lastSuccess: map[string]string{}}
+			st = &wsState{pending: map[string]WANReport{}, lastSuccess: map[string]string{}, dropped: map[string]int64{}, cache: map[string]*domainData{}}
 			r.ws[c.WorkspaceID] = st
 		}
+		d := configDigest(c)
 		st.mu.Lock()
-		st.cfg = c
+		wasPublishing := st.cfg.Wireless.Enabled && st.cfg.Wireless.PublishTargets
+		if d != st.cfgDigest {
+			st.cfg, st.cfgDigest = c, d
+			st.cfgGen++
+		}
 		st.mu.Unlock()
-	}
-	for ws := range r.ws {
-		if !keep[ws] {
-			delete(r.ws, ws)
+		if c.Wireless.Enabled {
+			for _, site := range c.Wireless.Sites {
+				k := c.Wireless.Controller + "|" + site
+				if r.wirelessClaims[k] == nil {
+					r.wirelessClaims[k] = map[string]bool{}
+				}
+				r.wirelessClaims[k][c.WorkspaceID] = true
+			}
+		}
+		if wasPublishing && !(c.Wireless.Enabled && c.Wireless.PublishTargets) {
+			retire = append(retire, retired{c.WorkspaceID, st})
+		}
+		for _, g := range c.Gateways {
+			r.claimLocked(c.WorkspaceID, g.Job+"|"+g.Address)
 		}
 	}
+	for ws, st := range r.ws {
+		if !keep[ws] {
+			st.mu.Lock()
+			wasPublishing := st.cfg.Wireless.Enabled && st.cfg.Wireless.PublishTargets
+			st.removed = true
+			st.cfgGen++
+			st.mu.Unlock()
+			st.current.Store(nil)
+			delete(r.ws, ws)
+			r.unclaimLocked(ws, nil)
+			if wasPublishing {
+				retire = append(retire, retired{ws, st})
+			}
+		}
+	}
+	r.mu.Unlock()
+	for _, x := range retire {
+		r.retireTargets(x.ws, x.st)
+	}
+}
+
+// retireTargets empties the AP target file of a Workspace that was
+// removed or deactivated, or whose wireless publication was removed: its
+// APs must not stay probed as if current.
+func (r *Runtime) retireTargets(ws string, st *wsState) {
+	if r.o.TargetDir == nil {
+		return
+	}
+	st.pub.Lock()
+	defer st.pub.Unlock()
+	empty := APTargetSet{State: "retired", Targets: []APTarget{}, Excluded: map[string]int{}}
+	if _, err := r.o.TargetDir.Publish(ws, empty); err != nil {
+		r.o.Logger.Warn("infra AP target retirement failed", "workspace", ws, "error", "publish_failed")
+	}
+}
+
+func (r *Runtime) claimLocked(ws, key string) {
+	if r.claims[key] == nil {
+		r.claims[key] = map[string]bool{}
+	}
+	r.claims[key][ws] = true
+}
+
+// unclaimLocked removes ws's claims except keep.
+func (r *Runtime) unclaimLocked(ws string, keep map[string]bool) {
+	for k, set := range r.claims {
+		if set[ws] && !keep[k] {
+			delete(set, ws)
+			if len(set) == 0 {
+				delete(r.claims, k)
+			}
+		}
+	}
+}
+
+// scopes records ws's current target keys and returns the scope verdict
+// of each: target_scope_conflict when another Workspace claims the same
+// job and address, held_by_other_workspace when a device of another
+// Workspace holds the address in the window.
+func (r *Runtime) scopes(ws string, keys []string, holders map[string][]string) map[string]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	keep := map[string]bool{}
+	for _, k := range keys {
+		keep[k] = true
+		r.claimLocked(ws, k)
+	}
+	r.unclaimLocked(ws, keep)
+	out := map[string]string{}
+	for _, k := range keys {
+		v := "ok"
+		if len(r.claims[k]) > 1 {
+			v = "target_scope_conflict"
+		}
+		_, addr := splitKey(k)
+		for _, w := range holders[addr] {
+			if w != ws {
+				v = "held_by_other_workspace"
+			}
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func splitKey(k string) (string, string) {
+	for i := 0; i < len(k); i++ {
+		if k[i] == '|' {
+			return k[:i], k[i+1:]
+		}
+	}
+	return k, ""
+}
+
+func (r *Runtime) wirelessConflict(w Wireless) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, site := range w.Sites {
+		if len(r.wirelessClaims[w.Controller+"|"+site]) > 1 {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Runtime) state(ws string) *wsState {
@@ -179,6 +374,10 @@ func (r *Runtime) Workspaces() []string {
 	return out
 }
 
+func wantsWAN(cfg Config, target string) bool {
+	return cfg.ISP.AutoDiscovery && inStrings(cfg.ISP.DiscoveryTargets, target)
+}
+
 // WantsWAN reports whether ws auto-discovers WAN lines on target.
 func (r *Runtime) WantsWAN(ws, target string) bool {
 	st := r.state(ws)
@@ -187,30 +386,38 @@ func (r *Runtime) WantsWAN(ws, target string) bool {
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	return st.cfg.ISP.AutoDiscovery && inStrings(st.cfg.ISP.DiscoveryTargets, target)
+	return !st.removed && wantsWAN(st.cfg, target)
 }
 
-// SubmitWAN queues one discovery report; it is folded in by the next
-// refresh. Reports for unconfigured targets are ignored.
+// SubmitWAN queues one discovery report; the next refresh folds it in
+// after checking it again against the configuration of that moment. A
+// report not queued is counted by reason (View.Status.DroppedReports).
+// The Workspace state is resolved once, so a concurrent Apply can never
+// leave a nil state between the check and the queueing.
 func (r *Runtime) SubmitWAN(ws string, rep WANReport) bool {
-	if !r.WantsWAN(ws, rep.Target) {
+	st := r.state(ws)
+	if st == nil {
 		return false
 	}
-	st := r.state(ws)
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if old, ok := st.pending[rep.Target]; ok && old.At.After(rep.At) {
+	switch old, ok := st.pending[rep.Target]; {
+	case st.removed || !wantsWAN(st.cfg, rep.Target):
+		st.dropped["not_wanted"]++
 		return false
-	}
-	if _, ok := st.pending[rep.Target]; !ok && len(st.pending) >= maxPendingReports {
+	case ok && !rep.At.After(old.At):
+		st.dropped["older_than_pending"]++
+		return false
+	case !ok && len(st.pending) >= maxPendingReports:
+		st.dropped["queue_full"]++
 		return false
 	}
 	st.pending[rep.Target] = rep
 	return true
 }
 
-// View is what a read returns: the published snapshot and its age at the
-// read, computed without I/O.
+// View is what a read returns: the published snapshot and the verdict at
+// the read, computed without I/O from the domains' validity.
 type View struct {
 	// Snapshot is the published value (in-process use); Body is what is
 	// served: the full or the address-redacted serialisation.
@@ -218,13 +425,26 @@ type View struct {
 	Body              json.RawMessage `json:"snapshot"`
 	AddressesRedacted bool            `json:"addresses_redacted"`
 	AgeSeconds        float64         `json:"age_seconds"`
-	// Freshness: fresh, or stale when the snapshot is older than
-	// StaleAfter (the summary is then reported stale, its last known
-	// state kept in LastKnownState).
-	Freshness      string `json:"freshness"`
-	State          string `json:"state"`
-	LastKnownState string `json:"last_known_state,omitempty"`
-	LastError      string `json:"last_refresh_error,omitempty"`
+	// Freshness: fresh, or stale when any key domain's verdict expired.
+	Freshness string `json:"freshness"`
+	// State / AllGood / Confidence are the read-time verdict (the body
+	// carries per-domain verdicts and their validity only, so the two
+	// never contradict). LastKnownState is the verdict when the snapshot
+	// was built, set when it differs.
+	State          string   `json:"state"`
+	AllGood        bool     `json:"all_good"`
+	Confidence     string   `json:"monitoring_confidence"`
+	ExpiredDomains []string `json:"expired_domains"`
+	LastKnownState string   `json:"last_known_state,omitempty"`
+	LastError      string   `json:"last_refresh_error,omitempty"`
+	Status         Status   `json:"runtime"`
+}
+
+// Status are the runtime facts of one Workspace.
+type Status struct {
+	ConfigGeneration int64            `json:"config_generation"`
+	DroppedReports   map[string]int64 `json:"dropped_reports"`
+	BindingChanges   int64            `json:"binding_changes"`
 }
 
 // Get returns the published view of ws; ok is false when ws is not
@@ -240,17 +460,28 @@ func (r *Runtime) Get(ws string, identityValues bool) (View, bool) {
 		return View{}, false
 	}
 	s := p.snap
-	age := r.o.Now().Sub(parseStamp(s.BuiltAt))
-	v := View{Snapshot: s, Body: p.full, AgeSeconds: age.Seconds(), Freshness: "fresh", State: s.Summary.State}
+	now := r.o.Now()
+	v := View{Snapshot: s, Body: p.full, AgeSeconds: now.Sub(parseStamp(s.BuiltAt)).Seconds(), Freshness: "fresh"}
 	if !identityValues {
 		v.Body, v.AddressesRedacted = p.redacted, true
 	}
 	if e := st.lastErr.Load(); e != nil {
 		v.LastError = *e
 	}
-	if age > r.o.StaleAfter || age < -time.Minute {
-		v.Freshness, v.State, v.LastKnownState = "stale", Stale, s.Summary.State
+	verdict := Evaluate(s.Summary.Domains, now)
+	v.State, v.AllGood, v.Confidence, v.ExpiredDomains = verdict.State, verdict.AllGood, verdict.Confidence, verdict.Expired
+	if len(verdict.Expired) > 0 {
+		v.Freshness = "stale"
 	}
+	if verdict.State != s.Summary.State {
+		v.LastKnownState = s.Summary.State
+	}
+	st.mu.Lock()
+	v.Status = Status{ConfigGeneration: st.cfgGen, DroppedReports: map[string]int64{}, BindingChanges: st.bindChanges.Load()}
+	for k, n := range st.dropped {
+		v.Status.DroppedReports[k] = n
+	}
+	st.mu.Unlock()
 	return v, true
 }
 
@@ -259,43 +490,91 @@ func (r *Runtime) Counters() (refreshes, failures int64) {
 	return r.refreshes.Load(), r.failures.Load()
 }
 
-// Refresh runs one refresh of ws and publishes the result.
+func (r *Runtime) fail(st *wsState, msg string) {
+	st.lastErr.Store(&msg)
+	r.failures.Add(1)
+}
+
+// currentGen reports whether generation gen of a configured Workspace is
+// still the current one.
+func (st *wsState) currentGen(gen int64) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return !st.removed && st.cfgGen == gen
+}
+
+func (st *wsState) drop(reason string) {
+	st.mu.Lock()
+	st.dropped[reason]++
+	st.mu.Unlock()
+}
+
+// Refresh runs one refresh of ws and publishes the result. The domains
+// that are due (cadence elapsed, or request set changed) are requested;
+// the others keep their cached data and verdict validity. Nothing
+// computed for a configuration generation replaced meanwhile is saved,
+// written or published.
 func (r *Runtime) Refresh(ctx context.Context, ws string) error {
 	st := r.state(ws)
 	if st == nil {
 		return nil
 	}
-	st.gen.Lock()
-	defer st.gen.Unlock()
+	st.run.Lock()
+	defer st.run.Unlock()
+	return r.refresh(ctx, ws, st)
+}
+
+func (r *Runtime) refresh(ctx context.Context, ws string, st *wsState) error {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, r.o.RefreshTimeout)
 	defer cancel()
 	st.mu.Lock()
-	cfg := st.cfg
+	cfg, gen := st.cfg, st.cfgGen
 	pending := st.pending
 	st.pending = map[string]WANReport{}
 	st.mu.Unlock()
+	requeue := func() {
+		st.mu.Lock()
+		for k, v := range pending {
+			if old, ok := st.pending[k]; !ok || v.At.After(old.At) {
+				st.pending[k] = v
+			}
+		}
+		st.mu.Unlock()
+	}
 	now := r.o.Now()
 	if !st.loaded && r.o.Store != nil {
 		inv, err := r.o.Store.Load(ctx, ws)
 		if err != nil {
-			msg := "inventory_load_failed"
-			st.lastErr.Store(&msg)
-			r.failures.Add(1)
-			// Requeue: nothing is lost, nothing is published from an
-			// empty inventory that is not the stored one.
-			st.mu.Lock()
-			for k, v := range pending {
-				if _, ok := st.pending[k]; !ok {
-					st.pending[k] = v
-				}
-			}
-			st.mu.Unlock()
+			r.fail(st, "inventory_load_failed")
+			requeue()
 			return err
 		}
 		st.inv, st.loaded = inv, true
 	}
+	if !st.apsLoaded {
+		st.apsLoaded = true
+		if r.o.TargetDir != nil && cfg.Wireless.Enabled && cfg.Wireless.PublishTargets {
+			if set, ok := r.o.TargetDir.Recover(ws, now); ok {
+				st.aps = set
+			}
+		}
+	}
+	from := now.Add(-TrendWindow - 2*time.Minute)
+	resolve := func(inv Inventory) (Bindings, error) {
+		if r.o.Attributor == nil {
+			return Bindings{Active: true, By: map[string]Binding{}, Holders: map[string][]string{}}, nil
+		}
+		return r.o.Attributor.Resolve(ctx, ws, Subjects(cfg, inv), TargetAddresses(cfg, inv, st.aps), from, now)
+	}
+	// Inventory: fold reports, bind manual lines, reconcile, save.
 	inv := st.inv
+	pre, err := resolve(inv)
+	if err != nil {
+		r.fail(st, "binding_read_failed")
+		requeue()
+		return err
+	}
 	targets := make([]string, 0, len(pending))
 	for t := range pending {
 		targets = append(targets, t)
@@ -303,63 +582,107 @@ func (r *Runtime) Refresh(ctx context.Context, ws string) error {
 	sort.Strings(targets)
 	for _, t := range targets {
 		rep := pending[t]
-		d := Discovery{Target: rep.Target, At: rep.At, Complete: rep.Complete, Error: rep.Error, DeviceID: rep.DeviceID, Ports: rep.Ports}
+		if !wantsWAN(cfg, rep.Target) {
+			st.drop("not_wanted_at_fold")
+			continue
+		}
+		d := Discovery{Target: rep.Target, At: rep.At, Complete: rep.Complete, Error: rep.Error, DeviceID: rep.DeviceID, Ports: rep.Ports,
+			Confirmed: rep.Confirmed && rep.DeviceID != "", Reason: rep.Reason}
 		if rep.Complete {
 			d.Lines = DiscoverWAN(rep.Interfaces, rep.Evidence, cfg.ISP.WANKeywords, cfg.ISP.Manual(), rep.Target)
 		}
-		inv = ApplyDiscovery(inv, d)
+		var ok bool
+		if inv, ok = ApplyDiscovery(inv, d); !ok {
+			st.drop("not_newer_than_last_attempt")
+		}
 	}
-	inv = Reconcile(cfg, inv, now)
+	resolved := map[string]Seg{}
+	if pre.Active {
+		for _, l := range cfg.ISP.Lines {
+			if l.MetricTarget == "" {
+				continue
+			}
+			id := lineID(l.MetricTarget, l.MetricIfIndex)
+			if b := pre.Get(id); b.State == BindingBound {
+				if seg, ok := b.SegmentAt(now); ok {
+					resolved[id] = seg
+				}
+			}
+		}
+	}
+	inv = ReconcileWith(cfg, inv, resolved, now)
+	if !st.currentGen(gen) {
+		requeue()
+		return nil // replaced while refreshing: nothing is saved
+	}
 	if r.o.Store != nil {
-		gen, _, err := r.o.Store.Save(ctx, ws, inv, now)
+		g, _, err := r.o.Store.Save(ctx, ws, inv, now)
 		if err != nil {
 			// The stored inventory stays authoritative: keep computing
-			// from the previous one, reload next time.
-			msg := "inventory_save_failed"
-			st.lastErr.Store(&msg)
+			// from the previous one, reload and fold the reports again
+			// next time.
+			r.fail(st, "inventory_save_failed")
+			requeue()
 			st.loaded = false
 			inv = st.inv
 		} else {
-			inv.Generation = gen
+			inv.Generation = g
 			st.inv = inv
 		}
 	} else {
 		st.inv = inv
 	}
-	qs := Queries(cfg, inv, st.aps)
-	fetchStart := time.Now()
-	f := r.fetch(ctx, qs, now)
-	fetchDur := time.Since(fetchStart)
+	// Bindings of the subjects of this inventory, then target scopes.
+	if pre, err = resolve(inv); err != nil {
+		r.fail(st, "binding_read_failed")
+		return err
+	}
+	var keys []string
+	gwt := GatewayTargets(cfg.Gateways, inv.Lines)
 	if cfg.Wireless.Enabled {
-		next := BuildAPTargets(st.aps, f.Series["wireless"], f.Errors["wireless"], now)
-		if cfg.Wireless.APTargetFile != "" && next.Generation != st.aps.Generation {
-			if err := PublishAPTargets(cfg.Wireless.APTargetFile, next); err != nil {
-				next = st.aps // not published: keep the published set
-				next.SourceError = "publish_failed"
-			} else {
-				next.PublishedAt = stamp(now)
-			}
-		}
-		st.aps = next
+		gwt = append(gwt, APGatewayTargets(st.aps)...)
 	}
-	for d, e := range f.Errors {
-		if e == "" {
-			st.lastSuccess[d] = stamp(f.At)
+	for _, t := range gwt {
+		keys = append(keys, t.Job+"|"+t.Address)
+	}
+	scopes := r.scopes(ws, keys, pre.Holders)
+	// Requests of the due domains (no transaction is held meanwhile).
+	qs := DomainQueries(cfg, inv, st.aps, scopes)
+	fetchStart := time.Now()
+	due, requests := r.fetchDue(ctx, st, qs, now)
+	fetchDur := time.Since(fetchStart)
+	// Re-validate the bindings after the requests: a subject whose
+	// binding changed meanwhile is not published as current.
+	post, err := resolve(inv)
+	if err != nil {
+		r.fail(st, "binding_read_failed")
+		return err
+	}
+	for k, b := range post.By {
+		if old, ok := pre.By[k]; ok && old.Fingerprint != b.Fingerprint {
+			b.State = BindingChanged
+			post.By[k] = b
+			st.bindChanges.Add(1)
 		}
 	}
-	for d := range f.Series {
-		if f.Errors[d] == "" {
-			st.lastSuccess[d] = stamp(f.At)
+	post.Active = post.Active && pre.Active
+	f := r.fetched(st, qs, requests)
+	if cfg.Wireless.Enabled && due["wireless"] {
+		r.updateAPs(ws, st, cfg, gen, f, post, scopes, now)
+	}
+	for d, dd := range st.cache {
+		if due[d] && dd.err == "" {
+			st.lastSuccess[d] = stamp(dd.at)
 		}
 	}
 	snap := Build(BuildInput{Config: cfg, Inventory: inv, Fetched: f, APTargets: st.aps, PreviousActive: st.prevActive,
-		LastSuccess: copyMap(st.lastSuccess), Sequence: r.seq.Add(1)}, r.o.Now())
+		LastSuccess: copyMap(st.lastSuccess), Sequence: r.seq.Add(1), Bindings: post, Scopes: scopes, Generation: gen}, r.o.Now())
+	if cfg.Wireless.Enabled && r.wirelessConflict(cfg.Wireless) {
+		snap.Wireless.State = "scope_conflict"
+	}
 	snap.FetchMillis = float64(fetchDur.Microseconds()) / 1000
 	if snap.HA.Active != "" {
 		st.prevActive = snap.HA.Active
-	}
-	if r.state(ws) != st {
-		return nil // removed while refreshing: never publish
 	}
 	snap.BuildMillis = float64(time.Since(start).Microseconds()) / 1000
 	snap.ComputeMillis = snap.BuildMillis - snap.FetchMillis
@@ -371,12 +694,69 @@ func (r *Runtime) Refresh(ctx context.Context, ws string) error {
 	if err != nil {
 		return err
 	}
+	st.pub.Lock()
+	defer st.pub.Unlock()
+	if !st.currentGen(gen) {
+		return nil // replaced or removed while refreshing: never publish
+	}
 	st.current.Store(&published{snap: snap, full: full, redacted: red})
 	if st.loaded {
 		st.lastErr.Store(nil)
 	}
 	r.refreshes.Add(1)
 	return nil
+}
+
+// updateAPs derives and (when configured) publishes the AP targets.
+func (r *Runtime) updateAPs(ws string, st *wsState, cfg Config, gen int64, f Fetched, b Bindings, scopes map[string]string, now time.Time) {
+	if r.wirelessConflict(cfg.Wireless) {
+		st.aps.State, st.aps.SourceError, st.aps.PendingDrop = "stale", "scope_conflict", ""
+		return
+	}
+	exclude := func(ip string) string {
+		for _, w := range b.Holders[ip] {
+			if w != ws {
+				return "held_by_other_workspace"
+			}
+		}
+		if v, ok := scopes[APPingJob+"|"+ip]; ok && v != "ok" {
+			return v
+		}
+		for _, g := range cfg.Gateways {
+			if g.Address == ip {
+				return "is_gateway_target"
+			}
+		}
+		return ""
+	}
+	next := BuildAPTargets(st.aps, f.Series["wireless"], f.Errors["wireless"], cfg.Wireless, exclude, now)
+	if next.State == "expired" && len(next.Targets) > 0 {
+		// Expired: the published list is emptied (never current state).
+		next.Targets = []APTarget{}
+		next.Generation = st.aps.Generation + 1
+	}
+	if r.o.TargetDir != nil && cfg.Wireless.PublishTargets && next.Generation != st.aps.Generation {
+		st.pub.Lock()
+		if !st.currentGen(gen) {
+			st.pub.Unlock()
+			return
+		}
+		res, _ := r.o.TargetDir.Publish(ws, next)
+		st.pub.Unlock()
+		switch res {
+		case PublishDone:
+			next.PublishedAt = stamp(now)
+		case PublishUnconfirmed:
+			next.PublishedAt = stamp(now)
+			next.SourceError = "publish_durability_unconfirmed"
+		default:
+			prev := st.aps // the previous file is intact: keep its set
+			prev.SourceError = "publish_failed"
+			st.aps = prev
+			return
+		}
+	}
+	st.aps = next
 }
 
 func copyMap(m map[string]string) map[string]string {
@@ -387,53 +767,232 @@ func copyMap(m map[string]string) map[string]string {
 	return out
 }
 
-// fetch runs the queries with bounded concurrency; every query has its
-// own timeout and all are evaluated at the same instant.
-func (r *Runtime) fetch(ctx context.Context, qs []Query, at time.Time) Fetched {
-	f := Fetched{At: at, Series: map[string][]Series{}, Errors: map[string]string{}, ByJob: map[string]string{}, Requests: len(qs)}
-	type result struct {
+func queriesKey(qs []Query) string {
+	h := sha256.New()
+	for _, q := range qs {
+		h.Write([]byte(q.PromQL + "\n"))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+var windowSuffix = regexp.MustCompile(`\[([0-9]+)s\]$`)
+
+func queryWindow(q string) time.Duration {
+	m := windowSuffix.FindStringSubmatch(q)
+	if m == nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(m[1])
+	return time.Duration(n) * time.Second
+}
+
+// incremental domains read their long windows in full only every
+// FullRefetch.
+var incremental = map[string]bool{"wan": true, DomainRemoteOB: true, DomainBusinessVLAN: true}
+
+// fetchDue requests the domains whose cadence elapsed (or whose request
+// set changed) and merges them into the cache. It returns the domains
+// requested and the number of requests.
+func (r *Runtime) fetchDue(ctx context.Context, st *wsState, qs map[string][]Query, now time.Time) (map[string]bool, int) {
+	due := map[string]bool{}
+	for d := range st.cache {
+		if _, ok := qs[d]; !ok {
+			delete(st.cache, d) // no longer configured
+		}
+	}
+	type job struct {
+		domain string
 		q      Query
+	}
+	var jobs []job
+	for _, d := range Domains {
+		list, ok := qs[d]
+		if !ok {
+			continue
+		}
+		dd := st.cache[d]
+		key := queriesKey(list)
+		if dd != nil && dd.key == key && now.Sub(dd.at) < Cadence(d) && !dd.at.After(now) {
+			continue
+		}
+		due[d] = true
+		full := dd == nil || dd.key != key || dd.err != "" || !incremental[d] || now.Sub(dd.fullAt) >= r.o.FullRefetch || dd.at.After(now)
+		var since time.Duration
+		if full {
+			dd = &domainData{key: key, series: map[string]*Series{}, fullAt: now}
+			st.cache[d] = dd
+		} else {
+			since = now.Sub(dd.at)
+		}
+		dd.err, dd.byJob = "", map[string]string{}
+		for _, q := range list {
+			if !full {
+				// Only the samples since the last read, with an overlap
+				// that covers late-ingested scrapes.
+				if inc := since + 2*Cadence(d) + 30*time.Second; inc < queryWindow(q.PromQL) {
+					q.PromQL = windowSuffix.ReplaceAllString(q.PromQL, "["+strconv.Itoa(int(inc/time.Second))+"s]")
+				}
+			}
+			jobs = append(jobs, job{domain: d, q: q})
+		}
+		dd.at = now
+	}
+	type result struct {
 		series []Series
 		err    string
 	}
-	results := make([]result, len(qs))
-	sem := make(chan struct{}, r.o.MaxConcurrent)
+	results := make([]result, len(jobs))
+	local := make(chan struct{}, r.o.MaxConcurrent)
 	var wg sync.WaitGroup
-	for i, q := range qs {
+	for i, j := range jobs {
 		wg.Add(1)
-		go func(i int, q Query) {
+		go func(i int, j job) {
 			defer wg.Done()
 			select {
-			case sem <- struct{}{}:
+			case local <- struct{}{}:
 			case <-ctx.Done():
-				results[i] = result{q: q, err: "timeout"}
+				results[i] = result{err: "timeout"}
 				return
 			}
-			defer func() { <-sem }()
+			defer func() { <-local }()
+			select {
+			case r.sem <- struct{}{}:
+			case <-ctx.Done():
+				results[i] = result{err: "timeout"}
+				return
+			}
+			defer func() { <-r.sem }()
 			c, cancel := context.WithTimeout(ctx, r.o.RequestTimeout)
 			defer cancel()
-			s, e := Fetch(c, r.o.Reader, q, at)
-			results[i] = result{q: q, series: s, err: e}
-		}(i, q)
+			s, e := Fetch(c, r.o.Reader, j.q, now)
+			results[i] = result{series: s, err: e}
+		}(i, j)
 	}
 	wg.Wait()
-	for _, res := range results {
-		d := res.q.Domain
-		if _, ok := f.Series[d]; !ok {
-			f.Series[d] = nil
-		}
+	for i, j := range jobs {
+		dd := st.cache[j.domain]
+		res := results[i]
 		if res.err != "" {
-			f.Errors[d] = res.err
-			if job := jobOf(res.q.PromQL); job != "" {
-				f.ByJob[job] = res.err
+			dd.err = res.err
+			if job := jobOf(j.q.PromQL); job != "" {
+				dd.byJob[job] = res.err
 			}
 			continue
 		}
-		f.Series[d] = append(f.Series[d], res.series...)
+		for _, s := range res.series {
+			k := seriesKey(s.Labels)
+			c := dd.series[k]
+			if c == nil {
+				c = &Series{Labels: s.Labels}
+				dd.series[k] = c
+			}
+			c.Samples = mergeSamples(c.Samples, s.Samples)
+		}
 	}
-	// gateway and resource keep the jobs whose requests worked (ByJob);
-	// their domain error marks the source partial.
+	// Trim to each domain's window and enforce the retained budget.
+	total := 0
+	for d, dd := range st.cache {
+		var w time.Duration
+		for _, q := range qs[d] {
+			if x := queryWindow(q.PromQL); x > w {
+				w = x
+			}
+		}
+		n := 0
+		for k, s := range dd.series {
+			i := sort.Search(len(s.Samples), func(i int) bool { return s.Samples[i].At.After(now.Add(-w)) })
+			s.Samples = s.Samples[i:]
+			if len(s.Samples) == 0 {
+				delete(dd.series, k)
+				continue
+			}
+			n += len(s.Samples)
+		}
+		dd.samples = n
+		total += n
+	}
+	if total > r.o.MaxRetainedSamples {
+		for d, dd := range st.cache {
+			if due[d] {
+				dd.series, dd.err, dd.samples = map[string]*Series{}, "budget_exceeded", 0
+			}
+		}
+	}
+	return due, len(jobs)
+}
+
+// fetched assembles the cached domains into one Fetched.
+func (r *Runtime) fetched(st *wsState, qs map[string][]Query, requests int) Fetched {
+	f := Fetched{Series: map[string][]Series{}, Errors: map[string]string{}, ByJob: map[string]string{}, Requests: requests, DomainAt: map[string]time.Time{}}
+	for d := range qs {
+		dd := st.cache[d]
+		if dd == nil {
+			continue
+		}
+		f.DomainAt[d] = dd.at
+		if dd.at.After(f.At) {
+			f.At = dd.at
+		}
+		keys := make([]string, 0, len(dd.series))
+		for k := range dd.series {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		list := make([]Series, 0, len(keys))
+		for _, k := range keys {
+			s := dd.series[k]
+			list = append(list, Series{Labels: s.Labels, Samples: append([]Sample(nil), s.Samples...)})
+		}
+		f.Series[d] = list
+		if dd.err != "" {
+			f.Errors[d] = dd.err
+		}
+		for j, e := range dd.byJob {
+			f.ByJob[j] = e
+		}
+	}
 	return f
+}
+
+func seriesKey(l map[string]string) string {
+	keys := make([]string, 0, len(l))
+	for k := range l {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	b := make([]byte, 0, 64)
+	for _, k := range keys {
+		b = append(b, k...)
+		b = append(b, 0)
+		b = append(b, l[k]...)
+		b = append(b, 0)
+	}
+	return string(b)
+}
+
+// mergeSamples merges two time-ordered sample lists of one series; a
+// timestamp read twice (the overlap) is one sample, the newer read wins.
+func mergeSamples(a, b []Sample) []Sample {
+	if len(a) == 0 {
+		return append([]Sample(nil), b...)
+	}
+	out := make([]Sample, 0, len(a)+len(b))
+	i, j := 0, 0
+	for i < len(a) || j < len(b) {
+		switch {
+		case j >= len(b) || i < len(a) && a[i].At.Before(b[j].At):
+			out = append(out, a[i])
+			i++
+		case i >= len(a) || b[j].At.Before(a[i].At):
+			out = append(out, b[j])
+			j++
+		default:
+			out = append(out, b[j])
+			i++
+			j++
+		}
+	}
+	return out
 }
 
 // jobOf extracts the job matcher of a selector built by selector().
@@ -452,15 +1011,33 @@ func jobOf(promql string) string {
 	return ""
 }
 
-// Run refreshes every Workspace each Interval until ctx ends.
+// Run refreshes every Workspace on each tick until ctx ends. Workspaces
+// refresh concurrently (their requests share the global bound); a
+// Workspace whose previous refresh is still running is skipped for that
+// tick, so a slow source delays only its own Workspace.
 func (r *Runtime) Run(ctx context.Context) {
 	tick := time.NewTicker(r.o.Interval)
 	defer tick.Stop()
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	for {
 		for _, ws := range r.Workspaces() {
-			if err := r.Refresh(ctx, ws); err != nil {
-				r.o.Logger.Warn("infra refresh failed", "workspace", ws, "error", "refresh_failed")
+			st := r.state(ws)
+			if st == nil {
+				continue
 			}
+			if !st.running.CompareAndSwap(false, true) {
+				r.skipped.Add(1)
+				continue
+			}
+			wg.Add(1)
+			go func(ws string, st *wsState) {
+				defer wg.Done()
+				defer st.running.Store(false)
+				if err := r.Refresh(ctx, ws); err != nil {
+					r.o.Logger.Warn("infra refresh failed", "workspace", ws, "error", "refresh_failed")
+				}
+			}(ws, st)
 		}
 		select {
 		case <-ctx.Done():

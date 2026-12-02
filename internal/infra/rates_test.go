@@ -45,7 +45,7 @@ func nulls(d Direction) int {
 func TestRatesNormalTrafficAndGenuineZero(t *testing.T) {
 	for _, r := range []RateRules{wanTestRules, obRules, vlanRule} {
 		raw := gen(end.Add(-20*time.Minute), end, 10*time.Second, linear(1e9))
-		d := ComputeDirection(raw, nil, nil, r, end, end.Add(time.Second))
+		d := ComputeDirection(raw, Evidence{}, r, end, end.Add(time.Second))
 		if d.Validity != "valid" || d.BPS == nil || math.Abs(*d.BPS-1e6) > 1e-6 || len(d.Points) != 31 || nulls(d) != 0 {
 			t.Fatalf("mode %d: %+v", r.Mode, d)
 		}
@@ -53,7 +53,7 @@ func TestRatesNormalTrafficAndGenuineZero(t *testing.T) {
 			t.Fatalf("sample time %s", *d.SampleAt)
 		}
 		zero := gen(end.Add(-20*time.Minute), end, 10*time.Second, func(time.Time) (float64, bool) { return 42, true })
-		z := ComputeDirection(zero, nil, nil, r, end, end)
+		z := ComputeDirection(zero, Evidence{}, r, end, end)
 		if z.Validity != "valid" || z.BPS == nil || *z.BPS != 0 {
 			t.Fatalf("genuine zero must be 0 and valid: %+v", z)
 		}
@@ -69,7 +69,7 @@ func TestRatesResetRebootGapAreBreaksNotTraffic(t *testing.T) {
 		return at.Sub(resetAt).Seconds() * 125000, true
 	})
 	for _, r := range []RateRules{wanTestRules, obRules, vlanRule} {
-		d := ComputeDirection(reset, nil, nil, r, end, end)
+		d := ComputeDirection(reset, Evidence{}, r, end, end)
 		for _, p := range d.Points {
 			if p.BPS != nil && math.Abs(*p.BPS-1e6) > 1e-6 {
 				t.Fatalf("mode %d: spike or repaired value %v at %s", r.Mode, *p.BPS, p.T)
@@ -93,7 +93,7 @@ func TestRatesResetRebootGapAreBreaksNotTraffic(t *testing.T) {
 		return "disc-2", true
 	}
 	grow := gen(end.Add(-20*time.Minute), end, 10*time.Second, linear(1e9))
-	d := ComputeDirection(grow, nil, epoch, obRules, end, end)
+	d := ComputeDirection(grow, Evidence{Segment: epoch}, obRules, end, end)
 	if d.Steps["reboot"] != 1 {
 		t.Fatalf("reboot steps %+v", d.Steps)
 	}
@@ -111,13 +111,13 @@ func TestRatesResetRebootGapAreBreaksNotTraffic(t *testing.T) {
 		}
 		return 1e9 + at.Sub(t0).Seconds()*125000, true
 	})
-	if d := ComputeDirection(missing, nil, nil, obRules, end.Add(-30*time.Second), end.Add(-30*time.Second)); last(d) != nil {
+	if d := ComputeDirection(missing, Evidence{}, obRules, end.Add(-30*time.Second), end.Add(-30*time.Second)); last(d) != nil {
 		t.Fatalf("OB rate across a missed scrape: %v", *last(d))
 	}
 	longGap := gen(end.Add(-20*time.Minute), end, 10*time.Second, func(at time.Time) (float64, bool) {
 		return 1e9 + at.Sub(t0).Seconds()*125000, at.Before(end.Add(-10*time.Minute)) || at.After(end.Add(-2*time.Minute))
 	})
-	d = ComputeDirection(longGap, nil, nil, wanTestRules, end, end)
+	d = ComputeDirection(longGap, Evidence{}, wanTestRules, end, end)
 	for _, p := range d.Points {
 		ts, _ := time.Parse(time.RFC3339Nano, p.T)
 		if ts.After(end.Add(-10*time.Minute).Add(time.Minute)) && ts.Before(end.Add(-2*time.Minute)) && p.BPS != nil {
@@ -131,28 +131,28 @@ func TestRatesInvalidDuplicateStaleInactive(t *testing.T) {
 	big := gen(end.Add(-5*time.Minute), end, 10*time.Second, func(at time.Time) (float64, bool) {
 		return float64(1<<53) + 1e6 + at.Sub(t0).Seconds()*125000, true
 	})
-	if d := ComputeDirection(big, nil, nil, wanTestRules, end, end); d.Validity == "valid" || d.Steps["invalid"] == 0 {
+	if d := ComputeDirection(big, Evidence{}, wanTestRules, end, end); d.Validity == "valid" || d.Steps["invalid"] == 0 {
 		t.Fatalf("beyond exact float: %+v", d)
 	}
 	// Two values at one sample time (duplicate series merged by mistake).
 	dup := gen(end.Add(-5*time.Minute), end, 10*time.Second, linear(1e9))
 	dup = append(dup, Sample{At: end, V: 5})
-	if d := ComputeDirection(dup, nil, nil, wanTestRules, end, end); last(d) == nil || d.SampleAt == nil || *d.SampleAt == stamp(end) {
+	if d := ComputeDirection(dup, Evidence{}, wanTestRules, end, end); last(d) == nil || d.SampleAt == nil || *d.SampleAt == stamp(end) {
 		// The duplicated newest sample is dropped; the previous sample serves.
 		t.Fatalf("duplicate sample time: %+v", d)
 	}
 	// Stale: the newest sample is older than the max age.
 	old := gen(end.Add(-20*time.Minute), end.Add(-50*time.Second), 10*time.Second, linear(1e9))
-	if d := ComputeDirection(old, nil, nil, obRules, end, end); d.Validity != "stale" || d.BPS != nil {
+	if d := ComputeDirection(old, Evidence{}, obRules, end, end); d.Validity != "stale" || d.BPS != nil {
 		t.Fatalf("stale: %+v", d)
 	}
-	if d := ComputeDirection(nil, nil, nil, obRules, end, end); d.Validity != "unknown" || d.Reason != "no_samples" {
+	if d := ComputeDirection(nil, Evidence{}, obRules, end, end); d.Validity != "unknown" || d.Reason != "no_samples" {
 		t.Fatalf("no samples: %+v", d)
 	}
 	// Interface not oper-up at the newest sample: no rate, not 0.
 	down := func(at time.Time) bool { return at.Before(end.Add(-15 * time.Second)) }
 	raw := gen(end.Add(-5*time.Minute), end, 10*time.Second, linear(1e9))
-	if d := ComputeDirection(raw, down, nil, obRules, end, end); d.BPS != nil || d.Reason != "interface_not_active" {
+	if d := ComputeDirection(raw, Evidence{Active: down}, obRules, end, end); d.BPS != nil || d.Reason != "interface_not_active" {
 		t.Fatalf("inactive: %+v", d)
 	}
 }
@@ -163,8 +163,54 @@ func TestRatesInvalidDuplicateStaleInactive(t *testing.T) {
 func TestRatesUseRealSampleTimes(t *testing.T) {
 	raw := []Sample{{At: end.Add(-50 * time.Second), V: 0}, {At: end.Add(-37 * time.Second), V: 125000 * 13},
 		{At: end.Add(-2 * time.Second), V: 125000 * 48}}
-	d := ComputeDirection(raw, nil, nil, wanTestRules, end, end)
+	d := ComputeDirection(raw, Evidence{}, wanTestRules, end, end)
 	if d.BPS == nil || math.Abs(*d.BPS-1e6) > 1e-6 {
 		t.Fatalf("irregular samples: %+v", d)
+	}
+}
+
+// B2-R02: the current value is evaluated at the refresh instant, not at
+// the last 30 s grid point: the newest sample is never ignored.
+func TestRatesCurrentValueAtEvaluationInstant(t *testing.T) {
+	at := end.Add(29 * time.Second) // 10:00:29-like: grid point is end
+	raw := gen(end.Add(-20*time.Minute), end.Add(20*time.Second), 10*time.Second, linear(1e9))
+	d := ComputeDirection(raw, Evidence{}, wanTestRules, at, at)
+	if d.SampleAt == nil || *d.SampleAt != stamp(end.Add(20*time.Second)) || !near(d.BPS, 1e6) {
+		t.Fatalf("newest sample ignored: %+v", d)
+	}
+	if last := d.Points[len(d.Points)-1]; last.T != stamp(end) {
+		t.Fatalf("grid end %s", last.T)
+	}
+}
+
+// B2-R02: duplicates and unattributable samples break the series; the
+// continuity of the current value is stated.
+func TestRatesDuplicatesUnattributedAndContinuity(t *testing.T) {
+	raw := gen(end.Add(-5*time.Minute), end, 10*time.Second, linear(1e9))
+	mid := end.Add(-30 * time.Second)
+	raw = append(raw, Sample{At: mid, V: 7})
+	d := ComputeDirection(raw, Evidence{}, wanTestRules, end, end)
+	if d.Steps["duplicate"] != 1 || d.BPS != nil {
+		// The 1 m window spans the duplicate: no rate.
+		t.Fatalf("duplicate inside the window: %+v", d)
+	}
+	// A sample outside the subject's binding (another holder) is not
+	// attributable: the rate spanning it is not stated.
+	raw = gen(end.Add(-5*time.Minute), end, 10*time.Second, linear(1e9))
+	ev := Evidence{Segment: func(at time.Time) (string, bool) { return "s", !at.Equal(end.Add(-20 * time.Second)) }}
+	if d := ComputeDirection(raw, ev, wanTestRules, end, end); d.BPS != nil || d.Steps["unattributed"] == 0 {
+		t.Fatalf("unattributed sample used: %+v", d)
+	}
+	ev.Segment = func(at time.Time) (string, bool) { return "s", at.After(end.Add(-95 * time.Second)) }
+	if d := ComputeDirection(raw, ev, wanTestRules, end, end); d.BPS == nil || d.Reason != "" || d.Continuity != "unverified" {
+		t.Fatalf("attributed tail: %+v", d)
+	}
+	ev.Confirmed = func(time.Time) bool { return true }
+	if d := ComputeDirection(raw, ev, wanTestRules, end, end); d.Continuity != "confirmed" {
+		t.Fatalf("continuity: %+v", d)
+	}
+	ev.Confirmed = func(at time.Time) bool { return !at.Equal(end) }
+	if d := ComputeDirection(raw, ev, wanTestRules, end, end); d.Continuity != "unverified" || d.BPS == nil {
+		t.Fatalf("partial evidence: %+v", d)
 	}
 }

@@ -4519,6 +4519,13 @@
             "additionalProperties": {
               "type": "integer"
             }
+          },
+          "continuity": {
+            "type": "string",
+            "enum": [
+              "confirmed",
+              "unverified"
+            ]
           }
         }
       },
@@ -4604,6 +4611,12 @@
           },
           "source": {
             "type": "string"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "port_id": {
+            "type": "string"
           }
         }
       },
@@ -4653,7 +4666,9 @@
           "resources",
           "wireless",
           "discovery",
-          "sources"
+          "sources",
+          "config_generation",
+          "scope"
         ],
         "properties": {
           "schema": {
@@ -4680,10 +4695,7 @@
           "summary": {
             "type": "object",
             "required": [
-              "state",
-              "all_good",
               "domains",
-              "monitoring_confidence",
               "isp_online",
               "isp_total",
               "infra_total",
@@ -4691,33 +4703,10 @@
               "infra_down",
               "infra_unknown",
               "device_anomalies",
-              "ap_anomalies"
+              "ap_anomalies",
+              "isp_counted"
             ],
             "properties": {
-              "state": {
-                "type": "string",
-                "enum": [
-                  "healthy",
-                  "degraded",
-                  "down",
-                  "unknown",
-                  "stale",
-                  "pending",
-                  "unconfigured",
-                  "historical"
-                ]
-              },
-              "all_good": {
-                "type": "boolean"
-              },
-              "monitoring_confidence": {
-                "type": "string",
-                "enum": [
-                  "complete",
-                  "partial",
-                  "none"
-                ]
-              },
               "domains": {
                 "type": "array",
                 "items": {
@@ -4725,7 +4714,8 @@
                   "required": [
                     "domain",
                     "state",
-                    "key"
+                    "key",
+                    "confidence"
                   ],
                   "properties": {
                     "domain": {
@@ -4749,6 +4739,26 @@
                     },
                     "key": {
                       "type": "boolean"
+                    },
+                    "confidence": {
+                      "type": "string",
+                      "enum": [
+                        "complete",
+                        "partial",
+                        "none"
+                      ]
+                    },
+                    "source_at": {
+                      "type": "string"
+                    },
+                    "valid_until": {
+                      "type": "string"
+                    },
+                    "unverified": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
                     }
                   },
                   "additionalProperties": false
@@ -4780,6 +4790,9 @@
               },
               "ap_anomalies": {
                 "type": "integer"
+              },
+              "isp_counted": {
+                "type": "integer"
               }
             },
             "additionalProperties": false
@@ -4807,7 +4820,8 @@
                     "in_utilization",
                     "out_utilization",
                     "quality",
-                    "source"
+                    "source",
+                    "binding"
                   ],
                   "properties": {
                     "id": {
@@ -4865,11 +4879,28 @@
                         "unknown",
                         "duplicate_series",
                         "no_identity",
-                        "source_error"
+                        "source_error",
+                        "historical",
+                        "no_device_binding",
+                        "binding_mismatch",
+                        "workspace_inactive"
                       ]
                     },
                     "source": {
                       "type": "string"
+                    },
+                    "binding": {
+                      "type": "string",
+                      "description": "B0 attribution state of the line's (device, ifIndex) at the evaluation instant."
+                    },
+                    "device_id": {
+                      "type": "string"
+                    },
+                    "port_id": {
+                      "type": "string"
+                    },
+                    "ambiguous": {
+                      "type": "boolean"
                     }
                   }
                 }
@@ -4881,7 +4912,8 @@
                   "out_bps",
                   "complete",
                   "counted_lines",
-                  "valid_lines"
+                  "valid_lines",
+                  "ambiguous_lines"
                 ],
                 "properties": {
                   "in_bps": {
@@ -4904,6 +4936,22 @@
                   },
                   "valid_lines": {
                     "type": "integer"
+                  },
+                  "ambiguous_lines": {
+                    "type": "integer"
+                  },
+                  "continuity": {
+                    "type": "string",
+                    "enum": [
+                      "confirmed",
+                      "unverified"
+                    ]
+                  },
+                  "in_points": {
+                    "type": "array"
+                  },
+                  "out_points": {
+                    "type": "array"
                   }
                 }
               },
@@ -4991,14 +5039,20 @@
                 "loss",
                 "valid_samples",
                 "window_seconds",
-                "source"
+                "source",
+                "reachability",
+                "quality",
+                "rtt_samples",
+                "coverage",
+                "consecutive_failures",
+                "interval_seconds"
               ],
               "properties": {
                 "state": {
                   "type": "string",
                   "enum": [
                     "up",
-                    "lossy",
+                    "degraded",
                     "down",
                     "stale",
                     "unknown"
@@ -5036,6 +5090,53 @@
                 },
                 "window_seconds": {
                   "type": "integer"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "reachability": {
+                  "type": "string",
+                  "enum": [
+                    "up",
+                    "down",
+                    "stale",
+                    "unknown"
+                  ]
+                },
+                "reachability_reason": {
+                  "type": "string"
+                },
+                "quality": {
+                  "type": "string",
+                  "enum": [
+                    "good",
+                    "degraded",
+                    "unknown"
+                  ]
+                },
+                "quality_reason": {
+                  "type": "string"
+                },
+                "rtt_samples": {
+                  "type": "integer"
+                },
+                "coverage": {
+                  "type": "number"
+                },
+                "consecutive_failures": {
+                  "type": "integer"
+                },
+                "interval_seconds": {
+                  "type": "number"
+                },
+                "scope": {
+                  "type": "string"
+                },
+                "sample_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               }
             }
@@ -5080,6 +5181,12 @@
                     "partial",
                     "unconfigured"
                   ]
+                },
+                "source_at": {
+                  "type": "string"
+                },
+                "last_success": {
+                  "type": "string"
                 }
               }
             }
@@ -5092,6 +5199,12 @@
           },
           "compute_ms": {
             "type": "number"
+          },
+          "config_generation": {
+            "type": "integer"
+          },
+          "scope": {
+            "type": "string"
           }
         }
       },
@@ -5102,7 +5215,11 @@
           "addresses_redacted",
           "age_seconds",
           "freshness",
-          "state"
+          "state",
+          "all_good",
+          "monitoring_confidence",
+          "expired_domains",
+          "runtime"
         ],
         "properties": {
           "snapshot": {
@@ -5149,6 +5266,47 @@
           },
           "last_refresh_error": {
             "type": "string"
+          },
+          "all_good": {
+            "type": "boolean",
+            "description": "Read-time verdict: healthy, complete confidence and no expired key domain."
+          },
+          "monitoring_confidence": {
+            "type": "string",
+            "enum": [
+              "complete",
+              "partial",
+              "none"
+            ]
+          },
+          "expired_domains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "runtime": {
+            "type": "object",
+            "required": [
+              "config_generation",
+              "dropped_reports",
+              "binding_changes"
+            ],
+            "properties": {
+              "config_generation": {
+                "type": "integer"
+              },
+              "dropped_reports": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "integer"
+                }
+              },
+              "binding_changes": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false
           }
         },
         "additionalProperties": false

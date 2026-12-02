@@ -368,7 +368,12 @@ func (e *Engine) runInventory(ctx context.Context, info sched.RunInfo, ws string
 	defer end()
 	address := t.Address.String()
 	e.seedEpoch(sub, ws, address)
-	e.publishWAN(sub, ws, address, caps, r)
+	// B2-R03: the WAN evidence is handed over only after this run's
+	// identity intake decided (accepted, isolated, late or failed), so a
+	// first discovery is attributed to the identity it just created and a
+	// run whose identity was not accepted never becomes trusted WAN
+	// evidence.
+	wan := func(accepted bool, reason string) { e.publishWAN(sub, ws, address, caps, r, accepted, reason) }
 	conv := snmp.Convert(ws, CollectorID, snmp.TargetMeta{Address: address, Kind: t.Kind, Role: t.Role}, r, e.d.Epochs)
 	for k, n := range conv.Gaps {
 		e.count(e.gaps, k, int64(n))
@@ -394,15 +399,18 @@ func (e *Engine) runInventory(ctx context.Context, info sched.RunInfo, ws string
 		if err != nil {
 			e.count(e.counters, "refresh_errors", 1)
 			out.Status, out.ErrorCategory = sched.StatusError, "intake"
+			wan(false, "intake_error")
 			return out
 		}
 		switch rr.Status {
 		case inventory.RefreshApplied:
 			e.count(e.counters, "observations_refreshed", 1)
+			wan(true, "")
 			e.submitNeighbors(sub, ws, memo.device, t, r)
 			return out
 		case inventory.RefreshLate:
 			e.count(e.counters, "refresh_late", 1)
+			wan(false, "identity_late")
 			return out
 		}
 		e.count(e.refreshStale(), rr.Reason, 1)
@@ -417,6 +425,7 @@ func (e *Engine) runInventory(ctx context.Context, info sched.RunInfo, ws string
 		state, err := e.d.Inventory.IsolationState(sub, ws, memo.review, address)
 		if err == nil && state == memo.isolation {
 			e.count(e.counters, "intake_unchanged_suppressed", 1)
+			wan(false, "identity_isolated")
 			return out
 		}
 		if err != nil {
@@ -434,6 +443,7 @@ func (e *Engine) runInventory(ctx context.Context, info sched.RunInfo, ws string
 	if err != nil {
 		e.count(e.counters, "intake_errors", 1)
 		out.Status, out.ErrorCategory = sched.StatusError, "intake"
+		wan(false, "intake_error")
 		return out
 	}
 	e.count(e.qualities, conv.Envelope.Quality, 1)
@@ -450,6 +460,16 @@ func (e *Engine) runInventory(ctx context.Context, info sched.RunInfo, ws string
 		delete(e.submitted, key)
 	}
 	e.mu.Unlock()
+	switch res.Ingest.Disposition {
+	case inventory.DispositionCreated, inventory.DispositionAttached, inventory.DispositionRefreshed:
+		wan(device != "", "identity_unresolved")
+	case inventory.DispositionIsolated:
+		wan(false, "identity_isolated")
+	case inventory.DispositionLate:
+		wan(false, "identity_late")
+	default:
+		wan(false, "identity_not_accepted")
+	}
 	if device == "" || res.Ingest.Disposition == inventory.DispositionLate || res.Ingest.Disposition == inventory.DispositionIsolated {
 		// Review, rejected or late: the device's current state is not this
 		// observation, so neither are its neighbours.
@@ -599,11 +619,15 @@ func (e *Engine) runFDB(ctx context.Context, info sched.RunInfo, ws string, t Ta
 func (e *Engine) SetWANSink(s WANSink) { e.d.WAN = s }
 
 // publishWAN hands the run's WAN evidence to the infra runtime inside the
-// commit window, only for an active Workspace. Ports are attached only for
-// a confirmed attribution (B1-R02); otherwise the lines carry no device or
-// port. A run without complete IF-MIB and WAN tables is reported as
-// incomplete: the last complete discovery stays in force.
-func (e *Engine) publishWAN(ctx context.Context, ws, address string, caps map[string]bool, r snmp.Report) {
+// commit window, after the run's identity intake, only for an active
+// Workspace. The report is confirmed only when the intake accepted this
+// run's identity (accepted) and the database then shows a verified, not
+// retired holder continuing this boot (B1-R02); only then does it carry a
+// device and ports. Otherwise it is unconfirmed with the reason: its lines
+// are kept apart and never counted. A run without complete IF-MIB and WAN
+// tables is reported as incomplete: the last complete discovery stays in
+// force.
+func (e *Engine) publishWAN(ctx context.Context, ws, address string, caps map[string]bool, r snmp.Report, accepted bool, reason string) {
 	if e.d.WAN == nil || !caps[snmp.CapWAN] || !e.d.WAN.WantsWAN(ws, address) {
 		return
 	}
@@ -622,11 +646,21 @@ func (e *Engine) publishWAN(ctx context.Context, ws, address string, caps map[st
 	default:
 		rep.Complete, rep.Evidence = true, *r.WAN
 	}
-	attr, err := e.attribute(ctx, ws, address, r)
-	if err != nil {
-		e.count(e.counters, "wan_attribution_errors", 1)
-	} else if attr.Confirmed {
-		rep.DeviceID, rep.Ports = attr.DeviceID, attr.Ports
+	rep.Reason = reason
+	if accepted {
+		attr, err := e.attribute(ctx, ws, address, r)
+		switch {
+		case err != nil:
+			e.count(e.counters, "wan_attribution_errors", 1)
+			rep.Reason = "attribution_read_failed"
+		case attr.Confirmed:
+			rep.DeviceID, rep.Ports, rep.Confirmed, rep.Reason = attr.DeviceID, attr.Ports, true, ""
+		default:
+			rep.Reason = "identity_not_confirmed"
+		}
+	}
+	if !rep.Confirmed {
+		e.count(e.counters, "wan_reports_unconfirmed", 1)
 	}
 	if e.d.WAN.SubmitWAN(ws, rep) {
 		e.count(e.counters, "wan_reports", 1)

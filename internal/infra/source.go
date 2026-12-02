@@ -37,7 +37,7 @@ var allowedRawMetrics = map[string]bool{
 
 // trustedJobs are the V1 jobs whose labels the domain trusts.
 var trustedJobs = map[string]bool{
-	"firewall-snmp": true, "infra-switch-ifmib": true, "infra-fw-ha-snmp": true, "infra-switch-resources": true,
+	"firewall-snmp": true, "infra-fw-snmp": true, "infra-switch-ifmib": true, "infra-fw-ha-snmp": true, "infra-switch-resources": true,
 	"infra-switch-snmp": true, "infra-ap-ping": true, "unifi": true,
 	"infra-core-ping": true, "infra-dist-ping": true, "infra-fw-ping": true, "infra-fw-unit-ping": true,
 	"infra-isp-ping": true, "infra-srv-ping": true, "custom-ping": true,

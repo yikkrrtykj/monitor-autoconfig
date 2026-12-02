@@ -1,6 +1,8 @@
 package infra
 
 import (
+	"math"
+	"sort"
 	"strconv"
 	"time"
 )
@@ -25,27 +27,58 @@ func wanRules(interval time.Duration) RateRules {
 	return RateRules{Mode: ModeWindow, Window: time.Minute, MaxGap: time.Minute, MaxAge: age}
 }
 
-// WANQuery builds the single WAN request of a refresh: raw In/Out
-// counters of every line with a target and ifIndex, over the trend
-// window plus the rate window.
-func WANQuery(lines []Line) (Query, bool) {
-	var targets, indexes []string
+// WANUptimeJob is the V1 job of the firewall's sysUpTime (system_uptime
+// module, address in target_ip, SNMP_UPTIME_SCRAPE_INTERVAL default 600 s).
+const (
+	WANUptimeJob    = "infra-fw-snmp"
+	wanUptimeWindow = TrendWindow + time.Minute + 20*time.Minute
+)
+
+// wanTargets returns the targets and ifIndexes of the lines with traffic.
+func wanTargets(lines []Line) (targets, indexes []string) {
 	for _, l := range lines {
-		if l.MetricTarget == "" || l.MetricIfIndex <= 0 || l.State == LineHistorical {
+		if l.MetricTarget == "" || l.MetricIfIndex <= 0 || l.State == LineHistorical || l.State == LineUnbound {
 			continue
 		}
 		targets = append(targets, l.MetricTarget)
 		indexes = append(indexes, strconv.Itoa(l.MetricIfIndex))
 	}
+	return targets, indexes
+}
+
+// WANQueries builds the WAN requests of a refresh: raw In/Out counters
+// and ifCounterDiscontinuityTime of every line (one request), the scrape
+// up of the targets, and the firewall sysUpTime (boot evidence), over the
+// trend window plus the rate window.
+func WANQueries(lines []Line) []Query {
+	targets, indexes := wanTargets(lines)
 	if len(targets) == 0 {
-		return Query{}, false
+		return nil
 	}
-	sel, err := selector([]string{"ifHCInOctets", "ifHCOutOctets"}, WANJob,
-		[][3]string{inSet(WANTargetLabel, targets, false), inSet(WANIfIndexLabel, indexes, false)}, TrendWindow+time.Minute)
-	if err != nil {
-		return Query{}, false
+	var out []Query
+	if sel, err := selector([]string{"ifHCInOctets", "ifHCOutOctets", "ifCounterDiscontinuityTime"}, WANJob,
+		[][3]string{inSet(WANTargetLabel, targets, false), inSet(WANIfIndexLabel, indexes, false)}, TrendWindow+time.Minute); err == nil {
+		out = append(out, Query{Domain: "wan", PromQL: sel})
 	}
-	return Query{Domain: "wan", PromQL: sel}, true
+	if sel, err := selector([]string{"up"}, WANJob, [][3]string{inSet(WANTargetLabel, targets, false)}, TrendWindow+time.Minute); err == nil {
+		out = append(out, Query{Domain: "wan", PromQL: sel})
+	}
+	if sel, err := selector([]string{"sysUpTime"}, WANUptimeJob, [][3]string{inSet("target_ip", targets, false)}, wanUptimeWindow); err == nil {
+		out = append(out, Query{Domain: "wan", PromQL: sel})
+	}
+	return out
+}
+
+// WANSubjects are the attribution subjects of the lines (B2-R01).
+func WANSubjects(lines []Line) []Subject {
+	var out []Subject
+	for _, l := range lines {
+		if l.MetricTarget == "" || l.MetricIfIndex <= 0 || l.State == LineHistorical || l.State == LineUnbound {
+			continue
+		}
+		out = append(out, Subject{Key: l.ID, Address: l.MetricTarget, IfIndex: l.MetricIfIndex})
+	}
+	return out
 }
 
 // WANLine is one line with its traffic.
@@ -63,6 +96,9 @@ type WANLine struct {
 	// source_error, historical.
 	Quality string `json:"quality"`
 	Source  string `json:"source"`
+	// Binding is the attribution state of the line's interface (bound,
+	// unbound, no_port, untrusted, changed, ...; B2-R01).
+	Binding string `json:"binding"`
 }
 
 // WANTotal is the WAN sum over counted lines (VIP / logical lines only,
@@ -73,11 +109,16 @@ type WANTotal struct {
 	// Complete is true only when every counted line has a valid rate;
 	// otherwise the total is not stated (no partial sum is shown as the
 	// total).
-	Complete     bool    `json:"complete"`
-	CountedLines int     `json:"counted_lines"`
-	ValidLines   int     `json:"valid_lines"`
-	InPoints     []Point `json:"in_points"`
-	OutPoints    []Point `json:"out_points"`
+	Complete     bool `json:"complete"`
+	CountedLines int  `json:"counted_lines"`
+	// Continuity: confirmed when every summed rate is, else unverified.
+	Continuity string `json:"continuity,omitempty"`
+	// Ambiguous counts counted lines left out of the total because their
+	// identity is ambiguous (B2-R03); the total is then not complete.
+	Ambiguous  int     `json:"ambiguous_lines"`
+	ValidLines int     `json:"valid_lines"`
+	InPoints   []Point `json:"in_points"`
+	OutPoints  []Point `json:"out_points"`
 }
 
 // WANResult is the WAN domain of a snapshot.
@@ -87,33 +128,43 @@ type WANResult struct {
 	Error string    `json:"error,omitempty"`
 }
 
-// ComputeWAN computes line traffic from raw counter series. series is the
-// result of WANQuery (nil with fetchErr set on failure).
-func ComputeWAN(lines []Line, series []Series, fetchErr string, interval time.Duration, end, now time.Time) WANResult {
+// ComputeWAN computes line traffic from raw series (WANQueries) and the
+// attribution of each line. fetchErr is the error of any WAN request: a
+// partial source never yields a rate.
+func ComputeWAN(lines []Line, series []Series, fetchErr string, bind Bindings, interval time.Duration, end, now time.Time) WANResult {
 	res := WANResult{Lines: []WANLine{}, Error: fetchErr}
 	rules := wanRules(interval)
+	idx := byTarget(series, WANTargetLabel)
+	uptime := byTarget(series, "target_ip")
 	for _, l := range lines {
-		wl := WANLine{Line: l, Source: WANJob}
+		wl := WANLine{Line: l, Source: WANJob, Binding: BindingUnbound}
+		b := bind.Get(l.ID)
+		if l.MetricTarget != "" && l.State != LineUnbound && l.State != LineHistorical {
+			wl.Binding = b.State
+		}
 		switch {
+		case l.State == LineHistorical:
+			wl.Quality = "historical"
 		case l.State == LineUnbound || l.MetricTarget == "":
 			wl.Quality = "no_identity"
 		case fetchErr != "":
 			wl.Quality = "source_error"
+		case !bind.Active:
+			wl.Quality, wl.Binding = "workspace_inactive", BindingInactive
+		case b.State != BindingBound:
+			wl.Quality = "no_device_binding"
 		default:
-			want := map[string]string{"job": WANJob, WANTargetLabel: l.MetricTarget, WANIfIndexLabel: strconv.Itoa(l.MetricIfIndex)}
-			in := pick(series, with(want, "__name__", "ifHCInOctets"))
-			out := pick(series, with(want, "__name__", "ifHCOutOctets"))
-			if len(in) > 1 || len(out) > 1 {
-				// Duplicate series of one interface are never chosen or summed.
-				wl.Quality = "duplicate_series"
-				break
-			}
-			from := parseStamp(l.ValidFrom)
-			wl.In = attributed(ComputeDirection(samplesOf(in), nil, nil, rules, end, now), from)
-			wl.Out = attributed(ComputeDirection(samplesOf(out), nil, nil, rules, end, now), from)
-			wl.Quality = directionQuality(wl.In, wl.Out)
-			if l.State == LineStale && wl.Quality == "ok" {
-				wl.Quality = "ok_inventory_stale"
+			seg, ok := b.SegmentAt(end)
+			switch {
+			case !ok:
+				wl.Quality = "no_device_binding"
+			case l.DeviceID != "" && l.DeviceID != seg.DeviceID || l.PortID != "" && l.PortID != seg.PortID:
+				// The inventory names another device or port than the
+				// trusted binding: neither is served as current.
+				wl.Quality = "binding_mismatch"
+			default:
+				wl.DeviceID, wl.PortID = seg.DeviceID, seg.PortID
+				wl.Quality = wanDirections(&wl, b, idx, uptime, rules, end, now)
 			}
 		}
 		if wl.Quality != "ok" && wl.Quality != "ok_inventory_stale" {
@@ -124,6 +175,109 @@ func ComputeWAN(lines []Line, series []Series, fetchErr string, interval time.Du
 	}
 	res.Total = wanTotal(res.Lines, end)
 	return res
+}
+
+func wanDirections(wl *WANLine, b Binding, idx, uptime map[string][]Series, rules RateRules, end, now time.Time) string {
+	l := wl.Line
+	mine := idx[WANJob+"|"+l.MetricTarget]
+	want := map[string]string{"job": WANJob, WANTargetLabel: l.MetricTarget, WANIfIndexLabel: strconv.Itoa(l.MetricIfIndex)}
+	in := pick(mine, with(want, "__name__", "ifHCInOctets"))
+	out := pick(mine, with(want, "__name__", "ifHCOutOctets"))
+	disc := pick(mine, with(want, "__name__", "ifCounterDiscontinuityTime"))
+	up := pick(mine, map[string]string{"__name__": "up", "job": WANJob, WANTargetLabel: l.MetricTarget})
+	upt := pick(uptime[WANUptimeJob+"|"+l.MetricTarget], map[string]string{"__name__": "sysUpTime", "job": WANUptimeJob, "target_ip": l.MetricTarget})
+	if len(in) > 1 || len(out) > 1 || len(disc) > 1 || len(up) > 1 || len(upt) > 1 {
+		// Duplicate series of one interface are never chosen or summed.
+		return "duplicate_series"
+	}
+	ev := wanEvidence(b, samplesOf(disc), samplesOf(up), boots(samplesOf(upt)))
+	wl.In = ComputeDirection(samplesOf(in), ev, rules, end, now)
+	wl.Out = ComputeDirection(samplesOf(out), ev, rules, end, now)
+	q := directionQuality(wl.In, wl.Out)
+	if l.State == LineStale && q == "ok" {
+		q = "ok_inventory_stale"
+	}
+	return q
+}
+
+// wanEvidence builds the per-sample evidence of one WAN interface: the
+// attribution segment, the discontinuity value (required at every sample
+// when the series exists), the boot instant from sysUpTime, and the
+// scrape up at the same timestamp (V1 requires up at the sample time).
+func wanEvidence(b Binding, disc, up []Sample, bootAt []time.Time) Evidence {
+	haveDisc, haveUp := len(disc) > 0, len(up) > 0
+	ev := Evidence{}
+	if haveUp {
+		ev.Active = func(at time.Time) bool { v, ok := valueAt(up, at); return ok && v == 1 }
+	}
+	ev.Segment = func(at time.Time) (string, bool) {
+		seg, ok := b.SegmentAt(at)
+		if !ok {
+			return "", false
+		}
+		key := seg.Key()
+		if haveDisc {
+			v, ok := valueAt(disc, at)
+			if !ok {
+				return "", false
+			}
+			key += "|d" + strconv.FormatFloat(v, 'f', -1, 64)
+		}
+		if bt := bootBefore(bootAt, at); !bt.IsZero() {
+			key += "|b" + strconv.FormatInt(bt.Unix(), 10)
+		}
+		return key, true
+	}
+	ev.Confirmed = func(at time.Time) bool {
+		if !haveDisc || !haveUp {
+			return false
+		}
+		_, ok := valueAt(disc, at)
+		u, ok2 := valueAt(up, at)
+		return ok && ok2 && u == 1
+	}
+	return ev
+}
+
+// bootSlack absorbs scrape jitter when two sysUpTime samples state the
+// same boot instant.
+const bootSlack = 10 * time.Second
+
+// boots derives the distinct boot instants (sample time - sysUpTime) of a
+// device. A 32-bit sysUpTime wrap reads as a boot: the series breaks,
+// which is conservative.
+func boots(upt []Sample) []time.Time {
+	var out []time.Time
+	for _, s := range upt {
+		if s.V < 0 || math.IsNaN(s.V) || math.IsInf(s.V, 0) {
+			continue
+		}
+		bt := s.At.Add(-time.Duration(s.V * float64(10*time.Millisecond)))
+		if n := len(out); n > 0 && absDur(bt.Sub(out[n-1])) <= bootSlack {
+			continue
+		}
+		out = append(out, bt)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Before(out[j]) })
+	return out
+}
+
+func absDur(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
+}
+
+func bootBefore(bs []time.Time, at time.Time) time.Time {
+	var out time.Time
+	for _, b := range bs {
+		if b.After(at) {
+			break
+		}
+		out = b
+	}
+	return out
 }
 
 func with(m map[string]string, k, v string) map[string]string {
@@ -147,24 +301,6 @@ func parseStamp(s string) time.Time {
 		return time.Time{}
 	}
 	return t
-}
-
-// attributed drops trend points before the line's current generation
-// started: they belong to another port or device (history is never
-// stitched across a generation).
-func attributed(d Direction, from time.Time) Direction {
-	if from.IsZero() {
-		return d
-	}
-	for i, p := range d.Points {
-		if t := parseStamp(p.T); t.Before(from.Add(time.Minute)) {
-			d.Points[i].BPS = nil
-		}
-	}
-	if d.SampleAt != nil && parseStamp(*d.SampleAt).Before(from) {
-		d.BPS, d.SampleAt, d.Validity, d.Reason = nil, nil, "unknown", "before_generation"
-	}
-	return d
 }
 
 func emptyDirection(d Direction, reason string, end time.Time) Direction {
@@ -228,21 +364,32 @@ func wanTotal(lines []WANLine, end time.Time) WANTotal {
 		}
 	}
 	t.CountedLines = len(counted)
+	for _, l := range lines {
+		if l.Ambiguous && l.State != LineHistorical {
+			t.Ambiguous++
+		}
+	}
 	if len(counted) == 0 {
 		t.InPoints, t.OutPoints = grid(end), grid(end)
 		return t
 	}
 	var in, out float64
+	t.Continuity = "confirmed"
 	for _, l := range counted {
 		if l.In.BPS != nil && l.Out.BPS != nil {
 			t.ValidLines++
 			in += *l.In.BPS
 			out += *l.Out.BPS
+			if l.In.Continuity != "confirmed" || l.Out.Continuity != "confirmed" {
+				t.Continuity = "unverified"
+			}
 		}
 	}
-	if t.ValidLines == t.CountedLines {
+	if t.ValidLines == t.CountedLines && t.Ambiguous == 0 {
 		t.Complete = true
 		t.InBPS, t.OutBPS = &in, &out
+	} else {
+		t.Continuity = ""
 	}
 	sum := func(get func(WANLine) []Point) []Point {
 		ref := grid(end)
@@ -266,6 +413,11 @@ func wanTotal(lines []WANLine, end time.Time) WANTotal {
 			pts = append(pts, pt)
 		}
 		return pts
+	}
+	if t.Ambiguous > 0 {
+		// A total missing an ambiguous exit is not the WAN total.
+		t.InPoints, t.OutPoints = grid(end), grid(end)
+		return t
 	}
 	t.InPoints = sum(func(l WANLine) []Point { return l.In.Points })
 	t.OutPoints = sum(func(l WANLine) []Point { return l.Out.Points })

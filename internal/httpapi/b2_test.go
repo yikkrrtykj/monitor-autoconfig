@@ -61,8 +61,11 @@ func TestInfraRoute(t *testing.T) {
 	snap := full["snapshot"].(map[string]any)
 	sum := snap["summary"].(map[string]any)
 	// No data: unknown, never healthy, never zero traffic.
-	if full["addresses_redacted"] != false || sum["all_good"] != false || sum["state"] == "healthy" {
-		t.Fatalf("summary %v", sum)
+	// The verdict is the read-time one on the view; the body carries the
+	// per-domain verdicts only, so the two never contradict.
+	if full["addresses_redacted"] != false || full["all_good"] != false || full["state"] == "healthy" ||
+		full["monitoring_confidence"] == "complete" || sum["all_good"] != nil || sum["state"] != nil {
+		t.Fatalf("summary %v / view %v %v %v", sum, full["state"], full["all_good"], full["monitoring_confidence"])
 	}
 	wan := snap["wan"].(map[string]any)
 	if total := wan["total"].(map[string]any); total["in_bps"] != nil || total["complete"] != false {

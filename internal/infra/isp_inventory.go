@@ -24,6 +24,14 @@ const (
 	LineUnbound    = "unbound"    // no target + ifIndex: traffic cannot be attributed
 )
 
+// Generation semantics (B2-R03). A line's Generation starts at 1 when its
+// key first appears and increases on every change of its trusted
+// (DeviceID, PortID) binding, including none -> confirmed (binding
+// gained), confirmed -> another device or port (changed) and confirmed
+// -> none (binding lost). The ended generation goes to History with the
+// reason; traffic is attributed to a generation only from its ValidFrom
+// and, sample by sample, to the B0 binding segments (binding.go).
+
 // Line observation roles (HA dedup).
 const (
 	ObservationLogical = "logical" // the VIP / single unit: counted in WAN totals
@@ -70,11 +78,15 @@ type Line struct {
 	StateReason      string   `json:"state_reason,omitempty"`
 	ValidFrom        string   `json:"valid_from,omitempty"`
 	ValidTo          string   `json:"valid_to,omitempty"`
+	// Ambiguous is set when two logical lines share one WAN IP without
+	// cluster or line evidence telling whether they are one exit: neither
+	// is counted and the WAN total is not complete (no first-wins).
+	Ambiguous bool `json:"ambiguous,omitempty"`
 }
 
 // Counted reports whether the line takes part in WAN totals.
 func (l Line) Counted() bool {
-	return l.State != LineHistorical && l.State != LineUnbound && l.Observation == ObservationLogical && l.DuplicateOf == ""
+	return l.State != LineHistorical && l.State != LineUnbound && l.Observation == ObservationLogical && l.DuplicateOf == "" && !l.Ambiguous
 }
 
 // Discovery is one WAN discovery run of one target (B1 collector, wan
@@ -89,6 +101,13 @@ type Discovery struct {
 	Lines    []DiscoveredLine
 	DeviceID string
 	Ports    map[int]string
+	// Confirmed is true only when the run's identity was accepted by this
+	// run's intake (created, attached, refreshed, or a low-write refresh
+	// applied). An isolated, late or failed identity leaves the run
+	// unconfirmed: its lines are kept apart (TargetDiscovery.Unconfirmed)
+	// and never become trusted WAN lines. Reason says why.
+	Confirmed bool
+	Reason    string
 }
 
 // TargetDiscovery is the persisted discovery state of one target.
@@ -103,6 +122,14 @@ type TargetDiscovery struct {
 	// Lines is the last complete discovery (last known good).
 	Lines []DiscoveredLine `json:"lines"`
 	Ports map[int]string   `json:"ports,omitempty"`
+	// Unconfirmed is the newest complete run whose identity was not
+	// accepted (shown, never counted), with its time and reason.
+	Unconfirmed       []DiscoveredLine `json:"unconfirmed_lines,omitempty"`
+	UnconfirmedAt     string           `json:"unconfirmed_at,omitempty"`
+	UnconfirmedReason string           `json:"unconfirmed_reason,omitempty"`
+	// Rejected counts reports not newer than LastAttempt (late or
+	// replayed): they never move the watermarks back.
+	Rejected int `json:"rejected_reports,omitempty"`
 }
 
 // Inventory is the ISP inventory of a Workspace.
@@ -117,10 +144,13 @@ type Inventory struct {
 const historyLimit = 64
 
 // ApplyDiscovery folds one discovery run into the per-target state: a
-// complete run replaces the target's last known good lines; an incomplete
-// or failed run keeps them (and their true last success) and only records
-// the attempt. A first failure never creates an empty inventory.
-func ApplyDiscovery(inv Inventory, d Discovery) Inventory {
+// complete, confirmed run replaces the target's last known good lines; a
+// complete unconfirmed run is kept apart; an incomplete or failed run
+// keeps them (and their true last success) and only records the attempt.
+// A first failure never creates an empty inventory. A run not newer than
+// the target's LastAttempt is rejected (counted): LastAttempt and
+// LastSuccess never move backwards. ok reports whether it was applied.
+func ApplyDiscovery(inv Inventory, d Discovery) (Inventory, bool) {
 	out := inv
 	out.Discovery = append([]TargetDiscovery(nil), inv.Discovery...)
 	idx := -1
@@ -134,12 +164,32 @@ func ApplyDiscovery(inv Inventory, d Discovery) Inventory {
 		idx = len(out.Discovery) - 1
 	}
 	td := out.Discovery[idx]
+	if last, err := timefmt.Parse(td.LastAttempt); err == nil && td.LastAttempt != "" && !d.At.After(last) {
+		td.Rejected++
+		out.Discovery[idx] = td
+		return out, false
+	}
 	td.LastAttempt = timefmt.Format(d.At)
-	if d.Complete && d.Error == "" {
+	switch {
+	case d.Complete && d.Error == "" && d.Confirmed:
 		td.Status, td.Error, td.LastSuccess = "ok", "", timefmt.Format(d.At)
 		td.Lines = append([]DiscoveredLine{}, d.Lines...)
 		td.DeviceID, td.Ports = d.DeviceID, d.Ports
-	} else {
+		td.Unconfirmed, td.UnconfirmedAt, td.UnconfirmedReason = nil, "", ""
+	case d.Complete && d.Error == "":
+		reason := d.Reason
+		if reason == "" {
+			reason = "identity_not_accepted"
+		}
+		td.Unconfirmed = append([]DiscoveredLine{}, d.Lines...)
+		td.UnconfirmedAt, td.UnconfirmedReason = timefmt.Format(d.At), reason
+		td.Error = reason
+		if td.LastSuccess == "" {
+			td.Status = "unconfirmed"
+		} else {
+			td.Status = "partial"
+		}
+	default:
 		td.Error = d.Error
 		if td.Error == "" {
 			td.Error = "discovery_incomplete"
@@ -152,7 +202,7 @@ func ApplyDiscovery(inv Inventory, d Discovery) Inventory {
 	}
 	out.Discovery[idx] = td
 	sort.Slice(out.Discovery, func(i, j int) bool { return out.Discovery[i].Target < out.Discovery[j].Target })
-	return out
+	return out, true
 }
 
 // Reconcile builds the current lines from the configuration and the
@@ -163,6 +213,16 @@ func ApplyDiscovery(inv Inventory, d Discovery) Inventory {
 // its history is never stitched to the old one. Names never decide
 // identity.
 func Reconcile(cfg Config, inv Inventory, now time.Time) Inventory {
+	return ReconcileWith(cfg, inv, nil, now)
+}
+
+// ReconcileWith is Reconcile with the trusted bindings of manual fixed
+// lines (line ID -> current segment, from the B0 binding history): a
+// manual line carries the device and port its target and ifIndex are
+// bound to, and a change of that binding starts a new generation like a
+// discovered one. A manual line with no binding has none (its traffic is
+// not attributed).
+func ReconcileWith(cfg Config, inv Inventory, resolved map[string]Seg, now time.Time) Inventory {
 	stamp := timefmt.Format(now)
 	prev := map[string]Line{}
 	for _, l := range inv.Lines {
@@ -219,6 +279,9 @@ func Reconcile(cfg Config, inv Inventory, now time.Time) Inventory {
 		l := Line{ID: lineID(m.MetricTarget, m.MetricIfIndex), Name: m.Name, MetricName: m.Name, MetricTarget: m.MetricTarget,
 			MetricIfIndex: m.MetricIfIndex, Gateway: m.Gateway, GatewayEvidence: GatewayConfigured, WANIP: m.WANIP,
 			Origin: OriginManualFixed, Role: role, Order: m.Order, State: LineCurrent}
+		if seg, ok := resolved[l.ID]; ok {
+			l.DeviceID, l.PortID = seg.DeviceID, seg.PortID
+		}
 		if m.Gateway == "" {
 			l.GatewayEvidence = GatewayNone
 		}
@@ -263,18 +326,19 @@ func Reconcile(cfg Config, inv Inventory, now time.Time) Inventory {
 			}
 		}
 	}
-	// HA dedup: a line seen through a physical member is an observation of
-	// the member, never a second WAN; a member line with the same WAN IP
-	// as a logical line is the same WAN.
-	logicalByIP := map[string]string{}
+	// HA dedup: a line seen through a configured physical member is an
+	// observation of the member, never a second WAN (cluster evidence:
+	// the configured units); a member line with the WAN IP of a logical
+	// line is that line's member view. Two logical lines sharing one WAN
+	// IP have no evidence that they are one exit: both are ambiguous and
+	// neither is counted (no first-wins that would hide another exit).
+	logicalByIP := map[string][]int{}
 	for i := range lines {
 		lines[i].Observation = ObservationLogical
 		if units[lines[i].MetricTarget] {
 			lines[i].Observation = ObservationMember
 		} else if lines[i].WANIP != "" && lines[i].State != LineUnbound {
-			if _, ok := logicalByIP[lines[i].WANIP]; !ok {
-				logicalByIP[lines[i].WANIP] = lines[i].ID
-			}
+			logicalByIP[lines[i].WANIP] = append(logicalByIP[lines[i].WANIP], i)
 		}
 	}
 	for i := range lines {
@@ -282,11 +346,17 @@ func Reconcile(cfg Config, inv Inventory, now time.Time) Inventory {
 		if l.WANIP == "" || l.State == LineUnbound {
 			continue
 		}
-		if first := logicalByIP[l.WANIP]; first != "" && first != l.ID {
-			l.DuplicateOf = first
+		same := logicalByIP[l.WANIP]
+		switch {
+		case l.Observation == ObservationMember && len(same) == 1:
+			l.DuplicateOf = lines[same[0]].ID
+		case l.Observation == ObservationLogical && len(same) > 1:
+			l.Ambiguous = true
+			l.Conflicts = append(l.Conflicts, "wan_ip_shared_by_lines")
 		}
 	}
-	// Generations: the same key with another port or device starts anew.
+	// Generations: any change of the trusted (device, port) binding of a
+	// key, including gaining or losing it, starts a new generation.
 	var history []Line
 	for i := range lines {
 		l := &lines[i]
@@ -294,23 +364,23 @@ func Reconcile(cfg Config, inv Inventory, now time.Time) Inventory {
 		switch {
 		case !ok:
 			l.Generation, l.ValidFrom = 1, stamp
-		case p.PortID != l.PortID && p.PortID != "" && l.PortID != "" || p.DeviceID != l.DeviceID && p.DeviceID != "" && l.DeviceID != "":
+		case p.PortID != l.PortID || p.DeviceID != l.DeviceID:
 			ended := p
 			ended.State, ended.ValidTo = LineHistorical, stamp
-			ended.StateReason = "port_changed"
-			if p.DeviceID != l.DeviceID {
+			switch {
+			case p.DeviceID == "" && p.PortID == "":
+				ended.StateReason = "binding_gained"
+			case l.DeviceID == "" && l.PortID == "":
+				ended.StateReason = "binding_lost"
+			case p.DeviceID != l.DeviceID:
 				ended.StateReason = "device_replaced"
+			default:
+				ended.StateReason = "port_changed"
 			}
 			history = append(history, ended)
 			l.Generation, l.ValidFrom = p.Generation+1, stamp
 		default:
 			l.Generation, l.ValidFrom = p.Generation, p.ValidFrom
-			if l.PortID == "" && p.PortID != "" && l.DeviceID == p.DeviceID {
-				// Binding not confirmed in this run: keep the last one,
-				// but say so (no silent re-binding).
-				l.PortID = p.PortID
-				l.Conflicts = append(l.Conflicts, "port_binding_unconfirmed")
-			}
 		}
 		l.Capacity = resolveCapacity(cfg.ISP.Capacity, *l)
 	}

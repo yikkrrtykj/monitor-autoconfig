@@ -90,6 +90,10 @@ type DeviceResources struct {
 	DiscardPorts Value  `json:"discard_ports"`
 	Stack        Value  `json:"stack"`
 	Source       string `json:"source"`
+	// DeviceID is the trusted device bound to the address (B2-R01);
+	// Binding names why there is none (values are then Unknown).
+	DeviceID string `json:"device_id,omitempty"`
+	Binding  string `json:"binding,omitempty"`
 }
 
 // ComputeResources computes every device. fetchErr maps a job to its
