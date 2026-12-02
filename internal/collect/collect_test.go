@@ -48,7 +48,11 @@ type rig struct {
 	access *snmptest.Agent
 }
 
-func newEngine(t *testing.T, store *storage.Store) (*Engine, *sched.Scheduler, *snmp.FDBCache) {
+// newEngine builds an engine with a short SNMP request timeout so that the
+// timeout tests stay fast. A test that asserts identity outcomes passes a
+// longer one: under load a 200 ms timeout truncates walks, and a walk
+// without ENTITY/LLDP is (correctly) weak evidence.
+func newEngine(t *testing.T, store *storage.Store, requestTimeout ...time.Duration) (*Engine, *sched.Scheduler, *snmp.FDBCache) {
 	t.Helper()
 	cfg := sched.DefaultConfig()
 	cfg.MinPeriod = time.Millisecond
@@ -65,6 +69,9 @@ func newEngine(t *testing.T, store *storage.Store) (*Engine, *sched.Scheduler, *
 	inv := inventory.New(store)
 	lim := snmp.DefaultLimits()
 	lim.RequestTimeout = 200 * time.Millisecond
+	if len(requestTimeout) > 0 {
+		lim.RequestTimeout = requestTimeout[0]
+	}
 	fdb := snmp.NewFDBCache(snmp.DefaultFDBLimits(), 15*time.Minute)
 	e := NewEngine(Deps{Scheduler: s, Intake: intake.New(inv, intake.DefaultPolicy(), nil), Inventory: inv,
 		Active: StoreChecker(store.Reader()), Limits: lim, MaxFDBRows: 10000, MaxNeighbors: 1000, FDB: fdb,
@@ -72,12 +79,12 @@ func newEngine(t *testing.T, store *storage.Store) (*Engine, *sched.Scheduler, *
 	return e, s, fdb
 }
 
-func setup(t *testing.T) *rig {
+func setup(t *testing.T, requestTimeout ...time.Duration) *rig {
 	t.Helper()
 	store := testutil.Store(t)
 	testutil.Workspace(t, store, "ws-a")
 	r := &rig{store: store, inv: inventory.New(store)}
-	r.engine, r.sched, r.fdb = newEngine(t, store)
+	r.engine, r.sched, r.fdb = newEngine(t, store, requestTimeout...)
 	var err error
 	if r.stack, err = snmptest.Listen("127.0.0.2:0", community, loadFixture(t, "synthetic-cisco-stack.snmprec")); err != nil {
 		t.Fatal(err)
@@ -221,19 +228,25 @@ func TestSilentTargetNeverRemovesPorts(t *testing.T) {
 }
 
 func TestRestartKeepsEpochAndRebootIsDetected(t *testing.T) {
-	r := setup(t)
-	plan := r.plan(150 * time.Millisecond)
+	// Identity outcomes are asserted, so walks must not be truncated by
+	// load: a run gets period/2 and a walk without ENTITY/LLDP is (by the
+	// identity rules) weak evidence that opens a review.
+	const requestTimeout = time.Second
+	r := setup(t, requestTimeout)
+	plan := r.plan(2 * time.Second)
 	if err := r.engine.Apply(context.Background(), plan); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "devices", func() bool { return count(t, r.store, `SELECT count(*) FROM devices WHERE workspace_id='ws-a'`) == 2 })
+	waitFor(t, "devices", func() bool {
+		return count(t, r.store, `SELECT count(*) FROM devices WHERE workspace_id='ws-a' AND identity_state='verified'`) == 2
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := r.sched.Stop(ctx); err != nil {
 		t.Fatal(err)
 	}
 	// A new process: fresh engine and tracker over the same database.
-	e2, _, _ := newEngine(t, r.store)
+	e2, _, _ := newEngine(t, r.store, requestTimeout)
 	if err := e2.Apply(context.Background(), plan); err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +270,8 @@ func TestRestartKeepsEpochAndRebootIsDetected(t *testing.T) {
 		t.Fatalf("devices after reboot %d", n)
 	}
 	if n := count(t, r.store, `SELECT count(*) FROM identity_reviews WHERE workspace_id='ws-a' AND state='pending' AND subject='device'`); n != 0 {
-		t.Fatalf("reboot opened %d device reviews", n)
+		dumpReviews(t, r.store)
+		t.Fatalf("reboot opened %d device reviews (status %+v)", n, e2.Status())
 	}
 }
 
@@ -453,5 +467,25 @@ func TestContentFingerprint(t *testing.T) {
 	rebooted.Observation.BootEpoch = "sb-2"
 	if contentFingerprint(env) == contentFingerprint(rebooted) {
 		t.Fatal("boot epoch is not part of the content key")
+	}
+}
+
+// dumpReviews logs the identity reviews of ws-a, so that a failure says
+// which evidence opened them.
+func dumpReviews(t *testing.T, s *storage.Store) {
+	t.Helper()
+	rows, err := s.Reader().Query(`SELECT subject, reason, candidates FROM identity_reviews WHERE workspace_id='ws-a'`)
+	if err != nil {
+		t.Log(err)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var subject, reason, candidates string
+		if err := rows.Scan(&subject, &reason, &candidates); err != nil {
+			t.Log(err)
+			return
+		}
+		t.Logf("review %s: %s %s", subject, reason, candidates)
 	}
 }
