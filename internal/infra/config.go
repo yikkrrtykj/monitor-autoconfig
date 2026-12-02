@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -426,12 +427,18 @@ func Validate(w WorkspaceFile) (Config, error) {
 		}
 		seenRes[a] = true
 		r.Address = a
+		r.Vendor = strings.ToLower(strings.TrimSpace(r.Vendor))
 		c.Resources = append(c.Resources, Resource{ID: "res:" + a, ResourceFile: r})
 	}
 	if w.Wireless != nil {
 		c.Wireless = *w.Wireless
-		if c.Wireless.APTargetFile != "" && !strings.HasPrefix(c.Wireless.APTargetFile, "/") {
-			return c, errors.New("wireless ap_target_file must be an absolute path")
+		if c.Wireless.APTargetFile != "" && (!strings.HasPrefix(c.Wireless.APTargetFile, "/") || filepath.Clean(c.Wireless.APTargetFile) != c.Wireless.APTargetFile) {
+			return c, errors.New("wireless ap_target_file must be a clean absolute path")
+		}
+		if c.Wireless.APTargetFile == V1APTargetFile {
+			// The V1 generator owns that file; two writers would fight and a
+			// second job on the same targets would scrape twice.
+			return c, errors.New("wireless ap_target_file must not be the V1 topology AP target file")
 		}
 	}
 	return c, nil
