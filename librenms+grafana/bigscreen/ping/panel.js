@@ -269,12 +269,12 @@
     }
 
     function navigate(url, state = null) {
-      window.history.pushState(state, "", url);
+      window.history.pushState(state, "", i18n()?.withLangParam?.(url) ?? url);
       window.dispatchEvent(new PopStateEvent("popstate", { state }));
     }
 
     function replaceUrl(url) {
-      window.history.replaceState(window.history.state, "", url);
+      window.history.replaceState(window.history.state, "", i18n()?.withLangParam?.(url) ?? url);
     }
 
     function showDetails(chosen, origin) {

@@ -506,6 +506,7 @@ function makeMemoryStorage() {
   assert.equal(isoDefault.mod.getLocale(), "en");
   assert.equal(isoDefault.docEl.lang, "en");
   assert.equal(isoDefault.titleNode.textContent, "Network Overview");
+  assert.equal(isoDefault.getReplaced(), "/infra?lang=en");
   isoDefault.mod.setLocale("zh-CN");
   assert.equal(isoDefault.mod.getLocale(), "zh-CN");
   assert.equal(isoDefault.docEl.lang, "zh-CN");
@@ -532,9 +533,19 @@ function makeMemoryStorage() {
     history: fakeHistory
   });
   assert.equal(BSI18n.getLocale(), "en");
-  assert.equal(BSI18n.withLangParam("/ping", { search: "?lang=en" }), "/ping?lang=en");
-  assert.equal(BSI18n.withLangParam("/latency?team=1#top", { search: "?lang=en" }), "/latency?team=1&lang=en#top");
-  assert.equal(BSI18n.withLangParam("/ping", { search: "" }), "/ping", "non-query sessions keep clean URLs");
+  assert.equal(BSI18n.withLangParam("/ping"), "/ping?lang=en");
+  assert.equal(BSI18n.withLangParam("/latency?team=1#top"), "/latency?team=1&lang=en#top");
+  assert.equal(BSI18n.withLangParam("/ping?lang=zh&lang=en"), "/ping?lang=en");
+  assert.equal(BSI18n.withLangParam("https://example.invalid/ping"), "https://example.invalid/ping");
+  assert.equal(BSI18n.withLangParam("//example.invalid/ping"), "//example.invalid/ping");
+
+  BSI18n.setLocale("en", {
+    storage: brokenStorage,
+    document: null,
+    location: { pathname: "/infra", search: "?tab=wan&lang=EN&lang=zh", hash: "#top" },
+    history: fakeHistory
+  });
+  assert.equal(replacedUrl, "/infra?tab=wan&lang=en#top");
 
   // Manually switching back to zh-CN removes ?lang=en cleanly from address bar
   BSI18n.setLocale("zh-CN", {
@@ -544,7 +555,7 @@ function makeMemoryStorage() {
     history: fakeHistory
   });
   assert.equal(replacedUrl, "/infra?tab=wan#top");
-  assert.equal(BSI18n.withLangParam("/ping", { search: "?lang=en" }), "/ping");
+  assert.equal(BSI18n.withLangParam("/ping?lang=en"), "/ping");
 }
 
 // 9. F02: End-to-end synthetic vs real "防火墙成员1" isolation, persisted cache compatibility & backend error tagging

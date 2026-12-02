@@ -296,11 +296,16 @@
       dnsOverview: (targets, start, end, signal) => overview(targets, start, end, signal, true) };
   }
 
-  const queryError = (error) => {
+  const queryErrorCode = (error) => error?.name === "TimeoutError" ? "QUERY_TIMEOUT" : "QUERY_FAILED";
+
+  function formatQueryError(code) {
     const mod = (typeof window !== "undefined" && window.BSI18n) || (typeof globalThis !== "undefined" && globalThis.BSI18n);
     const t = (key, fallback) => (mod && typeof mod.t === "function" ? mod.t(key) : fallback);
-    return error?.name === "TimeoutError" ? t("app.queryTimeout", "查询超时") : t("app.queryFailed", "查询失败");
-  };
-  if (common) module.exports = { createPingData, queryError };
-  else window.BSPingData = { createPingData, queryError };
+    return code === "QUERY_TIMEOUT" ? t("app.queryTimeout", "查询超时") : t("app.queryFailed", "查询失败");
+  }
+
+  const queryError = (error) => formatQueryError(queryErrorCode(error));
+  const api = { createPingData, queryError, queryErrorCode, formatQueryError };
+  if (common) module.exports = api;
+  else window.BSPingData = api;
 })();

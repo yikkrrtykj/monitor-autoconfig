@@ -3,6 +3,7 @@
 
   const { BSPingCharts: charts, BSPingModel: model } = window;
   const { viewportLimit } = window.BSPingTrends;
+  const { formatQueryError } = window.BSPingData;
 
   function i18n() {
     return typeof window !== "undefined" ? window.BSI18n : null;
@@ -67,7 +68,7 @@
     const syncText = trEnum("customSync", target.sync);
     const reasonText = trEnum("pingReason", target.reason);
     if (target.dns && target.status === "UNKNOWN") return [syncText, reasonText].filter(Boolean).join(" · ");
-    if (trend?.error) return trEnum("pingReason", trend.error);
+    if (trend?.errorCode) return formatQueryError(trend.errorCode);
     if (target.sync) return [syncText, reasonText].filter(Boolean).join(" · ");
     if (target.reason) return reasonText;
     if (!trend) return tr("ping.wall.loadingSpark", "正在读取小图…");

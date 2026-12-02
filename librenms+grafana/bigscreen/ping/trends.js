@@ -3,7 +3,7 @@
 
   const common = typeof module !== "undefined" && module.exports;
   const model = common ? require("./model.js") : window.BSPingModel;
-  const { queryError } = common ? require("./data.js") : window.BSPingData;
+  const { queryErrorCode } = common ? require("./data.js") : window.BSPingData;
   const refreshSeconds = 30;
   const viewportLimit = 48;
   const concurrency = 2;
@@ -34,7 +34,7 @@
         const rows = await raw(targets, end - model.defaultStats, end, controller.signal);
         publish((key) => ({ rows: rows.get(key) || [] }));
       } catch (error) {
-        publish(() => ({ error: queryError(error) }));
+        publish(() => ({ errorCode: queryErrorCode(error) }));
       } finally {
         pending.delete(request);
         pump();

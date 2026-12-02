@@ -231,7 +231,8 @@
       const params = new URLSearchParams({ team, seat, network, range });
       if (at) params.set("at", at);
       if (requestedIp) params.set("ip", requestedIp);
-      window.history.replaceState({}, "", `/latency?${params.toString()}`);
+      const url = `/latency?${params.toString()}`;
+      window.history.replaceState({}, "", window.BSI18n?.withLangParam?.(url) ?? url);
 
       lastViewState = { mode: "loading" };
       renderViewState(lastViewState);

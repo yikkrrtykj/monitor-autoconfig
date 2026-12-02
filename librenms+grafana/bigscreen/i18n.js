@@ -1879,19 +1879,23 @@
     syncSwitcherDom(target.nodeType === 9 ? target : target.ownerDocument);
   }
 
+  function updateLangParam(params, locale) {
+    if (locale === "en") {
+      if (params.getAll("lang").length === 1 && params.get("lang") === "en") return false;
+      params.set("lang", "en");
+    } else {
+      if (!params.has("lang")) return false;
+      params.delete("lang");
+    }
+    return true;
+  }
+
   function syncUrlLang(locale, env = {}) {
     const loc = env.location !== undefined ? env.location : (typeof window !== "undefined" ? window.location : null);
     const hist = env.history !== undefined ? env.history : (typeof window !== "undefined" ? window.history : null);
     if (!loc || !hist || typeof hist.replaceState !== "function") return;
     const params = new URLSearchParams(loc.search || "");
-    if (!params.has("lang")) return;
-    if (locale === "en") {
-      if (params.get("lang") === "en") return;
-      params.set("lang", "en");
-    } else {
-      // Default locale is zh-CN: remove lang param when manually switching back to Chinese.
-      params.delete("lang");
-    }
+    if (!updateLangParam(params, locale)) return;
     const nextSearch = params.toString();
     const nextUrl = `${loc.pathname || "/"}${nextSearch ? `?${nextSearch}` : ""}${loc.hash || ""}`;
     try {
@@ -1901,23 +1905,17 @@
     }
   }
 
-  function withLangParam(href, locOverride) {
-    if (!href || currentLocale !== "en") return href;
-    const loc = locOverride !== undefined ? locOverride : (typeof window !== "undefined" ? window.location : null);
-    if (localeFromSearch(loc && loc.search) !== "en") return href;
-    try {
-      const hashIdx = href.indexOf("#");
-      const hash = hashIdx >= 0 ? href.slice(hashIdx) : "";
-      const base = hashIdx >= 0 ? href.slice(0, hashIdx) : href;
-      const qIdx = base.indexOf("?");
-      const pathPart = qIdx >= 0 ? base.slice(0, qIdx) : base;
-      const params = new URLSearchParams(qIdx >= 0 ? base.slice(qIdx + 1) : "");
-      if (!params.has("lang")) params.set("lang", "en");
-      const qs = params.toString();
-      return `${pathPart}${qs ? `?${qs}` : ""}${hash}`;
-    } catch {
-      return href;
-    }
+  function withLangParam(href) {
+    if (!href || !href.startsWith("/") || href.startsWith("//") || href.startsWith("/\\")) return href;
+    const hashIdx = href.indexOf("#");
+    const hash = hashIdx >= 0 ? href.slice(hashIdx) : "";
+    const base = hashIdx >= 0 ? href.slice(0, hashIdx) : href;
+    const qIdx = base.indexOf("?");
+    const path = qIdx >= 0 ? base.slice(0, qIdx) : base;
+    const params = new URLSearchParams(qIdx >= 0 ? base.slice(qIdx + 1) : "");
+    if (!updateLangParam(params, currentLocale)) return href;
+    const query = params.toString();
+    return `${path}${query ? `?${query}` : ""}${hash}`;
   }
 
   // Only translate explicitly provenance-tagged frontend synthetic fallback names.
@@ -2029,6 +2027,7 @@
 
   function init(options = {}) {
     currentLocale = resolveInitialLocale(options);
+    if (currentLocale === "en" && options.syncUrl !== false) syncUrlLang(currentLocale, options);
     const doc = options.document !== undefined ? options.document : (typeof document !== "undefined" ? document : null);
     if (doc) {
       applyDom(doc);
