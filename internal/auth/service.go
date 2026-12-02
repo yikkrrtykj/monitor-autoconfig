@@ -159,8 +159,9 @@ func (s *Service) Grant(ctx context.Context, actor, principalID string, role Rol
 			}
 			return err
 		}
-		// Changed rights take effect immediately: existing sessions end.
-		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET revoked_at=? WHERE principal_id=? AND revoked_at IS NULL`, stamp(s.now()), principalID); err != nil {
+		// Changed rights take effect immediately: existing sessions end and
+		// the authorisation version moves (B0-5).
+		if err := s.rightsChanged(ctx, tx, principalID); err != nil {
 			return err
 		}
 		return appendAudit(ctx, tx, s.now(), actor, ws, "role.grant", principalID, "success", map[string]any{"role": string(role)})
@@ -177,7 +178,7 @@ func (s *Service) DisableUser(ctx context.Context, actor, principalID string) er
 		if n, _ := res.RowsAffected(); n != 1 {
 			return apperr.New(apperr.CodeNotFound, "principal not found")
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET revoked_at=? WHERE principal_id=? AND revoked_at IS NULL`, stamp(s.now()), principalID); err != nil {
+		if err := s.rightsChanged(ctx, tx, principalID); err != nil {
 			return err
 		}
 		return appendAudit(ctx, tx, s.now(), actor, "", "user.disable", principalID, "success", nil)
@@ -308,18 +309,46 @@ func (s *Service) Authenticate(ctx context.Context, token string) (Principal, er
 	}
 	hash := TokenHash(token)
 	s.store.Note("auth.session_read")
-	var principalID, lastSeen, idle, expires string
-	var revoked sql.NullString
+	// Session, principal, authorisation version and role bindings are read
+	// in one snapshot (B0-R03): a grant, revoke or disable commits all of
+	// them together, so the result is never a mix of before and after.
+	p := Principal{Bindings: []Binding{}, SessionID: hash}
+	var lastSeen, idle, expires string
+	var revoked, username sql.NullString
 	var disabled int
-	err := s.store.Reader().QueryRowContext(ctx, `SELECT s.principal_id, s.last_seen_at, s.idle_expires_at, s.expires_at, s.revoked_at, p.disabled
-		FROM sessions s JOIN principals p ON p.id=s.principal_id WHERE s.id_hash=?`, hash).
-		Scan(&principalID, &lastSeen, &idle, &expires, &revoked, &disabled)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Principal{}, apperr.New(apperr.CodeUnauthenticated, "authentication required")
-	}
+	found := false
+	err := s.store.Read(ctx, func(tx *sql.Tx) error {
+		err := tx.QueryRowContext(ctx, `SELECT s.principal_id, s.last_seen_at, s.idle_expires_at, s.expires_at, s.revoked_at,
+			p.disabled, p.kind, p.username, p.authz_version FROM sessions s JOIN principals p ON p.id=s.principal_id WHERE s.id_hash=?`, hash).
+			Scan(&p.ID, &lastSeen, &idle, &expires, &revoked, &disabled, &p.Kind, &username, &p.AuthzVersion)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		found = true
+		rows, err := tx.QueryContext(ctx, `SELECT role, ifnull(workspace_id, '') FROM role_bindings WHERE principal_id=? ORDER BY role, workspace_id`, p.ID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var b Binding
+			if err := rows.Scan(&b.Role, &b.Workspace); err != nil {
+				return err
+			}
+			p.Bindings = append(p.Bindings, b)
+		}
+		return rows.Err()
+	})
 	if err != nil {
 		return Principal{}, err
 	}
+	if !found {
+		return Principal{}, apperr.New(apperr.CodeUnauthenticated, "authentication required")
+	}
+	p.Username = username.String
 	now := s.now()
 	if revoked.Valid || disabled != 0 || !now.Before(parse(expires)) || !now.Before(parse(idle)) {
 		return Principal{}, apperr.New(apperr.CodeUnauthenticated, "session expired or revoked")
@@ -338,9 +367,7 @@ func (s *Service) Authenticate(ctx context.Context, token string) (Principal, er
 			return Principal{}, err
 		}
 	}
-	p, err := s.loadPrincipal(ctx, principalID)
-	p.SessionID = hash
-	return p, err
+	return p, nil
 }
 
 // CheckCSRF compares a request token with the session's CSRF token.
@@ -365,7 +392,7 @@ func (s *Service) Logout(ctx context.Context, p Principal) error {
 func (s *Service) loadPrincipal(ctx context.Context, id string) (Principal, error) {
 	p := Principal{ID: id, Bindings: []Binding{}}
 	var username sql.NullString
-	if err := s.store.Reader().QueryRowContext(ctx, `SELECT kind, username FROM principals WHERE id=?`, id).Scan(&p.Kind, &username); err != nil {
+	if err := s.store.Reader().QueryRowContext(ctx, `SELECT kind, username, authz_version FROM principals WHERE id=?`, id).Scan(&p.Kind, &username, &p.AuthzVersion); err != nil {
 		return Principal{}, err
 	}
 	p.Username = username.String
@@ -447,7 +474,7 @@ func (s *Service) RevokeKiosk(ctx context.Context, actor Principal, workspaceID,
 		if _, err := tx.ExecContext(ctx, `UPDATE principals SET disabled=1 WHERE id=?`, principal); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET revoked_at=? WHERE principal_id=? AND revoked_at IS NULL`, now, principal); err != nil {
+		if err := s.rightsChanged(ctx, tx, principal); err != nil {
 			return err
 		}
 		return appendAudit(ctx, tx, s.now(), actor.ID, ws, "kiosk.revoke", id, "success", nil)

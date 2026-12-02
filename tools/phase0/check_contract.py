@@ -45,8 +45,9 @@ def main():
                 require(target.is_relative_to(ROOT) and target.exists(), f"broken link {link} in {file.name}")
     road = (DOCS / "MASTER-ROADMAP.md").read_text(encoding="utf-8")
     requirements = road.split("## 七、全量需求", 1)[1].split("## 八、", 1)[0]
-    require(re.findall(r"^\| (\d\d) \|", requirements, re.M) == [f"{i:02}" for i in range(1, 31)],
-            "the requirement table must list 01-30 in order")
+    # 30 locked items plus item 31 (zh-CN/en-US frontend), added by the Owner in 2026-12.
+    require(re.findall(r"^\| (\d\d) \|", requirements, re.M) == [f"{i:02}" for i in range(1, 32)],
+            "the requirement table must list 01-31 in order")
     require("ECharts / uPlot" not in road and "保留 AP 证据模型" not in road, "retired wording reappeared")
     if args.phase0_scope:
         changed = git("diff", "--name-only", BASE, "--").splitlines()

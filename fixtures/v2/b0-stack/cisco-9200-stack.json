@@ -1,0 +1,285 @@
+{
+  "fixture": "cisco-9200-stack",
+  "classification": "synthetic",
+  "family": "Cisco Catalyst 9200",
+  "evidence_basis": "Synthetic ENTITY-MIB-shaped evidence with reserved addresses and invented serials; no V1 or site sample exists. It verifies the B0 handling rules, not that the family reports this evidence.",
+  "capabilities": {
+    "stack_member_serial": "Unknown",
+    "stack_role": "Unknown",
+    "module_serial": "Unknown",
+    "interface_component_containment": "Unknown",
+    "stack_mac_persistence": "Unknown"
+  },
+  "base": {
+    "source": "snmp",
+    "management_address": "192.0.2.40",
+    "hostname": "fx-9200-stack",
+    "vendor": "Cisco Systems, Inc.",
+    "sys_object_id": "1.3.6.1.4.1.9.1.999200",
+    "kind": "switch",
+    "role": "access",
+    "boot_epoch": "b1",
+    "complete_interfaces": true,
+    "complete_components": true
+  },
+  "steps": [
+    {
+      "name": "three-member stack with a verified stack MAC",
+      "observation": {
+        "observed_at": "2026-01-10T08:00:00Z",
+        "serial": "FXS9200Z001",
+        "chassis_id": "02:00:00:00:92:01",
+        "chassis_id_subtype": "mac",
+        "chassis_verified": true,
+        "components": [
+          {
+            "class": "stack_member",
+            "slot": "1",
+            "serial": "FXS9200Z001",
+            "role": "active"
+          },
+          {
+            "class": "stack_member",
+            "slot": "2",
+            "serial": "FXS9200Z002",
+            "role": "member"
+          },
+          {
+            "class": "stack_member",
+            "slot": "3",
+            "serial": "FXS9200Z003",
+            "role": "member"
+          }
+        ],
+        "interfaces": [
+          {
+            "if_index": 1,
+            "name": "Gi1/0/1",
+            "if_type": 6,
+            "component": "stack_member:1"
+          },
+          {
+            "if_index": 101,
+            "name": "Gi2/0/1",
+            "if_type": 6,
+            "component": "stack_member:2"
+          },
+          {
+            "if_index": 201,
+            "name": "Gi3/0/1",
+            "if_type": 6,
+            "component": "stack_member:3"
+          }
+        ]
+      },
+      "expect": {
+        "disposition": "created",
+        "device": "E",
+        "active_members": 3
+      }
+    },
+    {
+      "name": "switchover with a non-persistent stack MAC: serial and MAC change, members prove continuity",
+      "observation": {
+        "observed_at": "2026-01-10T08:05:00Z",
+        "serial": "FXS9200Z002",
+        "chassis_id": "02:00:00:00:92:02",
+        "chassis_id_subtype": "mac",
+        "chassis_verified": true,
+        "components": [
+          {
+            "class": "stack_member",
+            "slot": "1",
+            "serial": "FXS9200Z001",
+            "role": "member"
+          },
+          {
+            "class": "stack_member",
+            "slot": "2",
+            "serial": "FXS9200Z002",
+            "role": "active"
+          },
+          {
+            "class": "stack_member",
+            "slot": "3",
+            "serial": "FXS9200Z003",
+            "role": "member"
+          }
+        ],
+        "interfaces": [
+          {
+            "if_index": 1,
+            "name": "Gi1/0/1",
+            "if_type": 6,
+            "component": "stack_member:1"
+          },
+          {
+            "if_index": 101,
+            "name": "Gi2/0/1",
+            "if_type": 6,
+            "component": "stack_member:2"
+          },
+          {
+            "if_index": 201,
+            "name": "Gi3/0/1",
+            "if_type": 6,
+            "component": "stack_member:3"
+          }
+        ]
+      },
+      "expect": {
+        "disposition": "attached",
+        "device": "E",
+        "continuity": "stack",
+        "events": [
+          "stack_switchover",
+          "serial_changed",
+          "chassis_id_changed"
+        ],
+        "active_members": 3
+      }
+    },
+    {
+      "name": "only one known member left among new serials: not proven",
+      "observation": {
+        "observed_at": "2026-01-10T08:10:00Z",
+        "serial": "FXS9200Z003",
+        "chassis_id": "02:00:00:00:92:03",
+        "chassis_id_subtype": "mac",
+        "chassis_verified": true,
+        "components": [
+          {
+            "class": "stack_member",
+            "slot": "1",
+            "serial": "FXS9200Z007",
+            "role": "member"
+          },
+          {
+            "class": "stack_member",
+            "slot": "2",
+            "serial": "FXS9200Z008",
+            "role": "member"
+          },
+          {
+            "class": "stack_member",
+            "slot": "3",
+            "serial": "FXS9200Z003",
+            "role": "active"
+          }
+        ],
+        "interfaces": [
+          {
+            "if_index": 1,
+            "name": "Gi1/0/1",
+            "if_type": 6,
+            "component": "stack_member:1"
+          },
+          {
+            "if_index": 101,
+            "name": "Gi2/0/1",
+            "if_type": 6,
+            "component": "stack_member:2"
+          },
+          {
+            "if_index": 201,
+            "name": "Gi3/0/1",
+            "if_type": 6,
+            "component": "stack_member:3"
+          }
+        ]
+      },
+      "expect": {
+        "disposition": "isolated",
+        "device": "E",
+        "conflict_type": "stack_continuity_unproven",
+        "active_members": 3,
+        "no_events": [
+          "component_left",
+          "component_joined"
+        ]
+      }
+    },
+    {
+      "name": "a standalone device elsewhere reports a member serial of E",
+      "observation": {
+        "observed_at": "2026-01-10T08:15:00Z",
+        "serial": "FXS9200Z001",
+        "management_address": "192.0.2.41",
+        "hostname": "fx-9200-x",
+        "complete_components": false,
+        "interfaces": [
+          {
+            "if_index": 1,
+            "name": "Gi1/0/1",
+            "if_type": 6
+          }
+        ]
+      },
+      "expect": {
+        "disposition": "isolated",
+        "device": "E",
+        "conflict_type": "stack_member_conflict",
+        "active_members": 3
+      }
+    },
+    {
+      "name": "late pre-switchover observation: recognised as E, nothing rolled back",
+      "observation": {
+        "observed_at": "2026-01-10T08:02:00Z",
+        "serial": "FXS9200Z001",
+        "chassis_id": "02:00:00:00:92:01",
+        "chassis_id_subtype": "mac",
+        "chassis_verified": true,
+        "components": [
+          {
+            "class": "stack_member",
+            "slot": "1",
+            "serial": "FXS9200Z001",
+            "role": "active"
+          },
+          {
+            "class": "stack_member",
+            "slot": "2",
+            "serial": "FXS9200Z002",
+            "role": "member"
+          },
+          {
+            "class": "stack_member",
+            "slot": "3",
+            "serial": "FXS9200Z003",
+            "role": "member"
+          }
+        ],
+        "interfaces": [
+          {
+            "if_index": 1,
+            "name": "Gi1/0/1",
+            "if_type": 6,
+            "component": "stack_member:1"
+          },
+          {
+            "if_index": 101,
+            "name": "Gi2/0/1",
+            "if_type": 6,
+            "component": "stack_member:2"
+          },
+          {
+            "if_index": 201,
+            "name": "Gi3/0/1",
+            "if_type": 6,
+            "component": "stack_member:3"
+          }
+        ]
+      },
+      "expect": {
+        "disposition": "late",
+        "device": "E",
+        "no_events": [
+          "stack_switchover",
+          "serial_changed",
+          "stack_role_changed"
+        ]
+      }
+    }
+  ]
+}

@@ -238,6 +238,7 @@ func (s *Store) streamSnapshot(ctx context.Context, path, id string, key []byte)
 			return err
 		}
 		defer exec.ExecContext(context.WithoutCancel(ctx), "ROLLBACK", nil)
+		defer s.TrackRead("backup")()
 		pages, pageSize, err := pinnedPages(ctx, q)
 		if err != nil {
 			return err

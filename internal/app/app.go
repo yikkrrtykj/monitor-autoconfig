@@ -17,6 +17,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/backupkey"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/config"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/httpapi"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
@@ -33,6 +34,7 @@ type App struct {
 	Workspaces *workspace.Service
 	Inventory  *inventory.Repository
 	Snapshots  *snapshot.Hub
+	Metrics    *prom.Service
 	API        *httpapi.Server
 	draining   atomic.Bool
 	mode       Mode
@@ -59,7 +61,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 	}
 	store, err := storage.Open(ctx, cfg.DatabasePath(), storage.Options{
 		BusyTimeout: cfg.BusyTimeout.D(), WriteTimeout: cfg.WriteTimeout.D(), ReadConnections: cfg.ReadConnections,
-		MaxBackupBytes: cfg.BackupMaxBytes, RequireCurrentSchema: mode == ModeOnline,
+		MaxBackupBytes: cfg.BackupMaxBytes, RequireCurrentSchema: mode == ModeOnline, JournalSizeLimit: cfg.WALJournalSizeLimit,
 	})
 	if err != nil {
 		if store != nil {
@@ -98,8 +100,24 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 	a := &App{Config: cfg, Logger: logger, Store: store, Keys: keys, Auth: authService,
 		Workspaces: workspace.New(store), Inventory: inventory.New(store), mode: mode, owner: owner}
 	a.Snapshots = snapshot.NewHub(snapshot.NewBuilder(store, cfg.SourceMaxAge.D(), nil), store, cfg.SnapshotTTL.D(), nil)
+	if cfg.PrometheusURL != "" {
+		limits := prom.DefaultLimits()
+		limits.Timeout, limits.MaxConcurrency, limits.MaxResponseBytes = cfg.PrometheusTimeout.D(), cfg.PrometheusMaxConcurrency, cfg.PrometheusMaxResponseBytes
+		limits.MaxFlights, limits.MaxWaiters, limits.MaxRequests = cfg.MetricsMaxFlights, cfg.MetricsMaxWaiters, cfg.MetricsMaxRequests
+		client, err := prom.NewClient(cfg.PrometheusURL, limits)
+		if err != nil {
+			closeAll()
+			return nil, err
+		}
+		if a.Metrics, err = prom.New(client, store, authService, prom.Options{Limits: limits, CacheTTL: cfg.MetricsCacheTTL.D(), CacheBytes: cfg.MetricsCacheMaxBytes,
+			Labels:        prom.LabelContract{Target: cfg.PrometheusTargetLabel, IfIndex: cfg.PrometheusInterfaceIdxLabel},
+			LookbackDelta: cfg.PrometheusLookbackDelta.D(), SourceMaxAge: cfg.MetricsSourceMaxAge.D()}); err != nil {
+			closeAll()
+			return nil, err
+		}
+	}
 	a.API = httpapi.New(httpapi.Deps{
-		Store: store, Auth: authService, Workspaces: a.Workspaces, Inventory: a.Inventory, Snapshots: a.Snapshots,
+		Store: store, Auth: authService, Workspaces: a.Workspaces, Inventory: a.Inventory, Snapshots: a.Snapshots, Metrics: a.Metrics,
 		Logger: logger, AllowedOrigins: cfg.AllowedOrigins, AllowedHosts: cfg.AllowedHosts, SecureCookies: cfg.SecureCookies,
 		Ready: a.ready,
 	})
@@ -152,7 +170,12 @@ func (a *App) Serve(ctx context.Context, ready func(addr string)) error {
 	}
 	background, stopBackground := context.WithCancel(ctx)
 	var workers sync.WaitGroup
-	workers.Add(2)
+	workers.Add(3)
+	go func() {
+		defer workers.Done()
+		// B0-2: the only checkpointer; commits never checkpoint.
+		a.Store.RunWALMaintenance(background, a.WALPolicy(), func(msg string, args ...any) { a.Logger.Warn(msg, args...) })
+	}()
 	go func() {
 		defer workers.Done()
 		a.Snapshots.Run(background, a.Config.SnapshotRefreshInterval.D(), func(err error) {
@@ -171,6 +194,9 @@ func (a *App) Serve(ctx context.Context, ready func(addr string)) error {
 		defer cancel()
 		if err := a.Auth.FlushAudit(flush); err != nil {
 			a.Logger.Warn("final audit flush failed", "error", err.Error())
+		}
+		if run := a.Store.FinalCheckpoint(flush); run.Error != "" || run.Busy {
+			a.Logger.Warn("final WAL checkpoint incomplete", "busy", run.Busy, "error", run.Error)
 		}
 	}()
 	listener, err := net.Listen("tcp", a.Config.Listen)
@@ -283,4 +309,11 @@ func OpenRecoveryAudit(ctx context.Context, cfg config.Config) (*auth.Service, f
 		return nil, nil, err
 	}
 	return svc, func() { store.Close(); owner.release() }, nil
+}
+
+// WALPolicy is the configured WAL maintenance policy.
+func (a *App) WALPolicy() storage.WALPolicy {
+	return storage.WALPolicy{Interval: a.Config.WALCheckpointInterval.D(), TruncateBytes: a.Config.WALTruncateBytes,
+		HardLimitBytes: a.Config.WALHardLimitBytes, MaxBackoff: a.Config.WALMaxBackoff.D(), BlockedWarn: a.Config.WALBlockedWarn.D(),
+		TruncateWait: a.Config.WALTruncateWait.D()}
 }

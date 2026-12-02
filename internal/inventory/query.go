@@ -142,6 +142,7 @@ type ReviewView struct {
 	State        string   `json:"state"`
 	Resolution   *string  `json:"resolution"`
 	Occurrences  int      `json:"occurrences"`
+	Revision     int64    `json:"revision"`
 	FirstSeen    string   `json:"first_seen"`
 	LastSeen     string   `json:"last_seen"`
 	CreatedAt    string   `json:"created_at"`
@@ -501,7 +502,7 @@ func (r *Repository) ReviewsPage(ctx context.Context, ws, state string, page Pag
 	}
 	out := []ReviewView{}
 	err = r.read(ctx, func(tx *sql.Tx) error {
-		query := `SELECT id, subject, conflict_type, reason, candidates, state, resolution, occurrences, ifnull(first_seen, created_at),
+		query := `SELECT id, subject, conflict_type, reason, candidates, state, resolution, occurrences, revision, ifnull(first_seen, created_at),
 			ifnull(last_seen, created_at), created_at FROM identity_reviews WHERE workspace_id=? AND id > ?`
 		args := []any{ws, page.After}
 		if state != "" {
@@ -516,7 +517,7 @@ func (r *Repository) ReviewsPage(ctx context.Context, ws, state string, page Pag
 		for rows.Next() {
 			var v ReviewView
 			var candidates string
-			if err := rows.Scan(&v.ID, &v.Subject, &v.ConflictType, &v.Reason, &candidates, &v.State, &v.Resolution, &v.Occurrences,
+			if err := rows.Scan(&v.ID, &v.Subject, &v.ConflictType, &v.Reason, &candidates, &v.State, &v.Resolution, &v.Occurrences, &v.Revision,
 				&v.FirstSeen, &v.LastSeen, &v.CreatedAt); err != nil {
 				return err
 			}

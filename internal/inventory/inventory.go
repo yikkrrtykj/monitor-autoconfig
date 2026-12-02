@@ -80,6 +80,7 @@ const (
 	continuityNone         = "none"
 	continuityStrong       = "strong"
 	continuityWeakConstant = "weak_consistent"
+	continuityStack        = "stack"
 )
 
 // IngestResult summarises an applied observation.
@@ -93,6 +94,8 @@ type IngestResult struct {
 	IndexChanges   int               `json:"index_changes"`
 	PortsAbsent    int               `json:"ports_absent"`
 	PortReviews    int               `json:"port_reviews"`
+	PortsReplaced  int               `json:"ports_replaced,omitempty"`
+	PortsFrozen    int               `json:"ports_frozen,omitempty"`
 	Unmapped       int               `json:"unmapped_interfaces"`
 	AddressClosed  bool              `json:"address_closed"`
 }
@@ -102,6 +105,26 @@ type IngestResult struct {
 // a provisional device, may update an existing device; anything else is
 // isolated with a review and never touches another device's history.
 func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observation) (IngestResult, error) {
+	return r.IngestWith(ctx, ws, obs, IngestMeta{})
+}
+
+// IngestMeta is intake metadata (B0-6). A non-empty Fingerprint makes the
+// observation idempotent: a delivery whose fingerprint is already logged in
+// the Workspace changes nothing and reports the earlier entry.
+type IngestMeta struct {
+	Fingerprint string
+	Collector   string
+	Quality     string
+}
+
+// DispositionDuplicate reports a repeated delivery (nothing applied).
+const DispositionDuplicate = "duplicate"
+
+// IngestWith is Ingest with intake metadata.
+func (r *Repository) IngestWith(ctx context.Context, ws string, obs identity.Observation, meta IngestMeta) (IngestResult, error) {
+	if meta.Quality == "" {
+		meta.Quality = "unspecified"
+	}
 	if err := obs.Validate(); err != nil {
 		return IngestResult{}, apperr.Wrap(apperr.CodeBadRequest, "invalid observation", err)
 	}
@@ -112,6 +135,18 @@ func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observa
 		if err := requireWorkspace(ctx, tx, ws); err != nil {
 			return err
 		}
+		if meta.Fingerprint != "" {
+			var seq int64
+			err := tx.QueryRowContext(ctx, `SELECT seq FROM device_observations WHERE workspace_id=? AND fingerprint=? ORDER BY seq LIMIT 1`, ws, meta.Fingerprint).Scan(&seq)
+			if err == nil {
+				result.Disposition, result.ObservationSeq = DispositionDuplicate, seq
+				return nil
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		ctx := withMeta(ctx, meta)
 		view, err := buildView(ctx, tx, ws, obs)
 		if err != nil {
 			return err
@@ -207,7 +242,7 @@ func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observa
 				// A late observation is kept but never rolls state back:
 				// neither the device's own state nor an address another
 				// device confirmed after it (R-09).
-				seq, err := logObservation(ctx, tx, ws, obs, received, deviceID, "", DispositionLate, decision.Continuity)
+				seq, err := logObservation(ctx, tx, ws, obs, received, deviceID, "", DispositionLate, storedContinuity(decision.Continuity))
 				result.ObservationSeq, result.Disposition = seq, DispositionLate
 				return err
 			}
@@ -215,6 +250,11 @@ func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observa
 				if _, err := tx.ExecContext(ctx, `UPDATE devices SET identity_state='verified', lifecycle='active', updated_at=?, last_seen_at=? WHERE workspace_id=? AND id=?`,
 					now, now, ws, deviceID); err != nil {
 					return err
+				}
+				if decision.Continuity == continuityStack {
+					if err := appendEvent(ctx, tx, ws, now, "stack_switchover", deviceID, map[string]any{"reason": decision.Reason}); err != nil {
+						return err
+					}
 				}
 				result.Disposition = DispositionAttached
 			} else {
@@ -256,14 +296,15 @@ func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observa
 		// history (R-03): its interface detail goes to the observation log
 		// and the device's live view only.
 		if decision.Action != identity.ActionRefresh {
-			if err := applyPorts(ctx, tx, ws, deviceID, obs, now, &result); err != nil {
+			comps, err := applyComponents(ctx, tx, ws, deviceID, obs, now, &result)
+			if err != nil {
+				return err
+			}
+			if err := applyPorts(ctx, tx, ws, deviceID, obs, comps, now, &result); err != nil {
 				return err
 			}
 		}
-		continuity := decision.Continuity
-		if continuity == "" {
-			continuity = continuityNone
-		}
+		continuity := storedContinuity(decision.Continuity)
 		seq, err := logObservation(ctx, tx, ws, obs, received, deviceID, "", result.Disposition, continuity)
 		result.ObservationSeq = seq
 		if err != nil {
@@ -278,6 +319,19 @@ func (r *Repository) Ingest(ctx context.Context, ws string, obs identity.Observa
 	return result, err
 }
 
+// storedContinuity maps a decision's continuity to the stored vocabulary.
+// Stack continuity is proven by member serials (strong evidence) and is
+// stored as strong; the switchover itself is in the event log.
+func storedContinuity(c string) string {
+	switch c {
+	case "":
+		return continuityNone
+	case continuityStack:
+		return continuityStrong
+	}
+	return c
+}
+
 // observationEvidence is what the observation log keeps about identity. It is
 // stored, never served by the API (field-level authorisation).
 func observationEvidence(obs identity.Observation) string {
@@ -288,6 +342,7 @@ func observationEvidence(obs identity.Observation) string {
 		"hostname":        obs.Hostname, "sys_object_id": obs.SysObjectID, "serial": obs.Serial,
 		"chassis_id": obs.ChassisID, "chassis_id_subtype": obs.ChassisIDSubtype, "chassis_verified": obs.ChassisVerified,
 		"boot_epoch": obs.BootEpoch, "kind": obs.Kind, "role": obs.Role, "complete_interfaces": obs.CompleteInterfaces,
+		"components": obs.Components, "complete_components": obs.CompleteComponents,
 	})
 	return string(raw)
 }
@@ -302,11 +357,13 @@ func logObservation(ctx context.Context, tx *sql.Tx, ws string, obs identity.Obs
 		review = reviewID
 	}
 	var seq int64
+	meta := metaFrom(ctx)
 	err := tx.QueryRowContext(ctx, `INSERT INTO device_observations (workspace_id, seq, observed_at, received_at, source, management_address,
-		device_id, review_id, disposition, continuity, evidence, interface_count, boot_epoch, complete_interfaces, interfaces)
-		VALUES (?, (SELECT ifnull(max(seq), 0) + 1 FROM device_observations WHERE workspace_id=?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq`,
+		device_id, review_id, disposition, continuity, evidence, interface_count, boot_epoch, complete_interfaces, interfaces, fingerprint, collector, quality)
+		VALUES (?, (SELECT ifnull(max(seq), 0) + 1 FROM device_observations WHERE workspace_id=?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq`,
 		ws, ws, ts(obs.ObservedAt), ts(received), obs.Source, obs.ManagementAddress, device, review, disposition, continuity,
-		observationEvidence(obs), len(obs.Interfaces), obs.BootEpoch, boolInt(obs.CompleteInterfaces), interfacesJSON(obs.Interfaces)).Scan(&seq)
+		observationEvidence(obs), len(obs.Interfaces), obs.BootEpoch, boolInt(obs.CompleteInterfaces), interfacesJSON(obs.Interfaces),
+		meta.Fingerprint, meta.Collector, meta.Quality).Scan(&seq)
 	return seq, err
 }
 
@@ -438,6 +495,9 @@ func buildView(ctx context.Context, tx *sql.Tx, ws string, obs identity.Observat
 			ids[id] = true
 		}
 	}
+	if err := memberView(ctx, tx, ws, obs, &view, ids); err != nil {
+		return view, err
+	}
 	for id := range ids {
 		candidate := identity.Candidate{DeviceID: id}
 		if err := tx.QueryRowContext(ctx, `SELECT identity_state FROM devices WHERE workspace_id=? AND id=?`, ws, id).Scan(&candidate.IdentityState); err != nil {
@@ -480,6 +540,9 @@ func reviewEvidenceKey(obs identity.Observation) []string {
 	for _, key := range obs.StrongKeys() {
 		parts = append(parts, key.Kind+":"+key.Scope+":"+key.Value)
 	}
+	for _, key := range obs.MemberKeys() {
+		parts = append(parts, "member:"+key.Scope+":"+key.Serial)
+	}
 	if !obs.ChassisVerified || obs.ChassisIDSubtype != identity.ChassisSubtypeMAC {
 		if mac := identity.NormalizeMAC(obs.ChassisID); mac != "" {
 			parts = append(parts, "weak_chassis:"+mac)
@@ -510,7 +573,7 @@ func recordReview(ctx context.Context, tx *sql.Tx, ws, subject, conflictType, re
 	err = tx.QueryRowContext(ctx, `SELECT id FROM identity_reviews WHERE workspace_id=? AND subject=? AND evidence_key=? AND state='pending'`,
 		ws, subject, evidenceKey).Scan(&existing)
 	if err == nil {
-		_, err = tx.ExecContext(ctx, `UPDATE identity_reviews SET occurrences = occurrences + 1, last_seen=?, observation=? WHERE workspace_id=? AND id=?`,
+		_, err = tx.ExecContext(ctx, `UPDATE identity_reviews SET occurrences = occurrences + 1, revision = revision + 1, last_seen=?, observation=? WHERE workspace_id=? AND id=?`,
 			now, string(observationJSON), ws, existing)
 		return existing, false, err
 	}
@@ -646,7 +709,7 @@ type existingPort struct {
 	id, kind, state string
 }
 
-func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity.Observation, now string, result *IngestResult) error {
+func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity.Observation, comps map[string]componentState, now string, result *IngestResult) error {
 	ports := map[string]existingPort{}
 	rows, err := tx.QueryContext(ctx, `SELECT id, name_key, kind, state FROM ports WHERE workspace_id=? AND device_id=?`, ws, device)
 	if err != nil {
@@ -667,13 +730,23 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 	}
 
 	keyCount := map[string]int{}
+	indexCount := map[int]int{}
 	for _, itf := range obs.Interfaces {
 		keyCount[identity.NormalizePortName(itf.Name)]++
+		indexCount[itf.IfIndex]++
 	}
+	// B0-R11: interfaces are processed in a fixed order (by name key), so
+	// the walk order of the source never decides an outcome.
+	ordered := append([]identity.Interface{}, obs.Interfaces...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return identity.NormalizePortName(ordered[i].Name) < identity.NormalizePortName(ordered[j].Name)
+	})
 	seen := map[string]bool{}
 	byName := map[string]string{} // name key -> port id, for LAG membership
 	reviewedDuplicate := map[string]bool{}
-	for _, itf := range obs.Interfaces {
+	reviewedIndex := map[int]bool{}
+	frozen := map[string]bool{} // ports whose hardware evidence is missing (B0-R04)
+	for _, itf := range ordered {
 		key := identity.NormalizePortName(itf.Name)
 		if key == "" {
 			result.Unmapped++
@@ -704,7 +777,59 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 				return err
 			}
 			result.PortReviews++
+			// Entering conflict ends the mapping window and keeps the LAG
+			// membership (B0-R11).
+			if err := freezePort(ctx, tx, ws, existing.id, now, result, obs, key, itf, ""); err != nil {
+				return err
+			}
+			frozen[existing.id] = true
 			continue
+		}
+		var st componentState
+		hasComp := false
+		if itf.Component != "" {
+			st, hasComp = comps[itf.Component]
+		}
+		if ok && !hasComp && existing.state != "conflict" {
+			// B0-R04: no hardware evidence for a port that is bound to an
+			// identified serial (the component is missing from the
+			// observation, or the source sent the interface table only).
+			bound, err := portBoundSerial(ctx, tx, ws, existing.id)
+			if err != nil {
+				return err
+			}
+			if bound {
+				if err := freezePort(ctx, tx, ws, existing.id, now, result, obs, key, itf, "port hardware evidence missing from the observation; continuity unproven"); err != nil {
+					return err
+				}
+				frozen[existing.id] = true
+				continue
+			}
+		}
+		action := hardwareKeep
+		if ok && hasComp && existing.state != "conflict" {
+			if action, err = portHardware(ctx, tx, ws, existing.id, st); err != nil {
+				return err
+			}
+			switch action {
+			case hardwareFreeze:
+				reason := "port hardware no longer identified; continuity unproven"
+				if st.frozen {
+					reason = "" // the component already has its own review
+				}
+				if err := freezePort(ctx, tx, ws, existing.id, now, result, obs, key, itf, reason); err != nil {
+					return err
+				}
+				frozen[existing.id] = true
+				continue // mapping frozen until the hardware evidence is resolved
+			case hardwareReplaced:
+				if err := retirePort(ctx, tx, ws, device, existing.id, key, now); err != nil {
+					return err
+				}
+				delete(ports, key)
+				ok = false
+				result.PortsReplaced++
+			}
 		}
 		portID := existing.id
 		if !ok {
@@ -717,6 +842,11 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 				return err
 			}
 			result.PortsCreated++
+			if hasComp && !st.frozen && st.serial != "" {
+				if err := bindPortComponent(ctx, tx, ws, portID, st, now); err != nil {
+					return err
+				}
+			}
 		} else if existing.state != "present" && existing.state != "conflict" {
 			if _, err := tx.ExecContext(ctx, `UPDATE ports SET state='present', updated_at=? WHERE workspace_id=? AND id=?`, now, ws, portID); err != nil {
 				return err
@@ -726,7 +856,33 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 			}
 		}
 		if ok && existing.state == "conflict" {
-			continue // conflicted ports keep their mapping frozen until reviewed
+			// A port in conflict gives no trustworthy mapping (B0-R11): its
+			// mapping window ends, its LAG membership is kept.
+			if err := freezePort(ctx, tx, ws, portID, now, result, obs, key, itf, ""); err != nil {
+				return err
+			}
+			frozen[portID] = true
+			continue
+		}
+		if indexCount[itf.IfIndex] > 1 {
+			// One ifIndex reported by several interfaces of this walk:
+			// which one holds it is unknown. None is mapped, current
+			// windows end, the evidence is kept with a review.
+			reason := ""
+			if !reviewedIndex[itf.IfIndex] {
+				reviewedIndex[itf.IfIndex] = true
+				reason = "one ifIndex reported by several interfaces in one walk"
+			}
+			if err := freezeAmbiguousIndex(ctx, tx, ws, device, portID, now, result, obs, itf, reason); err != nil {
+				return err
+			}
+			frozen[portID] = true
+			continue
+		}
+		if ok && action == hardwareBind {
+			if err := bindPortComponent(ctx, tx, ws, portID, st, now); err != nil {
+				return err
+			}
 		}
 		byName[key] = portID
 		if err := recordDisplayName(ctx, tx, ws, portID, itf.Name, now); err != nil {
@@ -768,7 +924,7 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 	if obs.CompleteInterfaces {
 		// A full walk is authoritative for LAG membership: members reported
 		// without a parent (or absent) have left their LAG.
-		rows, err := tx.QueryContext(ctx, `SELECT member_port_id FROM lag_members WHERE workspace_id=? AND device_id=? AND valid_to IS NULL`, ws, device)
+		rows, err := tx.QueryContext(ctx, `SELECT member_port_id || ' ' || lag_port_id FROM lag_members WHERE workspace_id=? AND device_id=? AND valid_to IS NULL`, ws, device)
 		if err != nil {
 			return err
 		}
@@ -776,8 +932,14 @@ func applyPorts(ctx context.Context, tx *sql.Tx, ws, device string, obs identity
 		if err != nil {
 			return err
 		}
-		for _, member := range active {
+		for _, pair := range active {
+			member, lag, _ := strings.Cut(pair, " ")
 			if _, still := memberOf[member]; still {
+				continue
+			}
+			// A frozen member (or LAG) cannot be resolved in this walk:
+			// its membership is kept, not inferred to have ended (B0-R04).
+			if frozen[member] || frozen[lag] {
 				continue
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE lag_members SET valid_to=? WHERE workspace_id=? AND member_port_id=? AND valid_to IS NULL`, now, ws, member); err != nil {
@@ -1149,4 +1311,18 @@ func (r *Repository) PruneObservations(ctx context.Context, ws string) (int64, e
 		return nil
 	})
 	return removed, err
+}
+
+type metaKey struct{}
+
+func withMeta(ctx context.Context, m IngestMeta) context.Context {
+	return context.WithValue(ctx, metaKey{}, m)
+}
+
+func metaFrom(ctx context.Context) IngestMeta {
+	m, _ := ctx.Value(metaKey{}).(IngestMeta)
+	if m.Quality == "" {
+		m.Quality = "unspecified"
+	}
+	return m
 }

@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Monitor V2 API",
-    "version": "2.0.0-a",
-    "description": "V2.0-A isolated read-only API. Every non-public operation is authorised on the server per request; x-monitor-action names the RBAC action (docs/v2/SECURITY-CONTRACT.md). Credentials are never accepted in URLs. Cookie sessions must send X-CSRF-Token on unsafe methods.\n\nAll timestamps are RFC 3339 UTC with exactly nine fractional digits (2006-01-02T15:04:05.000000000Z); values written before schema 5 may appear in the trimmed form in audit entries."
+    "version": "2.0.0-b0",
+    "description": "V2.0 isolated API (A core runtime plus B0 collection-readiness endpoints). Every non-public operation is authorised on the server per request; x-monitor-action names the RBAC action (docs/v2/SECURITY-CONTRACT.md). Credentials are never accepted in URLs. Cookie sessions must send X-CSRF-Token on unsafe methods.\n\nAll timestamps are RFC 3339 UTC with exactly nine fractional digits (2006-01-02T15:04:05.000000000Z); values written before schema 5 may appear in the trimmed form in audit entries.\n\nLanguage independence (Frontend Contract 4.4): error.code, event kinds, conflict types, decisions, template and series names and quality/freshness enums are stable, language-independent values that the zh-CN/en-US interface translates. error.message is an English diagnostic for logs and troubleshooting and must never be parsed or shown to decide business state."
   },
   "servers": [
     {
@@ -1420,6 +1420,282 @@
           }
         ]
       }
+    },
+    "/api/v2/workspaces/{ws}/identity-reviews/{id}": {
+      "get": {
+        "operationId": "getIdentityReview",
+        "x-monitor-action": "inventory.reviews.read",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ReviewDetail"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v2/workspaces/{ws}/identity-reviews/{id}/decisions": {
+      "post": {
+        "operationId": "resolveIdentityReview",
+        "x-monitor-action": "inventory.reviews.resolve",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "description": "Applies one decision atomically with re-authorisation, revision check, audit and idempotency (B0-1). 409: stale revision, already resolved, key reused, evidence held by another device, or late evidence.",
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ResolveResult"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v2/workspaces/{ws}/metrics/{template}": {
+      "get": {
+        "operationId": "queryMetricsTemplate",
+        "x-monitor-action": "metrics.read",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "description": "Runs a server-defined template (interface_traffic, interface_errors, device_scrape_up, interface_traffic_recorded) for a device or port of the Workspace. No PromQL is accepted; selectors come from the trusted address/ifIndex history. Cache entries and merged flights are per principal and authorisation version; the binding is re-read after Prometheus answers and a changed binding returns 409; a changed or ended session returns 403. 503 when the flight or waiter budget is exhausted. A query is refused (409) when another holder of the target lies inside the full source window of any point (B0-R09); every Prometheus request carries an explicit lookback_delta. Requests beyond the entry budget are refused (503) before any database read (B0-R10).",
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "template",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "device",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "port",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "step",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/MetricsResult"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1545,6 +1821,11 @@
             "items": {
               "$ref": "#/components/schemas/Binding"
             }
+          },
+          "authz_version": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Authorisation version at load time; every grant, revoke or disable increments it (B0-5)."
           }
         },
         "required": [
@@ -2204,7 +2485,12 @@
               "link_local_unresolved",
               "link_remote_unresolved",
               "link_same_port",
-              "migration_collision"
+              "migration_collision",
+              "stack_member_conflict",
+              "stack_continuity_unproven",
+              "component_conflict",
+              "component_evidence_missing",
+              "duplicate_if_index"
             ]
           },
           "resolution": {
@@ -2230,6 +2516,11 @@
           },
           "last_seen": {
             "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Moves with every new occurrence; decisions name the revision they were based on."
           }
         },
         "required": [
@@ -2243,7 +2534,8 @@
           "occurrences",
           "first_seen",
           "last_seen",
-          "created_at"
+          "created_at",
+          "revision"
         ],
         "additionalProperties": false,
         "description": "Pending-confirmation record. Raw observation evidence is stored for the reviewer workflow (V2.0-C) and never returned by any route."
@@ -2714,6 +3006,9 @@
           },
           "latest_schema_version": {
             "type": "integer"
+          },
+          "wal_maintenance": {
+            "$ref": "#/components/schemas/WALMaintenance"
           }
         },
         "required": [
@@ -2723,7 +3018,8 @@
           "page_count",
           "free_pages",
           "read_only",
-          "latest_schema_version"
+          "latest_schema_version",
+          "wal_maintenance"
         ],
         "additionalProperties": false
       },
@@ -2826,6 +3122,715 @@
           "continuity",
           "complete_interfaces",
           "interfaces"
+        ],
+        "additionalProperties": false
+      },
+      "ComponentEvidence": {
+        "type": "object",
+        "properties": {
+          "class": {
+            "type": "string",
+            "enum": [
+              "stack_member",
+              "module"
+            ]
+          },
+          "slot": {
+            "type": "string"
+          },
+          "serial": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "active",
+              "standby",
+              "member"
+            ]
+          }
+        },
+        "required": [
+          "class",
+          "slot"
+        ],
+        "additionalProperties": false
+      },
+      "IdentityKey": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "scope",
+          "value"
+        ],
+        "additionalProperties": false
+      },
+      "ReviewDetail": {
+        "type": "object",
+        "description": "A review with structured, field-limited evidence (B0-1). Requires inventory.identity_values as well; the raw stored observation is never served.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string",
+            "enum": [
+              "device",
+              "port",
+              "link"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "candidates": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "resolved"
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "conflict_type": {
+            "type": "string",
+            "enum": [
+              "legacy",
+              "multiple_strong_matches",
+              "same_kind_conflict",
+              "model_mismatch",
+              "device_in_conflict",
+              "provisional_strong_claim",
+              "weak_only_match",
+              "vendor_conflict",
+              "duplicate_interface_name",
+              "port_kind_conflict",
+              "link_local_unresolved",
+              "link_remote_unresolved",
+              "link_same_port",
+              "migration_collision",
+              "stack_member_conflict",
+              "stack_continuity_unproven",
+              "component_conflict",
+              "component_evidence_missing",
+              "duplicate_if_index"
+            ]
+          },
+          "resolution": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "confirmed_same",
+              "confirmed_replacement",
+              "kept_separate",
+              "evidence_rejected",
+              "superseded",
+              null
+            ]
+          },
+          "occurrences": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "first_seen": {
+            "type": "string"
+          },
+          "last_seen": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Moves with every new occurrence; decisions name the revision they were based on."
+          },
+          "evidence": {
+            "type": "object",
+            "properties": {
+              "observed_at": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "management_address": {
+                "type": "string"
+              },
+              "hostname": {
+                "type": "string"
+              },
+              "sys_object_id": {
+                "type": "string"
+              },
+              "vendor_canonical": {
+                "type": "string"
+              },
+              "vendor_conflict": {
+                "type": "boolean"
+              },
+              "strong_keys": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/IdentityKey"
+                }
+              },
+              "components": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ComponentEvidence"
+                }
+              },
+              "interface_count": {
+                "type": "integer"
+              },
+              "other": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "interface_count"
+            ],
+            "additionalProperties": false
+          },
+          "candidate_devices": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "device_id": {
+                  "type": "string"
+                },
+                "display_name": {
+                  "type": "string"
+                },
+                "identity_state": {
+                  "type": "string"
+                },
+                "lifecycle": {
+                  "type": "string"
+                },
+                "last_seen_at": {
+                  "type": "string"
+                },
+                "active_addresses": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "strong_keys": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/IdentityKey"
+                  }
+                },
+                "stack_members": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "device_id",
+                "display_name",
+                "identity_state",
+                "lifecycle",
+                "active_addresses",
+                "strong_keys",
+                "stack_members"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "available_decisions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "confirmed_same",
+                "confirmed_replacement",
+                "kept_separate",
+                "evidence_rejected"
+              ]
+            }
+          },
+          "decision": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "actor": {
+                "type": "string"
+              },
+              "decision": {
+                "type": "string"
+              },
+              "review_revision": {
+                "type": "integer"
+              },
+              "audit_seq": {
+                "type": "integer"
+              },
+              "decided_at": {
+                "type": "string"
+              },
+              "result": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "id",
+              "actor",
+              "decision",
+              "review_revision",
+              "audit_seq",
+              "decided_at",
+              "result"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "id",
+          "subject",
+          "conflict_type",
+          "reason",
+          "candidates",
+          "state",
+          "resolution",
+          "occurrences",
+          "first_seen",
+          "last_seen",
+          "created_at",
+          "revision",
+          "evidence",
+          "candidate_devices",
+          "available_decisions"
+        ],
+        "additionalProperties": false
+      },
+      "ResolveRequest": {
+        "type": "object",
+        "properties": {
+          "decision": {
+            "type": "string",
+            "enum": [
+              "confirmed_same",
+              "confirmed_replacement",
+              "kept_separate",
+              "evidence_rejected"
+            ]
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "target_device_id": {
+            "type": "string"
+          },
+          "target_port_id": {
+            "type": "string"
+          },
+          "request_key": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 128,
+            "description": "Idempotency key: a repeat returns the recorded result; reuse with other parameters is 409."
+          }
+        },
+        "required": [
+          "decision",
+          "expected_revision",
+          "request_key"
+        ],
+        "additionalProperties": false
+      },
+      "ResolveResult": {
+        "type": "object",
+        "properties": {
+          "decision_id": {
+            "type": "string"
+          },
+          "review_id": {
+            "type": "string"
+          },
+          "decision": {
+            "type": "string"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "replaced_device_id": {
+            "type": "string"
+          },
+          "cleared_conflicts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "audit_seq": {
+            "type": "integer"
+          },
+          "decided_at": {
+            "type": "string"
+          },
+          "repeated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "decision_id",
+          "review_id",
+          "decision",
+          "audit_seq",
+          "decided_at",
+          "repeated"
+        ],
+        "additionalProperties": false
+      },
+      "CheckpointRun": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string"
+          },
+          "busy": {
+            "type": "boolean"
+          },
+          "log_frames": {
+            "type": "integer"
+          },
+          "checkpointed": {
+            "type": "integer"
+          },
+          "duration_ms": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "at",
+          "busy",
+          "log_frames",
+          "checkpointed",
+          "duration_ms"
+        ],
+        "additionalProperties": false
+      },
+      "WALMaintenance": {
+        "type": "object",
+        "description": "B0-2 WAL maintenance state. level: ok (last run error-free), blocked (open readers hold the log), failing (a PASSIVE or TRUNCATE checkpoint failed; backing off), critical (above the alarm threshold wal_hard_limit_bytes; not a capacity limit).",
+        "properties": {
+          "running": {
+            "type": "boolean"
+          },
+          "policy": {
+            "type": "object"
+          },
+          "wal_bytes": {
+            "type": "integer"
+          },
+          "db_bytes": {
+            "type": "integer"
+          },
+          "peak_wal_bytes": {
+            "type": "integer"
+          },
+          "level": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "blocked",
+              "failing",
+              "critical"
+            ]
+          },
+          "last_run": {
+            "$ref": "#/components/schemas/CheckpointRun"
+          },
+          "last_truncate": {
+            "$ref": "#/components/schemas/CheckpointRun"
+          },
+          "last_error": {
+            "type": "string"
+          },
+          "last_error_at": {
+            "type": "string"
+          },
+          "consecutive_failures": {
+            "type": "integer"
+          },
+          "backoff_ms": {
+            "type": "integer"
+          },
+          "blocked_since": {
+            "type": "string"
+          },
+          "checkpoints": {
+            "type": "integer"
+          },
+          "blocked_checkpoints": {
+            "type": "integer"
+          },
+          "failed_checkpoints": {
+            "type": "integer"
+          },
+          "truncates": {
+            "type": "integer"
+          },
+          "truncate_busy": {
+            "type": "integer"
+          },
+          "active_reads": {
+            "type": "integer"
+          },
+          "oldest_read_age_ms": {
+            "type": "integer"
+          },
+          "oldest_read_label": {
+            "type": "string"
+          },
+          "risk": {
+            "type": "string",
+            "description": "One sentence explaining a non-ok level."
+          }
+        },
+        "required": [
+          "running",
+          "policy",
+          "wal_bytes",
+          "db_bytes",
+          "peak_wal_bytes",
+          "level",
+          "consecutive_failures",
+          "backoff_ms",
+          "checkpoints",
+          "blocked_checkpoints",
+          "failed_checkpoints",
+          "truncates",
+          "truncate_busy",
+          "active_reads",
+          "oldest_read_age_ms"
+        ],
+        "additionalProperties": false
+      },
+      "MetricsResult": {
+        "type": "object",
+        "description": "B0-4 template query result. Missing data is absent (quality no_data), never zero; stale and error are explicit.",
+        "properties": {
+          "template": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "partial",
+              "no_data",
+              "error"
+            ]
+          },
+          "start": {
+            "type": "string",
+            "description": "Served evaluation range: inside the requested range, aligned inwards to the step."
+          },
+          "end": {
+            "type": "string"
+          },
+          "step_seconds": {
+            "type": "integer"
+          },
+          "series": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "unit": {
+                  "type": "string"
+                },
+                "quality": {
+                  "type": "string",
+                  "enum": [
+                    "ok",
+                    "stale",
+                    "unknown",
+                    "historical",
+                    "no_data",
+                    "error"
+                  ]
+                },
+                "points": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "t": {
+                        "type": "string"
+                      },
+                      "v": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "t",
+                      "v"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "invalid_samples": {
+                  "type": "integer"
+                },
+                "latest_point_at": {
+                  "type": "string",
+                  "description": "Evaluation instant of the last point (not a collection time)."
+                },
+                "source_sample_at": {
+                  "type": "string",
+                  "description": "Timestamp of the newest raw sample of the current holder (B0-R06)."
+                },
+                "source_age_seconds": {
+                  "type": "number"
+                },
+                "rule_evaluated_at": {
+                  "type": "string",
+                  "description": "Newest recording rule evaluation (recorded templates)."
+                },
+                "freshness": {
+                  "type": "string",
+                  "enum": [
+                    "fresh",
+                    "stale",
+                    "unknown",
+                    "ended",
+                    "pending"
+                  ]
+                }
+              },
+              "required": [
+                "freshness",
+                "name",
+                "points",
+                "quality",
+                "unit"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "segments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "from": {
+                  "type": "string"
+                },
+                "to": {
+                  "type": "string"
+                },
+                "target": {
+                  "type": "string"
+                },
+                "if_index": {
+                  "type": "integer"
+                },
+                "error": {
+                  "type": "string"
+                },
+                "binding_from": {
+                  "type": "string",
+                  "description": "True start of the binding window (decides attribution whatever the query range)."
+                },
+                "first_point": {
+                  "type": "string",
+                  "description": "First attributable evaluation instant; absent when none in the range."
+                }
+              },
+              "required": [
+                "binding_from",
+                "from",
+                "target",
+                "to"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "cached": {
+            "type": "boolean"
+          },
+          "shared": {
+            "type": "boolean"
+          },
+          "horizon_seconds": {
+            "type": "integer",
+            "description": "How far before a point its source samples may lie (rate window, lookback, or lookback plus rule window). Points are returned only where the whole source window lies inside the binding (B0-R01)."
+          },
+          "freshness_at": {
+            "type": "string",
+            "description": "Reference instant of the freshness check (end of the served range or of the last binding window)."
+          },
+          "binding_current": {
+            "type": "boolean",
+            "description": "Whether the binding still holds at the end of the served range; false makes every series historical (B0-R10). True with current_from set: the current binding has no attributable instant yet and the series are earlier bindings' history (B0-R12)."
+          },
+          "current_from": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Set while the current binding has no attributable evaluation instant in the served range: the first instant it will have one (B0-R12). Series are then quality historical, freshness pending."
+          }
+        },
+        "required": [
+          "binding_current",
+          "cached",
+          "end",
+          "horizon_seconds",
+          "segments",
+          "series",
+          "shared",
+          "start",
+          "status",
+          "step_seconds",
+          "template"
         ],
         "additionalProperties": false
       }

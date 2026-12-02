@@ -18,6 +18,7 @@ import (
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/auth"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
@@ -53,11 +54,13 @@ type Route struct {
 
 // Deps are the services the API uses.
 type Deps struct {
-	Store          *storage.Store
-	Auth           *auth.Service
-	Workspaces     *workspace.Service
-	Inventory      *inventory.Repository
-	Snapshots      *snapshot.Hub
+	Store      *storage.Store
+	Auth       *auth.Service
+	Workspaces *workspace.Service
+	Inventory  *inventory.Repository
+	Snapshots  *snapshot.Hub
+	// Metrics is the Prometheus query base (nil when not configured).
+	Metrics        *prom.Service
 	Logger         *slog.Logger
 	AllowedOrigins []string
 	// AllowedHosts, when set, restricts the Host header (DNS rebinding

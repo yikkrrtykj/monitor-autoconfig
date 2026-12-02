@@ -11,6 +11,7 @@ on:
       - 'go.mod'
       - 'go.sum'
       - 'tools/v2/**'
+      - 'deploy/v2/**'
       - 'tools/phase0/**'
       - 'docs/v2/**'
       # `+` is a filter metacharacter; escape it to match the literal V1 directory.
@@ -27,6 +28,7 @@ on:
       - 'go.mod'
       - 'go.sum'
       - 'tools/v2/**'
+      - 'deploy/v2/**'
       - 'tools/phase0/**'
       - 'docs/v2/**'
       - 'librenms\+grafana/**'
@@ -54,6 +56,35 @@ jobs:
         run: test -z "$(gofmt -l cmd internal)" || { gofmt -l cmd internal; exit 1; }
       - run: go vet ./...
       - run: go test -mod=readonly -count=1 -timeout 5m ./...
+
+  prometheus:
+    name: V2 isolated Prometheus
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: go.sum
+      - name: Download pinned Prometheus (checksum verified)
+        env:
+          PROM_VERSION: 3.5.0
+          PROM_SHA256: e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o prom.tgz "https://github.com/prometheus/prometheus/releases/download/v${PROM_VERSION}/prometheus-${PROM_VERSION}.linux-amd64.tar.gz"
+          echo "${PROM_SHA256}  prom.tgz" | sha256sum -c -
+          tar xzf prom.tgz
+      - name: Query base against a real loopback Prometheus with fixture data
+        run: |
+          set -euo pipefail
+          go test -mod=readonly -c -o "$RUNNER_TEMP/prom.test" ./internal/ingest/prom
+          tools/v2/prometheus_isolated.sh "$RUNNER_TEMP/prometheus-3.5.0.linux-amd64" "$RUNNER_TEMP/prom.test" | tee "$RUNNER_TEMP/prom.log"
+          grep -qx -- '--- PASS: TestRealPrometheus ([0-9.]*s)' "$RUNNER_TEMP/prom.log"
 
   race:
     name: V2 Go race detector
@@ -109,7 +140,7 @@ jobs:
           bin="$RUNNER_TEMP/monitor"
           printf '{"data_dir":"%s/data","listen":"127.0.0.1:18391"}\n' "$work" > "$work/config.json"
           "$bin" version | grep -Fx "$GITHUB_SHA"
-          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=6'
+          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=9'
           printf 'ci-only-password-%s\n' "$RANDOM$RANDOM" > "$work/pw"
           "$bin" user-create -config "$work/config.json" -username admin < "$work/pw" > /dev/null
           "$bin" user-grant -config "$work/config.json" -username admin -role admin
@@ -140,6 +171,24 @@ jobs:
           "$bin" backup-restore -config "$work/config.json" -dir "$work/data/backups/$backup" -target "$work/restored.db" | grep -F '"target"'
           test ! -e "$work/data/monitor.db"
           test "$(grep -c '"outcome":"success"' "$work/data/recovery/recovery.log")" = 2
+          # B0: intake deduplication, review decision as a named user, revocation.
+          cfg=(-config "$work/config.json")
+          "$bin" migrate "${cfg[@]}" > /dev/null
+          "$bin" workspace-create "${cfg[@]}" -workspace ws-b0 -name B0 > /dev/null
+          "$bin" user-create "${cfg[@]}" -username op-b0 < "$work/pw" > /dev/null
+          "$bin" user-grant "${cfg[@]}" -username op-b0 -role operator -workspace ws-b0
+          obs() { printf '{"workspace_id":"ws-b0","collector":"ci","quality":"complete","observation":{"observed_at":"%s","source":"snmp","management_address":"192.0.2.150","hostname":"%s","boot_epoch":"b1","kind":"switch","role":"access","complete_interfaces":true}}' "$(date -u -d "-$1 min" +%Y-%m-%dT%H:%M:%SZ)" "$2" > "$work/obs.json"; }
+          obs 10 edge-a
+          "$bin" observe "${cfg[@]}" -file "$work/obs.json" | grep -F '"disposition":"created"'
+          "$bin" observe "${cfg[@]}" -file "$work/obs.json" | grep -F '"disposition":"duplicate"'
+          obs 5 edge-b
+          "$bin" observe "${cfg[@]}" -file "$work/obs.json" | grep -F '"disposition":"isolated"'
+          review=$("$bin" review-list "${cfg[@]}" -workspace ws-b0 -state pending | grep -o '"id":"rev_[0-9a-f]*"' | head -1 | cut -d'"' -f4)
+          "$bin" review-resolve "${cfg[@]}" -workspace ws-b0 -id "$review" -decision kept_separate -revision 1 -request-key ci-req-0001 -actor op-b0 | grep -F '"repeated":false'
+          "$bin" review-resolve "${cfg[@]}" -workspace ws-b0 -id "$review" -decision kept_separate -revision 1 -request-key ci-req-0001 -actor op-b0 | grep -F '"repeated":true'
+          "$bin" user-revoke "${cfg[@]}" -username op-b0 -role operator -workspace ws-b0
+          if "$bin" review-resolve "${cfg[@]}" -workspace ws-b0 -id "$review" -decision kept_separate -revision 1 -request-key ci-req-0002 -actor op-b0; then exit 1; fi
+          "$bin" wal-status "${cfg[@]}" | grep -F '"level":"ok"'
           rm -rf "$work"
       - name: Real ENOSPC on a private 4 MiB tmpfs (amd64)
         if: matrix.arch == 'amd64'
@@ -153,9 +202,10 @@ jobs:
           trap 'umount "$volume" 2>/dev/null || true; rmdir "$volume"; rm -f "$log"' EXIT
           mount -t tmpfs -o size=4m,mode=700,uid="$SUDO_UID",gid="$SUDO_GID",nosuid,nodev,noexec tmpfs "$volume"
           runuser -u "$SUDO_USER" -- env MONITOR_V2_ENOSPC_DIR="$volume" "$1" -test.v \
-            -test.run '^(TestFilesystemFull|TestBackupFilesystemFull)$' -test.timeout=120s | tee "$log"
+            -test.run '^(TestFilesystemFull|TestBackupFilesystemFull|TestWALFilesystemFull)$' -test.timeout=120s | tee "$log"
           grep -qx -- '--- PASS: TestFilesystemFull ([0-9.]*s)' "$log"
           grep -qx -- '--- PASS: TestBackupFilesystemFull ([0-9.]*s)' "$log"
+          grep -qx -- '--- PASS: TestWALFilesystemFull ([0-9.]*s)' "$log"
           SH
 
   contracts:

@@ -18,8 +18,61 @@
 | UniFi | Supported：Unpoller 控制器指标与 AP ICMP 分开 | 控制器实际能力及未来专项负载按场地验证 |
 | Huawei/H3C 等 | 测试覆盖部分厂商交换机识别分类 | 生产专项 MIB、被动事件、拓扑覆盖 Unknown |
 
+Stack 与模块证据（B0-3）。夹具均为合成（`fixtures/v2/b0-stack/`），只证明处理规则，不证明设备能力：
+
+| 设备族 | Stack 成员序列号 | Stack 角色 | 模块序列号 | 接口所属部件 | Stack MAC 保持 |
+| --- | --- | --- | --- | --- | --- |
+| Catalyst 2960X | Unknown | Unknown | Unknown | Unknown | Unknown |
+| Catalyst 3850 | Unknown | Unknown | Unknown | Unknown | Unknown |
+| Catalyst 9300 | Unknown | Unknown | Unknown | Unknown | Unknown |
+| Catalyst 9200 | Unknown | Unknown | Unknown | Unknown | Unknown |
+| Catalyst C1000 | Unknown | Unknown | Unknown | Unknown | Unknown |
+
+获得脱敏现场样本前全部保持 Unknown；Unsupported 同样需要明确证据。各型号证据缺失、矛盾、陈旧时的处理一律按 [数据模型](DATA-MODEL.md)“Stack 与模块身份”失败关闭。
+
 Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需要明确证据，不以缺测代替。被动事件自 V2.1 采集，保留设备原始时间与入库接收时间、来源身份及受控原文；记录 NTP 状态/偏差、按源及全局限流、队列积压与丢弃。用轮询交叉验证 UDP 事件；校时不可靠时显式标记排序置信度。
 
 ## 无线与 FDB
 
 先独立迁移 infra-ap-ping 目标生成，保留去重、原子发布、陈旧降级和 System Health。AP 控制器在线/ICMP 各有来源与时刻，AP 不计入原基础设施分母。退役 AP 定位及影子之前，逐项验证 Unpoller、Grafana、告警、AP 纳管、选手机位及非 AP 的 FDB 消费者。证据和处置见 [V1 兼容矩阵](V1-COMPATIBILITY-MATRIX.md)。
+
+## Prometheus 查询底座（B0-4）
+
+- 只有服务端模板：`interface_traffic`、`interface_errors`、`device_scrape_up`、`interface_traffic_recorded`（代表性模板；WAN、HA、Tunnel、SVI、Ping、DNS 与选手适配属正式 B 阶段）。请求只能指定模板、本 Workspace 的设备或端口、时间范围与步长；任何 PromQL、匹配器或额外参数一律拒绝。
+- 指标允许名单固定在代码中；选择器只用精确匹配，标签名来自合同（`prometheus_target_label`，默认 `instance`；`prometheus_ifindex_label`，默认 `ifIndex`；模板固定标签，如 `job="snmp"`），值来自已校验的地址与 ifIndex，并按 PromQL 字符串规则转义。
+- 绑定：按查询时间范围读取该设备管理地址与该端口 ifIndex 的有效窗，形成若干段，每段单独查询。每段记录真实绑定起点 `binding_from`（不随查询范围裁剪），据此判定数据归属（B0-R01）：
+  - 一个求值时刻 t 的点只有在其全部源样本都属于本绑定时才返回，即 t − horizon ≥ binding_from（Prometheus 窗口与 lookback 都是左开区间）；
+  - horizon 的取值：原始 rate 为 rate 窗口；原始瞬时选择器（gauge）为 lookback；Recording Rule 为 lookback 加规则窗口，无论规则在何时求值都成立；
+  - lookback 取 `prometheus_lookback_delta`（默认 5 分钟），并随每个请求以 `lookback_delta` 参数发给 Prometheus（B0-R09）：Prometheus 实际使用的 lookback 就是归属规则假定的值，与其 `--query.lookback-delta` 配置无关，不依赖手工同步。已在 Prometheus 3.5.0 上验证该参数生效；
+  - 已结束的窗口为左闭右开，结束时刻属于下一持有者；
+  - 查询范围按步长向内对齐，从不扩大；查询时间按毫秒精度传给 Prometheus，返回的点再按同一区间复核；
+  - 这条规则对任何查询范围都生效，不只是包含绑定起点的范围；
+  - 每段的 `first_point` 给出第一个可归属的时刻，没有可归属时刻的段不查询；
+  - 指纹包含 binding_from、裁剪后的起止、是否结束、目标与 ifIndex。
+- 其他持有者（B0-R09）：解析绑定时，同时有界读取同一地址在每段可达源窗口 [From − reach, To] 内被其他设备（任何 Workspace）持有的窗口。reach 取 horizon 与 lookback 中较大者。
+  - 任一返回点的完整源窗口 (first_point − horizon, last_point] 与其他持有者重叠时，整个查询拒绝（409），在缓存与 Prometheus 请求之前判定。查询范围本身不重叠也同样拒绝。
+  - 新鲜度探测的 lookback 窗口与其他持有者重叠时，新鲜度为 `unknown`。
+  - 其他持有者窗口计入绑定指纹。
+  - 一段返回多条序列视为选择器有歧义，该段失败、不合并。
+- 绑定一致性（B0-R02）：Prometheus 返回后，在新的短读事务中重新解析绑定；指纹变化即丢弃结果、不缓存，返回 409（调用方重试）。不在 Prometheus 请求期间持有 SQLite 事务。
+  - 实际保证（线性化边界）：返回的结果所依据的绑定，在第一次读取与第二次读取这两个时刻的已提交状态完全相同，结果按第二次读取时刻的已提交绑定线性化。
+  - 不保证两次读取之间每一时刻都一致：先改变、又在第二次读取前恢复成完全相同窗口的修正（ABA）检测不到。绑定历史只追加窗口、极少回改，这种情形要求两次反向修正恰好落在一次查询之内。
+  - Prometheus 数据是请求时 Prometheus 给出的内容（迟到的抓取可能在之后改变），不宣称更强的实时一致性。
+- 入口预算（B0-R10）：每个指标请求在做任何事之前（读取绑定、缓存、Flight）先取得入口名额（`metrics_max_requests`，默认 128），名额满即 503，不读数据库；缓存命中同样需要名额；调用方取消或返回即释放。
+- 资源预算前置（B0-R05）：地址与 ifIndex 历史按 `valid_from` 有序、带行数上限读取（索引范围扫描，迁移 0008），超过段数上限即拒绝，不加载全部历史；两份有序窗口线性合并。最多 `metrics_max_flights`（16）个不同查询同时执行，每个查询最多 `metrics_max_waiters`（64）个等待者，超出立即返回 503，不排队；调用方取消即离开，执行方受总预算约束并在结束后释放。
+- 预算（可配置）：范围 ≤ 7 天，步长 ≥ 15 s 且为整秒，每序列 ≤ 1440 点，每次响应 ≤ 8 条序列与 8 MiB，每次查询 ≤ 20 000 个样本、≤ 32 段；单请求超时 2 s，单次查询总预算 3 倍超时，全局并发 4。
+- 新鲜度（B0-R06）：`query_range` 的点时刻是求值时刻，不是采集时刻，Prometheus 在抓取停止后仍会在 lookback 内重复旧值。因此在参考时刻（服务范围终点，`freshness_at`）对**当前绑定**（在服务范围终点仍有效的最后一个绑定窗口）另查 `timestamp(<原始指标>{选择器})`，得到本持有者最新原始样本的时间 `source_sample_at`：
+  - 不晚于 `metrics_source_max_age`（默认 2 分钟）为 `fresh`，更早为 `stale`；
+  - lookback 内没有样本但有点为 `stale`；
+  - 最新样本属于前一持有者为 `unknown`。
+  - Recording Rule 另查规则最新求值时间 `rule_evaluated_at`：规则停止更新即为 `stale`，即使原始计数器仍在更新。该求值读取的完整源样本窗口 (rule_evaluated_at − 规则窗口, rule_evaluated_at] 与其他持有者相交时为 `unknown`（B0-R12），不论探针自身的 lookback 是否到达。
+  - 历史与当前（B0-R10）：最后一个绑定窗口在服务范围终点之前结束（地址已释放、端口 ifIndex 窗口已结束或已冻结）时，`binding_current` 为 false。此时序列的质量为 `historical`、新鲜度为 `ended`：保留最后的历史值，但从不作为当前健康的 fresh 数据。已结束的绑定不做新鲜度探针。
+  - 当前绑定尚无可归属数据（B0-R12）：地址切换、ifIndex 切换、冻结后恢复、Recording Rule 等待窗口（lookback + 规则窗口）期间，当前绑定在服务范围内还没有可归属的求值时刻时，`binding_current` 为 true，`current_from` 给出当前绑定首个可归属时刻；不对旧绑定做新鲜度探针，序列的质量为 `historical`、新鲜度为 `pending`，保留旧绑定的历史值。当前绑定已可归属但其序列没有任何点时，同样为 `historical`；新鲜度取当前绑定探针结果，探针为 fresh 时改为 `pending`。旧绑定的新鲜度从不用于当前指标。
+- 质量：`ok`（有点且新鲜）、`stale`、`unknown`、`historical`、`no_data`（查询成功但无样本，即 Unknown，从不补 0）、`error`（超时、不可用、被拒绝、过大、歧义）。`latest_point_at` 只表示最后一个点的求值时刻。真实 0 原样返回，NaN 与无穷丢弃并计数。只缓存完整结果，且只在绑定复查通过后缓存。
+- 合并与缓存（B0-R03）：按安全合同，缓存与 Singleflight 以（主体，授权版本，Workspace）隔离，另含合同版本、模板所需权限类别、模板、对象、对齐后的时间范围与步长、绑定指纹、lookback 与新鲜度上限。合并只发生在同一主体、同一授权版本的重复查询之间（如同一页面的多个组件、周期刷新），跨主体不共享结果；Prometheus 负载由全局并发与 Flight 预算约束。每次返回前（缓存、本次查询或合并查询）都核对原会话，见[安全合同](SECURITY-CONTRACT.md)。
+- Recording Rules：`deploy/v2/prometheus/monitor-v2.rules.yml`，命名 `monitor_v2:<对象>_<量>:<运算><窗口>`，保留输入的身份标签；名称须在允许名单内并由测试核对。
+- Prometheus 地址必须是回环地址（配置校验）。验证使用隔离的 Prometheus 3.5.0（CI 下载时校验 SHA-256）、合成 TSDB 夹具 `fixtures/v2/b0-prometheus/`（`tools/v2/gen_prom_fixture.py` 生成）与 promtool 回填规则：`tools/v2/prometheus_isolated.sh`。
+
+## 观测接入（B0-6）
+
+见 [数据模型](DATA-MODEL.md)“观测接入合同”。真实 SNMP 采集器与领域接入仍属正式 B 阶段。

@@ -58,6 +58,10 @@ type Options struct {
 	// alongside a server use it so they never change the schema.
 	RequireCurrentSchema bool
 
+	// JournalSizeLimit bounds the WAL file kept after a reset (default
+	// DefaultJournalSizeLimit).
+	JournalSizeLimit int64
+
 	// readOnlyDB is set internally when the schema is newer than this binary:
 	// the file is opened with mode=ro and never modified.
 	readOnlyDB bool
@@ -75,6 +79,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.Synchronous == "" {
 		o.Synchronous = "FULL"
+	}
+	if o.JournalSizeLimit <= 0 {
+		o.JournalSizeLimit = DefaultJournalSizeLimit
 	}
 	if o.MaxBackupBytes <= 0 {
 		o.MaxBackupBytes = DefaultMaxBackupBytes
@@ -106,7 +113,13 @@ type Store struct {
 	// snapshot computation and persistence...).
 	opsMu sync.Mutex
 	ops   map[string]int64
+	// B0-2: open read transactions and WAL maintenance state.
+	reads         readTracker
+	wal           walState
+	maintConnects atomic.Int64
 }
+
+func (s *Store) driver() *sqlite.Driver { return &sqlite.Driver{} }
 
 // Note counts one database operation of the given label.
 func (s *Store) Note(label string) {
@@ -134,6 +147,10 @@ type role string
 const (
 	roleWriter role = "writer"
 	roleReader role = "reader"
+	// roleMaintenance is the dedicated checkpoint connection (B0-2): it
+	// runs no statements but wal_checkpoint, never waits (busy_timeout 0)
+	// and is query_only.
+	roleMaintenance role = "maintenance"
 )
 
 // synchronous numeric values reported by PRAGMA synchronous.
@@ -190,15 +207,24 @@ func verifyDriverConn(ctx context.Context, conn driver.Conn, r role, opts Option
 		"synchronous":  strconv.Itoa(synchronousValue[opts.Synchronous]),
 		"journal_mode": "wal",
 	}
+	switch r {
+	case roleWriter:
+		// No checkpoint ever runs in the commit path (B0-2).
+		expect["wal_autocheckpoint"] = "0"
+		expect["journal_size_limit"] = strconv.FormatInt(opts.JournalSizeLimit, 10)
+	case roleMaintenance:
+		expect["busy_timeout"] = "0"
+		expect["journal_size_limit"] = strconv.FormatInt(opts.JournalSizeLimit, 10)
+	}
 	if opts.readOnlyDB {
 		// A newer database is inspected as it is; its journal mode is not ours to change.
 		delete(expect, "journal_mode")
 		delete(expect, "synchronous")
 	}
-	if r == roleReader {
-		expect["query_only"] = "1"
-	} else {
+	if r == roleWriter {
 		expect["query_only"] = "0"
+	} else {
+		expect["query_only"] = "1"
 	}
 	for name, want := range expect {
 		got, err := pragmaInt(ctx, conn, name)
@@ -214,13 +240,23 @@ func verifyDriverConn(ctx context.Context, conn driver.Conn, r role, opts Option
 
 func buildDSN(path string, r role, opts Options) string {
 	q := url.Values{}
-	q.Add("_pragma", "busy_timeout("+strconv.FormatInt(opts.BusyTimeout.Milliseconds(), 10)+")")
+	busy := opts.BusyTimeout.Milliseconds()
+	if r == roleMaintenance {
+		busy = 0
+	}
+	q.Add("_pragma", "busy_timeout("+strconv.FormatInt(busy, 10)+")")
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Add("_pragma", "synchronous("+opts.Synchronous+")")
-	if r == roleWriter {
+	switch r {
+	case roleWriter:
 		q.Add("_pragma", "journal_mode(WAL)")
+		q.Add("_pragma", "wal_autocheckpoint(0)")
+		q.Add("_pragma", "journal_size_limit("+strconv.FormatInt(opts.JournalSizeLimit, 10)+")")
 		q.Set("_txlock", "immediate")
-	} else {
+	case roleMaintenance:
+		q.Add("_pragma", "query_only(1)")
+		q.Add("_pragma", "journal_size_limit("+strconv.FormatInt(opts.JournalSizeLimit, 10)+")")
+	default:
 		q.Add("_pragma", "query_only(1)")
 	}
 	if opts.readOnlyDB {
@@ -326,6 +362,12 @@ func openReadOnly(ctx context.Context, path string, opts Options) (*Store, error
 // Close releases every connection.
 func (s *Store) Close() error {
 	var errs []error
+	s.wal.mu.Lock()
+	if s.wal.maintDB != nil {
+		errs = append(errs, s.wal.maintDB.Close())
+		s.wal.maintDB = nil
+	}
+	s.wal.mu.Unlock()
 	if s.reader != nil {
 		errs = append(errs, s.reader.Close())
 	}
@@ -400,6 +442,7 @@ func (s *Store) Read(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	if err != nil {
 		return classify("begin read", err)
 	}
+	defer s.reads.begin("read")()
 	defer tx.Rollback()
 	if err := fn(tx); err != nil {
 		return err
