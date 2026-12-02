@@ -346,7 +346,7 @@ func applyObservation(ctx context.Context, tx *sql.Tx, ws, device, releaseFrom s
 		return err
 	}
 	if seq > 0 {
-		if err := updateLiveView(ctx, tx, ws, device, obs, received, seq, continuityStrong); err != nil {
+		if err := updateLiveView(ctx, tx, ws, device, obs, received, seq, continuityStrong, "", true); err != nil {
 			return err
 		}
 	}

@@ -90,6 +90,17 @@ type LiveView struct {
 	Continuity         string            `json:"continuity"`
 	CompleteInterfaces bool              `json:"complete_interfaces"`
 	Interfaces         []json.RawMessage `json:"interfaces"`
+	// B1-R03: ObservedAt is the latest fully persisted observation;
+	// LastSuccessAt the latest successful collection (full or low-write
+	// refresh); ContentChangedAt when the content last changed;
+	// IdentityConfirmedAt the latest observation confirming stable identity
+	// (empty for a device never confirmed); RefreshCount the refreshes since
+	// ObservedAt. Quality is the base observation's intake quality.
+	LastSuccessAt       string `json:"last_success_at"`
+	ContentChangedAt    string `json:"content_changed_at"`
+	IdentityConfirmedAt string `json:"identity_confirmed_at,omitempty"`
+	RefreshCount        int64  `json:"refresh_count"`
+	Quality             string `json:"quality"`
 }
 
 // IndexView is one ifIndex mapping window.
@@ -261,9 +272,15 @@ func (r *Repository) Device(ctx context.Context, ws, id string) (DeviceView, err
 		var live LiveView
 		var complete int
 		var itfs string
-		err = tx.QueryRowContext(ctx, `SELECT observation_seq, observed_at, received_at, source, boot_epoch, continuity, complete_interfaces, interfaces
-			FROM device_live_view WHERE workspace_id=? AND device_id=?`, ws, id).Scan(&live.ObservationSeq, &live.ObservedAt,
-			&live.ReceivedAt, &live.Source, &live.BootEpoch, &live.Continuity, &complete, &itfs)
+		var confirmed sql.NullString
+		err = tx.QueryRowContext(ctx, `SELECT lv.observation_seq, lv.observed_at, lv.received_at, lv.source, lv.boot_epoch, lv.continuity,
+			lv.complete_interfaces, lv.interfaces, ifnull(lv.last_success_at, lv.observed_at), ifnull(lv.content_changed_at, lv.observed_at),
+			lv.identity_confirmed_at, lv.refresh_count, ifnull(o.quality, 'unspecified')
+			FROM device_live_view lv LEFT JOIN device_observations o ON o.workspace_id=lv.workspace_id AND o.seq=lv.observation_seq
+			WHERE lv.workspace_id=? AND lv.device_id=?`, ws, id).Scan(&live.ObservationSeq, &live.ObservedAt,
+			&live.ReceivedAt, &live.Source, &live.BootEpoch, &live.Continuity, &complete, &itfs, &live.LastSuccessAt, &live.ContentChangedAt,
+			&confirmed, &live.RefreshCount, &live.Quality)
+		live.IdentityConfirmedAt = confirmed.String
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -652,8 +669,11 @@ func (r *Repository) ObservationsFor(ctx context.Context, ws, deviceID string) (
 func (r *Repository) LatestEpoch(ctx context.Context, ws, source, address string) (string, time.Time, bool, error) {
 	var epoch, observed string
 	err := r.read(ctx, func(tx *sql.Tx) error {
-		return tx.QueryRowContext(ctx, `SELECT boot_epoch, observed_at FROM device_observations
-			WHERE workspace_id=? AND management_address=? AND source=? AND boot_epoch<>'' ORDER BY seq DESC LIMIT 1`,
+		// The newest observation, or its later low-write refresh (B1-R03:
+		// the live view's last success of the same base observation).
+		return tx.QueryRowContext(ctx, `SELECT o.boot_epoch, max(o.observed_at, ifnull(lv.last_success_at, '')) FROM device_observations o
+			LEFT JOIN device_live_view lv ON lv.workspace_id=o.workspace_id AND lv.device_id=o.device_id AND lv.observation_seq=o.seq
+			WHERE o.workspace_id=? AND o.management_address=? AND o.source=? AND o.boot_epoch<>'' ORDER BY o.seq DESC LIMIT 1`,
 			ws, address, source).Scan(&epoch, &observed)
 	})
 	if errors.Is(err, sql.ErrNoRows) {
