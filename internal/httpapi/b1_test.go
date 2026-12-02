@@ -19,7 +19,7 @@ type fakeCollection struct{}
 func (fakeCollection) Status() collect.Status {
 	return collect.Status{Enabled: true, Workspaces: []string{"demo"}, Targets: 1,
 		Scheduler: sched.Snapshot{At: time.Now(), Tasks: 1, QueueLimit: 10, Global: 4, Workspaces: map[string]sched.WorkspaceStats{"demo": {Tasks: 1, NeverSucceeded: 1}}},
-		Counters: map[string]int64{}, Gaps: map[string]int64{}, EpochVerdict: map[string]int64{}, Qualities: map[string]int64{}, Dispositions: map[string]int64{}}
+		Counters:  map[string]int64{}, Gaps: map[string]int64{}, EpochVerdict: map[string]int64{}, Qualities: map[string]int64{}, Dispositions: map[string]int64{}}
 }
 
 func (fakeCollection) Targets(ws string) []sched.TargetStatus {

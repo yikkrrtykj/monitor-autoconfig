@@ -229,7 +229,10 @@ func TestQueueIsBounded(t *testing.T) {
 	var tasks []Task
 	for i := 0; i < 30; i++ {
 		tasks = append(tasks, task("ws", fmt.Sprintf("t%d", i), "identity", 10*time.Millisecond, time.Second,
-			func(ctx context.Context, _ RunInfo) Outcome { time.Sleep(5 * time.Millisecond); return Outcome{Status: StatusOK} }))
+			func(ctx context.Context, _ RunInfo) Outcome {
+				time.Sleep(5 * time.Millisecond)
+				return Outcome{Status: StatusOK}
+			}))
 	}
 	if err := s.Replace("ws", tasks); err != nil {
 		t.Fatal(err)
