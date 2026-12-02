@@ -79,7 +79,11 @@
         return targets;
       },
       recover() {
-        if (!structure) throw new Error(tr("topo.error.unavailable", "拓扑数据暂不可用"));
+        if (!structure) {
+          const err = new Error(tr("topo.error.unavailable", "拓扑数据暂不可用"));
+          err.i18nKey = "topo.error.unavailable";
+          throw err;
+        }
         return structure.map((target) => ({ ...target }));
       }
     };

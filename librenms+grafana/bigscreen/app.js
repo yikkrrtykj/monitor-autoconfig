@@ -856,7 +856,11 @@
     modeGrid.querySelectorAll("a").forEach((link) => {
       link.addEventListener("click", (event) => {
         event.preventDefault();
-        window.history.pushState({}, "", link.getAttribute("href"));
+        const rawHref = link.getAttribute("href");
+        const nextHref = i18n && typeof i18n.withLangParam === "function"
+          ? i18n.withLangParam(rawHref)
+          : rawHref;
+        window.history.pushState({}, "", nextHref);
         renderPage();
       });
     });
@@ -1055,7 +1059,7 @@
         invalidateTopologyEdges();
         topologyPanel.clearDetail();
         renderSignatures.delete("topology");
-        topologyPanel.showError(tr("topo.error.unavailable", "拓扑数据暂不可用"));
+        topologyPanel.showError({ i18nKey: "topo.error.unavailable", message: tr("topo.error.unavailable", "拓扑数据暂不可用") });
         renderNetworkStatus("topologyNetworkStatus", { domains: { topology: { state: "unavailable" } } });
         return;
       }
@@ -1066,7 +1070,11 @@
       const topologyDomain = networkRead.domains.topology;
       if (!networkRead.authenticated) topologyLifecycle.clearEdges();
       const edges = networkRead.authenticated ? topologyLifecycle.readEdges(topologyDomain) : (topologyDomain.data || []);
-      if (edges === null) throw new Error(tr("topo.error.unavailable", "拓扑数据暂不可用"));
+      if (edges === null) {
+        const err = new Error(tr("topo.error.unavailable", "拓扑数据暂不可用"));
+        err.i18nKey = "topo.error.unavailable";
+        throw err;
+      }
       // 与网络总览一致：隐藏从没上线过的设备（按 instance 名匹配 seen-up 集合）。
       const seenUp = activeSeriesNames(seenItems);
       const targets = topologyNetworkTargets({ ...networkRead.domains, authenticated: networkRead.authenticated }, enrichment, seenUp);

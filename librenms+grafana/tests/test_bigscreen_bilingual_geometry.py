@@ -1,10 +1,16 @@
 """真实 Chromium 双语切换与顶栏/总览几何回归（复用生产 DOM/CSS/i18n.js）。"""
 import html
+import http.server
 import json
+import mimetypes
 import os
 import re
 import shutil
+import socketserver
 import subprocess
+import threading
+import time
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -155,4 +161,237 @@ try {{
     match = re.search(r'<pre id="browserResult"[^>]*>(.*?)</pre>', completed.stdout, re.S)
     assert match and match.group(1), "bilingual browser regression did not complete"
     result = json.loads(html.unescape(match.group(1)))
+    assert result.get("pass"), result
+
+
+def _run_full_app_chrome(tmp_path, route_with_query, harness_js):
+    """Serve real bigscreen/ assets over loopback HTTP and run headless Chromium."""
+    bigscreen_dir = (ROOT / "bigscreen").resolve()
+    now = int(time.time())
+    spa_routes = {"/", "/infra", "/ping", "/topology", "/dhcp", "/wireless", "/latency", "/match-5v5"}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def _send(self, status, ctype, body):
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            pathname = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+            if pathname == "/config.js":
+                cfg = {"eventName": "CI Event", "ispNames": "ISP-1", "ispAutoDiscovery": "false"}
+                self._send(200, "application/javascript; charset=utf-8", f"window.BIGSCREEN_CONFIG = {json.dumps(cfg)};".encode())
+                return
+            if pathname == "/platform-api/auth/status":
+                self._send(200, "application/json", json.dumps({"ok": True, "enabled": True, "authenticated": True}).encode())
+                return
+            if pathname == "/platform-api/network/dhcp":
+                # Empty 502 body exercises api.js structured makeI18nError("api.serviceFailed", { status: 502 })
+                self._send(502, "text/plain", b"")
+                return
+            if pathname == "/platform-api/network/dhcp/settings":
+                self._send(200, "application/json", json.dumps({"ok": True, "host": "192.0.2.1"}).encode())
+                return
+            if pathname == "/platform-api/network/devices":
+                self._send(200, "application/json", json.dumps({
+                    "ok": True, "stale": False, "degraded": False, "updated_at": now,
+                    "devices": [
+                        {"ip": "192.0.2.1", "name": "CORE-SW-01", "status": "up"},
+                        {"ip": "192.0.2.3", "name": "192.0.2.3", "status": "up"},
+                    ],
+                }).encode())
+                return
+            if pathname == "/platform-api/network/topology":
+                self._send(200, "application/json", json.dumps({
+                    "ok": True, "stale": False, "degraded": False, "updated_at": now,
+                    "edges": [{"from_ip": "192.0.2.3", "to_ip": "192.0.2.1", "from_port": "eth0/1", "to_port": "Te1/0/1"}],
+                }).encode())
+                return
+            if pathname == "/platform-api/network/isp":
+                self._send(200, "application/json", json.dumps({"ok": True, "stale": False, "degraded": False, "updated_at": now, "isps": []}).encode())
+                return
+            if pathname.startswith("/prometheus/api/v1/query"):
+                q = (qs.get("query") or [""])[0]
+                res = []
+                if "infra-fw-unit-snmp" in q:
+                    # No sysName / display_name -> api.js produces canonical synthetic fallback 防火墙成员1
+                    res = [{"metric": {"job": "infra-fw-unit-snmp", "instance": "192.0.2.3", "target_ip": "192.0.2.3"}, "value": [now, "1"]}]
+                elif "sysName" in q:
+                    res = [{"metric": {"instance": "192.0.2.1", "target_ip": "192.0.2.1", "sysName": "CORE-SW-01"}, "value": [now, "1"]}]
+                elif "probe_success" in q:
+                    res = [{"metric": {"job": "infra-core-ping", "instance": "CORE-SW-01", "target_ip": "192.0.2.1"}, "value": [now, "1"]}]
+                elif "probe_icmp_duration_seconds" in q:
+                    res = [{"metric": {"job": "infra-core-ping", "instance": "CORE-SW-01", "target_ip": "192.0.2.1"}, "value": [now, "0.0015"]}]
+                self._send(200, "application/json", json.dumps({"status": "success", "data": {"resultType": "vector", "result": res}}).encode())
+                return
+            rel = "index.html" if pathname in spa_routes else pathname.lstrip("/")
+            target = (bigscreen_dir / rel).resolve()
+            if not str(target).startswith(str(bigscreen_dir)) or not target.is_file():
+                self._send(404, "text/plain", b"Not Found")
+                return
+            if rel == "index.html":
+                spy = """<script>
+window.__ciFetches = 0;
+window.__ciIntervals = 0;
+const _origFetch = window.fetch.bind(window);
+window.fetch = function(...args) { window.__ciFetches += 1; return _origFetch(...args); };
+const _origSetInterval = window.setInterval.bind(window);
+window.setInterval = function(...args) { window.__ciIntervals += 1; return _origSetInterval(...args); };
+</script>"""
+                doc = target.read_text(encoding="utf-8")
+                doc = doc.replace("<head>", "<head>" + spy, 1)
+                doc = doc.replace("</body>", f"<script>{harness_js}</script></body>", 1)
+                self._send(200, "text/html; charset=utf-8", doc.encode("utf-8"))
+                return
+            ctype, _ = mimetypes.guess_type(str(target))
+            if target.suffix == ".js":
+                ctype = "application/javascript; charset=utf-8"
+            elif target.suffix == ".css":
+                ctype = "text/css; charset=utf-8"
+            self._send(200, ctype or "application/octet-stream", target.read_bytes())
+
+    server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{port}{route_with_query}"
+        if os.name == "nt":
+            if not os.environ.get("PLAYWRIGHT_MODULE_PATH"):
+                pytest.skip("Windows browser driver requires an existing workspace Playwright runtime")
+            command = [shutil.which("node"), str(ROOT / "tests/browser-fixture-runner.js"), _browser(), url, "1280", "900"]
+        else:
+            command = [
+                _browser(), "--headless", "--no-sandbox", "--disable-gpu",
+                "--disable-background-networking", "--no-first-run", "--no-default-browser-check",
+                f"--user-data-dir={tmp_path / 'profile'}", "--window-size=1280,900",
+                "--virtual-time-budget=6000", "--dump-dom", url,
+            ]
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        assert completed.returncode == 0, f"headless browser failed: {completed.stderr}"
+        match = re.search(r'<pre id="browserResult"[^>]*>(.*?)</pre>', completed.stdout, re.S)
+        assert match and match.group(1), "full-app bilingual browser regression did not complete"
+        return json.loads(html.unescape(match.group(1)))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_bilingual_full_app_cached_error_and_deeplink_zero_fetch_ci(tmp_path):
+    """CI E2E: ?lang=en deep link + cached HTTP 502 error re-translates EN -> ZH -> EN with 0 extra fetches/timers."""
+    harness = r"""
+(async () => {
+  const out = (obj) => {
+    const pre = document.createElement('pre');
+    pre.id = 'browserResult';
+    pre.textContent = JSON.stringify(obj);
+    document.body.append(pre);
+  };
+  try {
+    const deadline = Date.now() + 4500;
+    while (Date.now() < deadline) {
+      const txt = (document.getElementById('dhcpStatus')?.textContent || '').trim();
+      if (txt.includes('502')) break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    const enInitial = (document.getElementById('dhcpStatus')?.textContent || '').trim();
+    if (document.documentElement.lang !== 'en') throw new Error('expected ?lang=en initial lang=en');
+    if (!enInitial.includes('Read failed') || !enInitial.includes('HTTP 502')) {
+      throw new Error('expected English cached HTTP 502 banner, got: ' + enInitial);
+    }
+    const fetchesBefore = window.__ciFetches;
+    const intervalsBefore = window.__ciIntervals;
+
+    // Switch manually back to zh-CN: removes ?lang=en from URL and re-translates cached HTTP 502 with 0 fetches
+    document.querySelector('#langSwitch [data-lang="zh-CN"]').click();
+    const zhSwitched = (document.getElementById('dhcpStatus')?.textContent || '').trim();
+    const searchAfterZh = window.location.search;
+    if (document.documentElement.lang !== 'zh-CN') throw new Error('expected zh-CN after click');
+    if (searchAfterZh !== '') throw new Error('expected ?lang=en removed on zh-CN switch, got: ' + searchAfterZh);
+    if (!zhSwitched.includes('读取失败：服务请求失败（HTTP 502）')) {
+      throw new Error('expected Chinese cached HTTP 502 banner, got: ' + zhSwitched);
+    }
+
+    // Switch back to EN: re-translates cached HTTP 502 with 0 fetches and 0 timers
+    document.querySelector('#langSwitch [data-lang="en"]').click();
+    const enRestored = (document.getElementById('dhcpStatus')?.textContent || '').trim();
+    if (!enRestored.includes('Read failed: Service request failed (HTTP 502)')) {
+      throw new Error('expected English cached HTTP 502 after restore, got: ' + enRestored);
+    }
+    const extraFetches = window.__ciFetches - fetchesBefore;
+    const extraIntervals = window.__ciIntervals - intervalsBefore;
+    if (extraFetches !== 0) throw new Error('language toggle triggered extra fetches: ' + extraFetches);
+    if (extraIntervals !== 0) throw new Error('language toggle created extra intervals: ' + extraIntervals);
+    out({ pass: true, enInitial, zhSwitched, enRestored, extraFetches, extraIntervals });
+  } catch (err) {
+    out({ pass: false, error: err && err.message ? err.message : String(err) });
+  }
+})();
+"""
+    result = _run_full_app_chrome(tmp_path, "/dhcp?lang=en", harness)
+    assert result.get("pass"), result
+
+
+def test_bilingual_full_app_cached_fw_member_zero_fetch_ci(tmp_path):
+    """CI E2E: cached synthetic firewall member 防火墙成员1 re-translates ZH -> EN -> ZH on /topology with 0 extra fetches/timers."""
+    harness = r"""
+(async () => {
+  const out = (obj) => {
+    const pre = document.createElement('pre');
+    pre.id = 'browserResult';
+    pre.textContent = JSON.stringify(obj);
+    document.body.append(pre);
+  };
+  try {
+    const deadline = Date.now() + 4500;
+    while (Date.now() < deadline) {
+      const txt = document.getElementById('topologyCanvas')?.textContent || '';
+      if (txt.includes('防火墙成员1') && txt.includes('CORE-SW-01')) break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    const zhCanvas = document.getElementById('topologyCanvas')?.textContent || '';
+    if (document.documentElement.lang !== 'zh-CN') throw new Error('default locale must be zh-CN');
+    if (!zhCanvas.includes('防火墙成员1') || !zhCanvas.includes('CORE-SW-01')) {
+      throw new Error('topology did not render expected nodes in zh-CN: ' + zhCanvas);
+    }
+    const fetchesBefore = window.__ciFetches;
+    const intervalsBefore = window.__ciIntervals;
+
+    document.querySelector('#langSwitch [data-lang="en"]').click();
+    const enCanvas = document.getElementById('topologyCanvas')?.textContent || '';
+    if (!enCanvas.includes('Firewall Member 1')) throw new Error('synthetic fwMember not translated in EN: ' + enCanvas);
+    if (enCanvas.includes('防火墙成员1')) throw new Error('stale Chinese fwMember remained in EN: ' + enCanvas);
+    if (!enCanvas.includes('CORE-SW-01')) throw new Error('raw device name CORE-SW-01 altered in EN');
+
+    document.querySelector('#langSwitch [data-lang="zh-CN"]').click();
+    const zhRestored = document.getElementById('topologyCanvas')?.textContent || '';
+    if (!zhRestored.includes('防火墙成员1')) throw new Error('fwMember did not restore to zh-CN: ' + zhRestored);
+
+    const extraFetches = window.__ciFetches - fetchesBefore;
+    const extraIntervals = window.__ciIntervals - intervalsBefore;
+    if (extraFetches !== 0) throw new Error('topology toggle triggered extra fetches: ' + extraFetches);
+    if (extraIntervals !== 0) throw new Error('topology toggle created extra intervals: ' + extraIntervals);
+    out({ pass: true, extraFetches, extraIntervals });
+  } catch (err) {
+    out({ pass: false, error: err && err.message ? err.message : String(err) });
+  }
+})();
+"""
+    result = _run_full_app_chrome(tmp_path, "/topology", harness)
     assert result.get("pass"), result

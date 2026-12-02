@@ -40,7 +40,8 @@
         net
       ].filter(Boolean).join(" · ");
     }
-    return target.name;
+    const mod = i18n();
+    return mod && typeof mod.formatFallbackName === "function" ? mod.formatFallbackName(target.name) : target.name;
   }
 
   function duration(seconds) {

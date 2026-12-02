@@ -41,7 +41,9 @@
   }
 
   function targetLink(target) {
-    return `<a href="${pingHref(target)}" title="${esc(target.ip)}">${esc(target.name)}</a>`;
+    const mod = i18n();
+    const label = mod && typeof mod.formatFallbackName === "function" ? mod.formatFallbackName(target.name) : target.name;
+    return `<a href="${pingHref(target)}" title="${esc(target.ip)}">${esc(label)}</a>`;
   }
 
   function badge(status) {

@@ -21,6 +21,13 @@
     return date.toLocaleTimeString("zh-CN", { hour12: false });
   }
 
+  function formatError(errOrMsg) {
+    const mod = getI18n();
+    if (mod && typeof mod.formatError === 'function') return mod.formatError(errOrMsg);
+    if (!errOrMsg) return "";
+    return typeof errOrMsg === "object" && typeof errOrMsg.message === "string" ? errOrMsg.message : String(errOrMsg);
+  }
+
   function createDhcpPanel({
     document,
     window: browserWindow,
@@ -198,7 +205,7 @@
       }
       if (dhcpBindingsState.mode === "error") {
         status.textContent = tr("dhcp.bindings.failed", "已用 IP 查询失败：{error}", {
-          error: dhcpBindingsState.message || tr("app.unknownError", "未知错误")
+          error: formatError(dhcpBindingsState.error) || tr("app.unknownError", "未知错误")
         });
         return;
       }
@@ -297,7 +304,7 @@
         renderBindingsStatus();
         if (dhcpLastPayload) renderDhcpDashboard(dhcpLastPayload, { triggerBindings: false });
       } catch (error) {
-        dhcpBindingsState = { mode: "error", message: error.message || "" };
+        dhcpBindingsState = { mode: "error", error };
         renderBindingsStatus();
       } finally {
         dhcpBindingsRefreshing = false;
@@ -314,12 +321,12 @@
       dhcpTimer = browserWindow.setTimeout(() => refreshDhcpDashboard(false), Math.max(30, Number(seconds || 60)) * 1000);
     }
 
-    function renderDashboardError(errorMessage) {
+    function renderDashboardError(errorOrMessage) {
       const status = document.getElementById("dhcpStatus");
       if (status) {
         status.className = "dhcp-status bad";
         status.textContent = tr("dhcp.status.readFailed", "读取失败：{error}", {
-          error: errorMessage || tr("app.unknownError", "未知错误")
+          error: formatError(errorOrMessage) || tr("app.unknownError", "未知错误")
         });
       }
       if (!dhcpHasData) {
@@ -359,8 +366,8 @@
         onDataSuccess();
       } catch (error) {
         if (seq !== dhcpSeq || !isPageActive()) return;
-        dhcpDashboardState = { mode: "error", message: error.message || "" };
-        renderDashboardError(error.message || "");
+        dhcpDashboardState = { mode: "error", error };
+        renderDashboardError(error);
       } finally {
         if (seq === dhcpSeq) {
           dhcpRefreshing = false;
@@ -384,7 +391,7 @@
             : tr("dhcp.status.loadingFirst", "正在连接核心交换机并读取 DHCP…");
         }
       } else if (dhcpDashboardState?.mode === "error") {
-        renderDashboardError(dhcpDashboardState.message);
+        renderDashboardError(dhcpDashboardState.error);
       }
       renderBindingsStatus();
     }

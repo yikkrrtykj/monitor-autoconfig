@@ -20,6 +20,19 @@
     return date.toLocaleTimeString('zh-CN', { hour12: false });
   }
 
+  function formatFallbackName(name) {
+    const mod = getI18n();
+    if (mod && typeof mod.formatFallbackName === 'function') return mod.formatFallbackName(name);
+    return name;
+  }
+
+  function formatError(errOrMsg) {
+    const mod = getI18n();
+    if (mod && typeof mod.formatError === 'function') return mod.formatError(errOrMsg);
+    if (!errOrMsg) return '';
+    return typeof errOrMsg === 'object' && typeof errOrMsg.message === 'string' ? errOrMsg.message : String(errOrMsg);
+  }
+
   function haRows(inspector) {
     const ha = inspector.ha;
     const roleLabel = tr('topo.ha.role', 'HA 角色');
@@ -128,7 +141,7 @@
           ${latencyIp ? `<a class="detail-link" href="/latency?ip=${encodeURIComponent(latencyIp)}">${escapeHtml(tr("topo.detail.latencyLink", "延迟"))}</a>` : ""}
           ${syslogUrl ? `<a class="detail-link" href="${escapeHtml(syslogUrl)}">Syslog</a>` : ""}
         </div>`;
-      const header = (name) => `<header><strong>${escapeHtml(name)}</strong><button class="topology-detail-close" type="button" aria-label="${escapeHtml(tr("topo.detail.closeAria", "关闭详情"))}">×</button></header>`;
+      const header = (name) => `<header><strong>${escapeHtml(formatFallbackName(name))}</strong><button class="topology-detail-close" type="button" aria-label="${escapeHtml(tr("topo.detail.closeAria", "关闭详情"))}">×</button></header>`;
       const apLevelText = node.kind === "ap"
         ? (node.placementLevel === "observed-attachment"
           ? tr("topo.detail.apObserved", "验证转发位置（物理直连未确认）")
@@ -479,11 +492,11 @@
       renderStatusText(lastStatus.edges, lastStatus.updatedAt);
     }
 
-    function showError(message) {
+    function showError(errorOrMessage) {
       lastWiredFrame = null;
       lastRenderedFrame = null;
-      lastError = message || "";
-      canvasElement().innerHTML = `<div class="topology-error">${escapeHtml(tr("topo.error.fetchFailed", "拓扑数据拉取失败: {message}", { message: lastError }))}</div>`;
+      lastError = errorOrMessage != null ? errorOrMessage : "";
+      canvasElement().innerHTML = `<div class="topology-error">${escapeHtml(tr("topo.error.fetchFailed", "拓扑数据拉取失败: {message}", { message: formatError(lastError) }))}</div>`;
     }
 
     function clearDetail(preserveWired = false) {
@@ -502,7 +515,7 @@
     function redraw() {
       updateApControl();
       if (lastError !== null) {
-        canvasElement().innerHTML = `<div class="topology-error">${escapeHtml(tr("topo.error.fetchFailed", "拓扑数据拉取失败: {message}", { message: lastError }))}</div>`;
+        canvasElement().innerHTML = `<div class="topology-error">${escapeHtml(tr("topo.error.fetchFailed", "拓扑数据拉取失败: {message}", { message: formatError(lastError) }))}</div>`;
       } else if (lastRenderedFrame) {
         render(lastRenderedFrame);
       }

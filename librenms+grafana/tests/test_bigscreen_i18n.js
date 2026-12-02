@@ -288,4 +288,152 @@ function makeMemoryStorage() {
   delete globalThis.BSI18n;
 }
 
+// 6. Static source audit: every literal i18n key, enum group, and fmt.* formatter referenced across bigscreen/ must exist
+{
+  function walkJs(dir, out = []) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walkJs(full, out);
+      else if (entry.isFile() && entry.name.endsWith(".js") && entry.name !== "i18n.js") out.push(full);
+    }
+    return out;
+  }
+
+  const jsFiles = walkJs(root);
+  assert.ok(jsFiles.length >= 25, "should scan all bigscreen JS files");
+
+  const keyCallRe = /\b(?:tr|makeI18nError|i18n\.t|BSI18n\.t)\(\s*["']([a-zA-Z0-9_.-]+)["']/g;
+  const i18nKeyPropRe = /\bi18nKey\s*:\s*["']([a-zA-Z0-9_.-]+)["']/g;
+  const enumCallRe = /\b(?:trEnum|translateEnum)\(\s*["']([a-zA-Z0-9_]+)["']/g;
+  const fmtDotRe = /(?:\bfmt\(\)|[^a-zA-Z0-9_.]fmt)\.([a-zA-Z0-9_]+)/g;
+  const fmtAllowedKeys = new Set(Object.keys(BSI18n.fmt()));
+  // Also confirm both locales expose the exact same formatter keys with .format functions
+  BSI18n.setLocale("en", { persist: false, syncUrl: false, document: null });
+  const enFmtKeys = Object.keys(BSI18n.fmt()).sort();
+  BSI18n.setLocale("zh-CN", { persist: false, syncUrl: false, document: null });
+  const zhFmtKeys = Object.keys(BSI18n.fmt()).sort();
+  assert.deepEqual(enFmtKeys, zhFmtKeys, "zh-CN and en formatters must expose identical keys");
+
+  let checkedKeys = 0;
+  let checkedEnums = 0;
+  let checkedFmts = 0;
+
+  for (const file of jsFiles) {
+    const rel = path.relative(root, file);
+    const src = fs.readFileSync(file, "utf8");
+    for (const re of [keyCallRe, i18nKeyPropRe]) {
+      for (const m of src.matchAll(re)) {
+        const key = m[1];
+        checkedKeys += 1;
+        assert.ok(Object.hasOwn(BSI18n.MESSAGES["zh-CN"], key), `missing zh-CN key "${key}" referenced in ${rel}`);
+        assert.ok(Object.hasOwn(BSI18n.MESSAGES.en, key), `missing en key "${key}" referenced in ${rel}`);
+      }
+    }
+    for (const m of src.matchAll(enumCallRe)) {
+      const group = m[1];
+      checkedEnums += 1;
+      assert.ok(Object.hasOwn(BSI18n.ENUM_KEY_MAPS, group), `unknown ENUM_KEY_MAPS group "${group}" referenced in ${rel}`);
+    }
+    for (const m of src.matchAll(fmtDotRe)) {
+      const prop = m[1];
+      if (prop === "format") continue;
+      checkedFmts += 1;
+      assert.ok(fmtAllowedKeys.has(prop), `unknown BSI18n.fmt().${prop} referenced in ${rel}`);
+      assert.equal(typeof BSI18n.fmt()[prop].format, "function", `BSI18n.fmt().${prop}.format must be a function`);
+    }
+  }
+  assert.ok(checkedKeys >= 300, `expected >= 300 static i18n key references, found ${checkedKeys}`);
+  assert.ok(checkedEnums >= 10, `expected >= 10 static trEnum references, found ${checkedEnums}`);
+  assert.ok(checkedFmts >= 8, `expected >= 8 static fmt.* references, found ${checkedFmts}`);
+
+  // All 8 overview-model.js WAN reasons must be mapped in ENUM_KEY_MAPS.wanReason
+  for (const wanReason of [
+    "抓取失败、缺样或数据过期",
+    "速率样本不足、重复或计数异常",
+    "接口身份重复",
+    "接口元数据冲突",
+    "接口身份未核实",
+    "WAN 数据源不可用",
+    "数据过期",
+    "监控查询失败"
+  ]) {
+    assert.ok(Object.hasOwn(BSI18n.ENUM_KEY_MAPS.wanReason, wanReason), `missing wanReason mapping: ${wanReason}`);
+  }
+}
+
+// 7. Zero-fetch ZH -> EN -> ZH re-translation for cached synthetic names & structured API errors
+{
+  globalThis.BSI18n = BSI18n;
+  BSI18n.setLocale("zh-CN", { persist: false, syncUrl: false, document: null });
+
+  // Cached synthetic firewall member fallback stays canonical in data layer and translates at render time
+  assert.equal(BSI18n.formatFallbackName("防火墙成员1"), "防火墙成员1");
+  assert.equal(BSI18n.formatFallbackName("CORE-SW-01"), "CORE-SW-01");
+  assert.equal(BSI18n.formatFallbackName("核心防火墙"), "核心防火墙");
+
+  // Structured Error created while locale was zh-CN must re-translate cleanly in en without re-fetching
+  const cache = networkRead.createTopologyTargetCache();
+  let topoErr = null;
+  try { cache.recover(); } catch (err) { topoErr = err; }
+  assert.ok(topoErr && topoErr.i18nKey === "topo.error.unavailable");
+  assert.equal(BSI18n.formatError(topoErr), "拓扑数据暂不可用");
+
+  const httpErr = Object.assign(new Error("服务请求失败（HTTP 502）"), {
+    i18nKey: "api.serviceFailed",
+    i18nParams: { status: 502 }
+  });
+  const rawBackendErr = new Error("Telnet auth failed on 192.0.2.1");
+
+  BSI18n.setLocale("en", { persist: false, syncUrl: false, document: null });
+  assert.equal(BSI18n.formatFallbackName("防火墙成员1"), "Firewall Member 1");
+  assert.equal(BSI18n.formatFallbackName("CORE-SW-01"), "CORE-SW-01", "real device names must never be altered");
+  assert.equal(BSI18n.formatFallbackName("核心防火墙"), "核心防火墙", "custom operator names must never be altered");
+  assert.equal(BSI18n.formatError(topoErr), "Topology data unavailable");
+  assert.equal(BSI18n.formatError(httpErr), "Service request failed (HTTP 502)");
+  assert.equal(BSI18n.formatError(rawBackendErr), "Telnet auth failed on 192.0.2.1", "raw backend errors must pass through untouched");
+
+  // Switch back to zh-CN
+  BSI18n.setLocale("zh-CN", { persist: false, syncUrl: false, document: null });
+  assert.equal(BSI18n.formatFallbackName("防火墙成员1"), "防火墙成员1");
+  assert.equal(BSI18n.formatError(topoErr), "拓扑数据暂不可用");
+  assert.equal(BSI18n.formatError(httpErr), "服务请求失败（HTTP 502）");
+  delete globalThis.BSI18n;
+}
+
+// 8. localStorage exception safety & ?lang=en URL sharing / clean removal on zh-CN switch
+{
+  const brokenStorage = {
+    getItem() { throw new Error("SecurityError: storage disabled"); },
+    setItem() { throw new Error("QuotaExceededError: storage disabled"); }
+  };
+  assert.equal(BSI18n.resolveInitialLocale({ location: { search: "" }, storage: brokenStorage }), "zh-CN");
+  assert.equal(BSI18n.resolveInitialLocale({ location: { search: "?lang=en" }, storage: brokenStorage }), "en");
+
+  let replacedUrl = null;
+  const fakeHistory = {
+    state: null,
+    replaceState(_state, _title, url) { replacedUrl = url; }
+  };
+  BSI18n.setLocale("en", {
+    storage: brokenStorage,
+    document: null,
+    location: { pathname: "/infra", search: "?lang=en", hash: "" },
+    history: fakeHistory
+  });
+  assert.equal(BSI18n.getLocale(), "en");
+  assert.equal(BSI18n.withLangParam("/ping", { search: "?lang=en" }), "/ping?lang=en");
+  assert.equal(BSI18n.withLangParam("/latency?team=1#top", { search: "?lang=en" }), "/latency?team=1&lang=en#top");
+  assert.equal(BSI18n.withLangParam("/ping", { search: "" }), "/ping", "non-query sessions keep clean URLs");
+
+  // Manually switching back to zh-CN removes ?lang=en cleanly from address bar
+  BSI18n.setLocale("zh-CN", {
+    storage: brokenStorage,
+    document: null,
+    location: { pathname: "/infra", search: "?lang=en&tab=wan", hash: "#top" },
+    history: fakeHistory
+  });
+  assert.equal(replacedUrl, "/infra?tab=wan#top");
+  assert.equal(BSI18n.withLangParam("/ping", { search: "?lang=en" }), "/ping");
+}
+
 console.log("bigscreen i18n unit & module integration tests passed");

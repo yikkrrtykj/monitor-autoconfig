@@ -1677,7 +1677,8 @@
       "接口元数据冲突": "infra.wan.reason.metaConflict",
       "接口身份未核实": "infra.wan.reason.idUnverified",
       "WAN 数据源不可用": "infra.wan.reason.unavailable",
-      "数据过期": "infra.wan.reason.expired"
+      "数据过期": "infra.wan.reason.expired",
+      "监控查询失败": "infra.target.reason.queryFailed"
     }),
     customSync: Object.freeze({
       "待发布": "ping.custom.sync.pendingPub",
@@ -1867,9 +1868,13 @@
     if (!loc || !hist || typeof hist.replaceState !== "function") return;
     const params = new URLSearchParams(loc.search || "");
     if (!params.has("lang")) return;
-    const shortCode = locale === "en" ? "en" : "zh";
-    if (params.get("lang") === shortCode) return;
-    params.set("lang", shortCode);
+    if (locale === "en") {
+      if (params.get("lang") === "en") return;
+      params.set("lang", "en");
+    } else {
+      // Default locale is zh-CN: remove lang param when manually switching back to Chinese.
+      params.delete("lang");
+    }
     const nextSearch = params.toString();
     const nextUrl = `${loc.pathname || "/"}${nextSearch ? `?${nextSearch}` : ""}${loc.hash || ""}`;
     try {
@@ -1877,6 +1882,61 @@
     } catch {
       // Ignore restricted history contexts.
     }
+  }
+
+  function withLangParam(href, locOverride) {
+    if (!href || currentLocale !== "en") return href;
+    const loc = locOverride !== undefined ? locOverride : (typeof window !== "undefined" ? window.location : null);
+    if (localeFromSearch(loc && loc.search) !== "en") return href;
+    try {
+      const hashIdx = href.indexOf("#");
+      const hash = hashIdx >= 0 ? href.slice(hashIdx) : "";
+      const base = hashIdx >= 0 ? href.slice(0, hashIdx) : href;
+      const qIdx = base.indexOf("?");
+      const pathPart = qIdx >= 0 ? base.slice(0, qIdx) : base;
+      const params = new URLSearchParams(qIdx >= 0 ? base.slice(qIdx + 1) : "");
+      if (!params.has("lang")) params.set("lang", "en");
+      const qs = params.toString();
+      return `${pathPart}${qs ? `?${qs}` : ""}${hash}`;
+    } catch {
+      return href;
+    }
+  }
+
+  function formatFallbackName(name) {
+    if (typeof name !== "string" || !name) return name;
+    const match = /^防火墙成员(\d+)$/.exec(name);
+    return match ? t("api.fwMember", { n: match[1] }) : name;
+  }
+
+  const KNOWN_ERROR_PATTERNS = [
+    { key: "topo.error.unavailable", re: /^(?:拓扑数据暂不可用|Topology data unavailable)$/ },
+    { key: "api.queryRetry", re: /^(?:监控数据查询失败，请稍后再试。|Monitoring query failed\. Please retry\.)$/ },
+    { key: "api.historyRetry", re: /^(?:历史监控数据查询失败，请稍后再试。|History monitoring query failed\. Please retry\.)$/ },
+    { key: "api.queryTooLong", re: /^(?:监控查询超出长度限制|Monitoring query exceeds length limit)$/ },
+    { key: "api.queryTimeout", re: /^(?:监控查询超时|Monitoring query timed out)$/ },
+    { key: "api.queryFailed", re: /^(?:监控数据查询失败|Monitoring query failed)$/ },
+    { key: "api.dataUnavailable", re: /^(?:监控数据不可用|Monitoring data unavailable)$/ },
+    { key: "api.queryHttpFailed", re: /^(?:监控数据查询失败（HTTP (\d+)）|Monitoring query failed \(HTTP (\d+)\))$/, param: "status" },
+    { key: "api.historyHttpFailed", re: /^(?:历史监控数据查询失败（HTTP (\d+)）|History monitoring query failed \(HTTP (\d+)\))$/, param: "status" },
+    { key: "api.serviceFailed", re: /^(?:服务请求失败（HTTP (\d+)）|Service request failed \(HTTP (\d+)\))$/, param: "status" }
+  ];
+
+  function formatError(errOrMsg) {
+    if (!errOrMsg) return "";
+    if (typeof errOrMsg === "object" && typeof errOrMsg.i18nKey === "string" && errOrMsg.i18nKey) {
+      return t(errOrMsg.i18nKey, errOrMsg.i18nParams);
+    }
+    const raw = typeof errOrMsg === "object" && typeof errOrMsg.message === "string"
+      ? errOrMsg.message
+      : String(errOrMsg);
+    for (const entry of KNOWN_ERROR_PATTERNS) {
+      const m = entry.re.exec(raw);
+      if (m) {
+        return entry.param ? t(entry.key, { [entry.param]: m[1] || m[2] }) : t(entry.key);
+      }
+    }
+    return raw;
   }
 
   function setLocale(next, options = {}) {
@@ -1977,6 +2037,7 @@
     DEFAULT_LOCALE,
     SUPPORTED,
     MESSAGES,
+    ENUM_KEY_MAPS,
     normalizeLocale,
     localeFromSearch,
     resolveInitialLocale,
@@ -1988,10 +2049,13 @@
     t,
     hasKey,
     translateEnum,
+    formatFallbackName,
+    formatError,
     pageMeta,
     fmt,
     applyDom,
     bindSwitcher,
-    stripLangParam
+    stripLangParam,
+    withLangParam
   };
 }));

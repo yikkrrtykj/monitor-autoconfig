@@ -401,8 +401,12 @@ class FixtureData:
         now = self._current_at()
         if pathname == "/platform-api/auth/status":
             return 200, {"ok": True, "enabled": True, "authenticated": True, "username": "lops"}
+        if pathname == "/platform-api/ping/targets/csrf":
+            return 200, {"ok": True, "csrfToken": "a" * 64}
+        if pathname == "/platform-api/ping/targets/discovery":
+            return 200, {"ok": True, "revision": 1, "publishedRevision": 1, "discoveredRevision": 1, "activeTargets": [], "dnsTargets": []}
         if pathname == "/platform-api/ping/targets":
-            return 200, {"ok": True, "targets": [], "revision": "fixture"}
+            return 200, {"ok": True, "revision": 1, "manifestRevision": 1, "publication": "published", "publishedRevision": 1, "targets": []}
         if pathname == "/platform-api/network/traffic-bc":
             points = [{"t": now - (3 - i) * 30, "bps": 4500000 + i * 900000} for i in range(4)]
             tx_pts = [{"t": p["t"], "bps": int(p["bps"] * 0.35)} for p in points]
@@ -968,15 +972,18 @@ def run_suite(screenshots_dir: Path | None) -> dict[str, Any]:
             ctx_a.close()
             report["checks"]["default_and_persistence_and_isolation"] = "PASS"
 
-            # 2. Deep link ?lang=en + persistence across reload & SPA navigation + dynamic tick retention
+            # 2. Deep link ?lang=en + SPA link preservation + dynamic tick retention
             ctx_dl = new_ctx(1920, 1080, locale="zh-CN")
             page_dl = ctx_dl.new_page()
             reqs_dl = attach_watchers(page_dl)
-            page_dl.goto(f"{base_url}/infra?lang=en", wait_until="networkidle")
-            page_dl.wait_for_selector('[data-overview="health"]:not(:empty)')
+            page_dl.goto(f"{base_url}/?lang=en", wait_until="networkidle")
+            page_dl.wait_for_selector('.mode-card[href="/infra"]')
             assert page_dl.evaluate("document.documentElement.lang") == "en"
+            page_dl.locator('.mode-card[href="/infra"]').click()
+            page_dl.wait_for_selector('[data-overview="health"]:not(:empty)')
+            assert page_dl.evaluate("window.location.search") == "?lang=en", "SPA card nav from ?lang=en must keep shareable ?lang=en"
             assert page_dl.locator("#overviewTitle").inner_text().strip() == "Network Overview"
-            # Wait for a real live polling tick (> 2.5s on /infra or check /match-5v5 after 3.2s)
+            # Wait for a real live polling tick (> 5s on /match-5v5)
             page_dl.goto(f"{base_url}/match-5v5", wait_until="networkidle")
             page_dl.wait_for_selector(".team-card")
             assert page_dl.evaluate("document.documentElement.lang") == "en", "SPA navigation must preserve English"
@@ -1123,6 +1130,31 @@ def run_suite(screenshots_dir: Path | None) -> dict[str, Any]:
                     assert not lay["overlap"], f"Responsive overlap at {vw}x{vh} {rp}: {lay}"
                 ctx_r.close()
             report["checks"]["responsive_1366_and_390"] = "PASS"
+
+            # 5. Modal & form draft preservation across ZH -> EN -> ZH switch
+            ctx_m = new_ctx(1920, 1080, locale="zh-CN")
+            page_m = ctx_m.new_page()
+            attach_watchers(page_m)
+            page_m.goto(f"{base_url}/ping", wait_until="networkidle")
+            page_m.wait_for_selector("#pingCustomAdd")
+            page_m.locator("#pingCustomAdd").click()
+            page_m.wait_for_selector("#pingCustomDialog[open] #pingCustomForm:not([hidden])", timeout=8000)
+            page_m.fill("#pingCustomName", "Stage-OB-Peer")
+            page_m.fill("#pingCustomIP", "198.51.100.99")
+            assert page_m.locator("#pingCustomEditorTitle").inner_text().strip() == "添加目标"
+            page_m.evaluate("window.BSI18n.setLocale('en')")
+            page_m.wait_for_timeout(150)
+            assert page_m.evaluate("document.getElementById('pingCustomDialog').open") is True, "modal must stay open on locale switch"
+            assert page_m.input_value("#pingCustomName") == "Stage-OB-Peer", "draft name input must be preserved"
+            assert page_m.input_value("#pingCustomIP") == "198.51.100.99", "draft IP input must be preserved"
+            assert page_m.locator("#pingCustomEditorTitle").inner_text().strip() == "Add Target"
+            assert not find_cjk_leaks(page_m), f"CJK leak in custom target modal EN mode: {find_cjk_leaks(page_m)[:10]}"
+            page_m.evaluate("window.BSI18n.setLocale('zh-CN')")
+            page_m.wait_for_timeout(150)
+            assert page_m.input_value("#pingCustomName") == "Stage-OB-Peer"
+            assert page_m.locator("#pingCustomEditorTitle").inner_text().strip() == "添加目标"
+            ctx_m.close()
+            report["checks"]["modal_draft_preservation"] = "PASS"
 
             browser.close()
 

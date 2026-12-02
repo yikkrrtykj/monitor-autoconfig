@@ -819,7 +819,11 @@
             : node.ip
         )}</text>`
         : "";
-      const nodeName = String(node.name || "?");
+      const rawNodeName = String(node.name || "?");
+      const i18nMod = (typeof window !== "undefined" && window.BSI18n) || (typeof globalThis !== "undefined" && globalThis.BSI18n);
+      const nodeName = i18nMod && typeof i18nMod.formatFallbackName === "function"
+        ? i18nMod.formatFallbackName(rawNodeName)
+        : rawNodeName;
       const nameMaxW = node.w - 42;
       const nameFitAttr = topologyTextWidth(nodeName) > nameMaxW
         ? ` textLength="${nameMaxW}" lengthAdjust="spacingAndGlyphs"`

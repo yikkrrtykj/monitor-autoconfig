@@ -40,6 +40,14 @@
     return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (params[k] != null ? String(params[k]) : m));
   }
 
+  function makeI18nError(key, fallback, params, domName) {
+    const message = tr(key, fallback, params);
+    const err = domName ? new DOMException(message, domName) : new Error(message);
+    err.i18nKey = key;
+    if (params) err.i18nParams = params;
+    return err;
+  }
+
   function fetchWithTimeout(url, options, timeoutMs = 15000) {
     const controller = new AbortController();
     const id = setTimeout(() => controller.abort(), timeoutMs);
@@ -50,11 +58,11 @@
     const url = `${prometheusBaseUrl()}/api/v1/query?query=${encodeURIComponent(query)}`;
     const response = await fetchWithTimeout(url, { cache: "no-store" });
     if (!response.ok) {
-      throw new Error(tr("api.queryHttpFailed", "监控数据查询失败（HTTP {status}）", { status: response.status }));
+      throw makeI18nError("api.queryHttpFailed", "监控数据查询失败（HTTP {status}）", { status: response.status });
     }
     const payload = await response.json();
     if (payload.status !== "success") {
-      throw new Error(tr("api.queryRetry", "监控数据查询失败，请稍后再试。"));
+      throw makeI18nError("api.queryRetry", "监控数据查询失败，请稍后再试。");
     }
     return payload.data.result
       .map((item) => ({
@@ -70,11 +78,11 @@
     const url = `${prometheusBaseUrl()}/api/v1/query?query=${encodeURIComponent(query)}`;
     const response = await fetchWithTimeout(url, { cache: "no-store" });
     if (!response.ok) {
-      throw new Error(tr("api.queryHttpFailed", "监控数据查询失败（HTTP {status}）", { status: response.status }));
+      throw makeI18nError("api.queryHttpFailed", "监控数据查询失败（HTTP {status}）", { status: response.status });
     }
     const payload = await response.json();
     if (payload.status !== "success") {
-      throw new Error(tr("api.queryRetry", "监控数据查询失败，请稍后再试。"));
+      throw makeI18nError("api.queryRetry", "监控数据查询失败，请稍后再试。");
     }
     return payload.data.result
       .map((item) => ({
@@ -91,11 +99,11 @@
     });
     const response = await fetchWithTimeout(`${base}/api/v1/query_range?${params.toString()}`, { cache: "no-store" });
     if (!response.ok) {
-      throw new Error(tr("api.historyHttpFailed", "历史监控数据查询失败（HTTP {status}）", { status: response.status }));
+      throw makeI18nError("api.historyHttpFailed", "历史监控数据查询失败（HTTP {status}）", { status: response.status });
     }
     const payload = await response.json();
     if (payload.status !== "success") {
-      throw new Error(tr("api.historyRetry", "历史监控数据查询失败，请稍后再试。"));
+      throw makeI18nError("api.historyRetry", "历史监控数据查询失败，请稍后再试。");
     }
     if (raw) return payload.data.result;
     return payload.data.result
@@ -119,7 +127,7 @@
     const params = new URLSearchParams({ query, ...window, timeout: "7s" });
     const endpoint = ranged ? "query_range" : "query";
     const url = `${prometheusBaseUrl()}/api/v1/${endpoint}?${params}`;
-    if (url.length > 7600) throw new Error(tr("api.queryTooLong", "监控查询超出长度限制"));
+    if (url.length > 7600) throw makeI18nError("api.queryTooLong", "监控查询超出长度限制");
     const response = await fetch(url, {
       cache: "no-store", signal: AbortSignal.any([signal, AbortSignal.timeout(9000)])
     });
@@ -127,13 +135,13 @@
     // A mini-trend slot owns the transfer through its body, including HTTP errors.
     if (waitForErrorBody && !response.ok && !jsonUnavailable) await response.body?.pipeTo(new WritableStream());
     if (response.status === 408 || response.status === 504) {
-      throw new DOMException(tr("api.queryTimeout", "监控查询超时"), "TimeoutError");
+      throw makeI18nError("api.queryTimeout", "监控查询超时", null, "TimeoutError");
     }
     if (jsonUnavailable) {
       const error = await response.json();
-      if (error?.errorType === "timeout") throw new DOMException(tr("api.queryTimeout", "监控查询超时"), "TimeoutError");
+      if (error?.errorType === "timeout") throw makeI18nError("api.queryTimeout", "监控查询超时", null, "TimeoutError");
     }
-    if (!response.ok) throw new Error(tr("api.queryFailed", "监控数据查询失败"));
+    if (!response.ok) throw makeI18nError("api.queryFailed", "监控数据查询失败");
     const payload = await response.json();
     const type = payload.data?.resultType;
     const warnings = payload.warnings || [];
@@ -142,7 +150,7 @@
       !ifMibCounterNames || typeof warning !== "string" || !counterNameInfo.test(warning));
     if (payload.status !== "success" || unsafeWarnings ||
         !["matrix", "vector"].includes(type) || (ranged && type !== "matrix") ||
-        !Array.isArray(payload.data.result)) throw new Error(tr("api.dataUnavailable", "监控数据不可用"));
+        !Array.isArray(payload.data.result)) throw makeI18nError("api.dataUnavailable", "监控数据不可用");
     return payload.data.result;
   }
 
@@ -348,9 +356,7 @@
             .filter(Boolean);
           if (keys.some((key) => map.has(key))) return;
           const configuredName = String(metric.display_name || "").trim();
-          const fallbackName = isMeaningfulSysName(configuredName)
-            ? configuredName
-            : tr("api.fwMember", "防火墙成员{n}", { n: index + 1 });
+          const fallbackName = isMeaningfulSysName(configuredName) ? configuredName : `防火墙成员${index + 1}`;
           rememberInfraName(map, metric, fallbackName);
         });
     } catch (error) {
@@ -581,8 +587,8 @@
       const uploadValues = upload[0] ? upload[0].values : [];
       return {
         ...item,
-        download: { name: tr("chart.download", "下载"), role: "download", color: "#73d17a", values: downloadValues },
-        upload: { name: tr("chart.upload", "上传"), role: "upload", color: "#5b8ff9", values: uploadValues },
+        download: { name: "下载", role: "download", color: "#73d17a", values: downloadValues },
+        upload: { name: "上传", role: "upload", color: "#5b8ff9", values: uploadValues },
         hasTrafficData: Boolean(downloadValues.length || uploadValues.length)
       };
     }));
@@ -653,7 +659,7 @@
         const key = `infra-fw-unit-snmp|${targetIp}`;
         const configuredName = String(metric.display_name || "").trim();
         const displayName = nameMap.get(metric.target_ip) || nameMap.get(metric.instance) ||
-          (isMeaningfulSysName(configuredName) ? configuredName : tr("api.fwMember", "防火墙成员{n}", { n: index + 1 }));
+          (isMeaningfulSysName(configuredName) ? configuredName : `防火墙成员${index + 1}`);
         map.set(key, {
           job: "infra-fw-unit-snmp",
           instance: metric.instance || targetIp,
@@ -726,7 +732,9 @@
     }, options.timeoutMs || 15000);
     if (!response.ok) {
       const payload = await response.json().catch(() => null);
-      const error = new Error((payload && payload.error) || tr("api.serviceFailed", "服务请求失败（HTTP {status}）", { status: response.status }));
+      const error = (payload && payload.error)
+        ? new Error(payload.error)
+        : makeI18nError("api.serviceFailed", "服务请求失败（HTTP {status}）", { status: response.status });
       error.status = response.status;
       error.payload = payload;
       throw error;
@@ -765,7 +773,7 @@
         !Number.isInteger(index) || index <= 0 || index > 2147483647 ||
         typeof ip !== 'string' || !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip) ||
         !ip.split('.').every((part) => Number(part) <= 255 && String(Number(part)) === part)) {
-      throw new Error(tr('api.portHistoryIdUnavailable', '接口历史身份不可用'));
+      throw makeI18nError('api.portHistoryIdUnavailable', '接口历史身份不可用');
     }
     const job = device.kind === 'hillstone' ? 'firewall-snmp' : 'infra-switch-ifmib';
     const label = device.kind === 'hillstone' ? 'instance' : 'target_ip';
@@ -773,12 +781,12 @@
     const read = async (metric) => {
       const query = `rate(${metric}{job="${job}",${label}="${ip}",ifIndex="${index}"}[5m]) * 8`;
       const rows = await prometheusRangeFor(query, window, metricName, true, '/prometheus');
-      if (!Array.isArray(rows)) throw new Error(tr('api.portHistoryInvalid', '接口历史响应无效'));
+      if (!Array.isArray(rows)) throw makeI18nError('api.portHistoryInvalid', '接口历史响应无效');
       const matches = rows.filter((row) => row && row.metric && row.metric.job === job &&
         row.metric[label] === ip && row.metric.ifIndex === String(index));
       if (matches.length > 1) return { points: [], coverage: 'ambiguous' };
       if (!matches.length) return { points: [], coverage: 'empty' };
-      if (!Array.isArray(matches[0].values)) throw new Error(tr('api.portHistoryInvalid', '接口历史响应无效'));
+      if (!Array.isArray(matches[0].values)) throw makeI18nError('api.portHistoryInvalid', '接口历史响应无效');
       const points = [];
       const seen = new Set();
       for (const sample of matches[0].values) {
@@ -797,7 +805,7 @@
       return { points, coverage: points.length ? 'available' : 'empty' };
     };
     const directions = await Promise.allSettled([read('ifHCInOctets'), read('ifHCOutOctets')]);
-    if (directions.every((item) => item.status === 'rejected')) throw new Error(tr('api.portHistoryFailed', '接口历史查询失败'));
+    if (directions.every((item) => item.status === 'rejected')) throw makeI18nError('api.portHistoryFailed', '接口历史查询失败');
     const [rx, tx] = directions.map((item) => item.status === 'fulfilled' ? item.value : { points: [], coverage: 'unavailable' });
     return { source: 'Prometheus', ...window, rx: rx.points, tx: tx.points,
       coverage: { rx: rx.coverage, tx: tx.coverage } };
@@ -806,10 +814,10 @@
   async function fetchPortHistoryFallback(ip, ifIndex) {
     if (typeof ip !== 'string' || !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip) ||
         !ip.split('.').every((part) => Number(part) <= 255 && String(Number(part)) === part) ||
-        !Number.isInteger(ifIndex) || ifIndex <= 0 || ifIndex > 2147483647) throw new Error(tr('api.portHistoryIdUnavailable', '接口历史身份不可用'));
+        !Number.isInteger(ifIndex) || ifIndex <= 0 || ifIndex > 2147483647) throw makeI18nError('api.portHistoryIdUnavailable', '接口历史身份不可用');
     const result = await platformApi(`/network/nodes/${encodeURIComponent(ip)}/ports/${ifIndex}/history`, { timeoutMs: 15000 });
     if (result.source !== 'LibreNMS RRD' || result.ip !== ip || result.ifIndex !== ifIndex ||
-        !Array.isArray(result.rx) || !Array.isArray(result.tx) || !result.coverage) throw new Error(tr('api.portHistoryInvalid', '接口历史响应无效'));
+        !Array.isArray(result.rx) || !Array.isArray(result.tx) || !result.coverage) throw makeI18nError('api.portHistoryInvalid', '接口历史响应无效');
     return result;
   }
 
