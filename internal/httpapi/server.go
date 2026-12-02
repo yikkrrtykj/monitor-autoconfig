@@ -20,6 +20,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/auth"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect/sched"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
@@ -75,6 +76,14 @@ type Deps struct {
 	RequestTimeout time.Duration
 	// Collection is the B1 collection runtime (nil when disabled).
 	Collection CollectionView
+	// Infra is the B2 infrastructure runtime (nil when disabled).
+	Infra InfraView
+}
+
+// InfraView is what the API reads from the infra runtime: the published
+// view only (no Prometheus, SNMP or database access on a read).
+type InfraView interface {
+	Get(ws string, identityValues bool) (infra.View, bool)
 }
 
 // CollectionView is what the API reads from the collection runtime.

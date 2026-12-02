@@ -52,6 +52,7 @@ func (s *Server) routeTable() []Route {
 		{Method: "GET", Path: "/api/v2/workspaces/{ws}/identity-reviews/{id}", Scope: ScopeWorkspace, Action: auth.ActionReviewRead, Handler: s.review},
 		{Method: "POST", Path: "/api/v2/workspaces/{ws}/identity-reviews/{id}/decisions", Scope: ScopeWorkspace, Action: auth.ActionReviewResolve, Handler: s.resolveReview},
 		{Method: "GET", Path: "/api/v2/workspaces/{ws}/snapshot", Scope: ScopeWorkspace, Action: auth.ActionSnapshotRead, Handler: s.snapshot},
+		{Method: "GET", Path: "/api/v2/workspaces/{ws}/infra", Scope: ScopeWorkspace, Action: auth.ActionSnapshotRead, Handler: s.infra},
 		{Method: "GET", Path: "/api/v2/workspaces/{ws}/projections/bigscreen", Scope: ScopeWorkspace, Action: auth.ActionProjectionRead, Handler: s.bigscreen},
 		{Method: "POST", Path: "/api/v2/workspaces/{ws}/kiosk-credentials", Scope: ScopeWorkspace, Action: auth.ActionKioskManage, Handler: s.issueKiosk},
 		{Method: "DELETE", Path: "/api/v2/workspaces/{ws}/kiosk-credentials/{id}", Scope: ScopeWorkspace, Action: auth.ActionKioskManage, Handler: s.revokeKiosk},
@@ -311,6 +312,22 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request, rc *requestCon
 		return err
 	}
 	writeJSON(w, http.StatusOK, envelope{Data: snap})
+	return nil
+}
+
+// infra serves the published B2 infrastructure snapshot of the Workspace.
+// The read only computes the snapshot's age (stale after the runtime's
+// limit); it never queries Prometheus, SNMP or the database.
+func (s *Server) infra(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
+	if s.deps.Infra == nil {
+		return apperr.New(apperr.CodeUnavailable, "infrastructure monitoring is not enabled")
+	}
+	// Management and MAC addresses are identity values (F-10).
+	v, ok := s.deps.Infra.Get(rc.ws, rc.principal.Can(auth.ActionIdentityValuesRead, rc.ws))
+	if !ok {
+		return apperr.New(apperr.CodeUnavailable, "infrastructure snapshot not yet available")
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: v})
 	return nil
 }
 

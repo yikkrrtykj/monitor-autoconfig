@@ -121,3 +121,27 @@ ICMP 模板只能绑定 Blackbox 模块为 icmp 的固定 job（静态校验）�
 **计数器语义**（`internal/ingest/counter`）：正常、32 位回绕（同一纪元且速率在上限内）、64 位下降即 reset（Counter64 不可能在轮询间回绕）、纪元不同即重启、间隔超过上限即 gap、其余下降为无法判断；只有正常与回绕给出增量。原始值与其采样时刻保留，速率按原始采样时刻计算，不用查询求值时刻；`prom.CounterSamples` 按 `timestamp()` 序列把原始值配对到源样本时刻，并去掉 lookback 重复的同一样本（否则缺样期间会伪造零增量）；Prometheus 以 float64 存储，超过 2^53 的计数器值视为失真。
 
 **自监控**：`GET /api/v2/system/collection`（`audit.read`；关闭时返回 `{"enabled":false}`）给出调度快照（队列、在途、峰值、按来源/类别的状态、错误类别、请求数、字节数、耗时与延迟直方图）、证据缺口、纪元判定、接入质量与处置、FDB 缓存统计；`GET /api/v2/workspaces/{ws}/collection/targets` 给出该 Workspace 每个任务的状态。统计只按固定的来源、类别、状态与错误类别聚合（错误类别至多 32 种），从不以目标地址或设备 ID 作标签；没有数据的任务显示为从未运行，不推断为健康。统计在内存中，不写 SQLite。
+
+## B2 基础设施监控（`internal/infra`）
+
+**开启与配置**：默认关闭（`infra_enabled=false`）。开启时必须给出绝对路径的 `infra_file` 与 `prometheus_url`；`infra_refresh_interval` 10 s–10 m，默认 30 s。文件按 Workspace 给出 ISP 线路、HA 单元、Remote OB / 业务 VLAN 条目、网关、资源目标与无线配置；未知字段拒绝，文件上限 1 MiB，ISP 16 条、B/C 每域 8 项、单元 16、网关与资源各 256，只对 active Workspace 生效。AP 目标文件必须是干净的绝对路径，且不能是 V1 的 `/etc/prometheus/targets/topology/ap-ping-targets.json`。
+
+**刷新与读取**：每 Workspace 串行刷新，查询集合固定且有界（50/200 台 12 个请求，1000 台 4 Workspace 每个 13 个），并发 4，每请求 5 s，整次 20 s。B2 使用独立的 Prometheus 客户端（`infra.ClientLimits()`：MaxSeries 20000、MaxSamples 1e6、64 MiB、5 s），不占用 B0 查询底座的预算。刷新完成后以原子指针发布不可变快照（完整版与脱敏版）；`GET /api/v2/workspaces/{ws}/infra`（`snapshot.read`）只读内存、只计算年龄，不发起任何 I/O；超过 3 × 刷新间隔为 Stale；关闭或尚未发布返回 503。没有 `inventory.identity_values` 的主体看到的 IPv4 与 MAC 一律替换为进程内 HMAC 令牌（`addr-…` / `mac-…`），同一地址在同一进程内令牌稳定，密钥不出进程。
+
+**原始样本与速率**：所有速率都由 range-vector 原始样本经 `counter` 包分类计算，不使用 Prometheus `rate()` 的 reset 修复，不补 0。大于 2^53 的值、重复样本时刻视为无效；计数器下降、`ifCounterDiscontinuityTime` 变化或无效值所在窗口不给速率，而不是生成尖峰。趋势固定 15 min、30 s 步长。
+
+**状态**：Healthy / Degraded / Down / Unknown / Stale / Pending / Unconfigured / Historical。缺样、查询失败与来源截断是 Unknown 或 Stale，不会显示为 0 或 Down。
+
+| 域 | 来源（job / 地址标签） | 指标与方向 | 单位 | 窗口 / 新鲜度 | 规则 |
+| --- | --- | --- | --- | --- | --- |
+| WAN（B2-1/B2-2） | `firewall-snmp` / `instance` + `ifIndex` | `ifHCInOctets` = 下行，`ifHCOutOctets` = 上行 | bit/s（×8） | 1 m 窗口（与 V1 `rate(...[1m])*8` 同口径）；当前值 60 s 或 3 次抓取后过期 | 线路身份冻结为 metric_target + metric_ifindex；VIP / 单元视图去重，仅 logical 计入总和；容量按方向，任一方向缺失即总利用率不显示，绝不默认 1 Gbps |
+| HA（B2-3） | `infra-fw-ha-snmp` / `target_ip` | `sysHAStatus`（4 master、3 backup…） | 枚举 | 180 s | 角色只来自 sysHAStatus，Ping 只作为附注（`unit_icmp_down_ha_fresh`、`vip_down_units_up`）；normal / standby_faulty / dual_active_suspected / no_active / mode_mismatch / single_unit / unknown |
+| Remote OB（B2-4） | `firewall-snmp` / `instance` | 隧道接口 In/Out、`ifOperStatus`、`ifCounterDiscontinuityTime`、`up` | bit/s | 步进模式，回看 35 s；40 s 过期 | 接口、运行状态、流量、SA、出口 ISP 五项事实分开；SA 固定 `unverified`，出口 ISP `unknown` |
+| 业务 VLAN SVI（B2-5） | `infra-switch-ifmib` / `target_ip` | SVI In/Out 等 | bit/s | 95 s 过期 | 只取 SVI 本身，不求 trunk 和；ifIndex 改变只取最新，名称多义报 `interface_name_ambiguous` |
+| 网关 ICMP（B2-6） | Blackbox ICMP job / `target_ip` | `probe_success`、`probe_icmp_duration_seconds{phase="rtt"}` | 比率、ms | 60 s 窗口；15 s 过期 | 有效样本 = 同一时刻 `up==1` 的 probe；≥3 个有效样本才给丢包率；连续 3 次失败为 down |
+| 资源（B2-6） | `infra-switch-resources`、`infra-switch-ifmib`、`infra-*-snmp` | Cisco `cpmCPUTotal5minRev`（取最大）、处理器内存池、`sysUpTime`÷100、错误/丢弃端口数 | %、字节、s、个 | 360 s / 1800 s / 5 m | 仅 V1 已有证据的厂商；其他为 Unsupported；堆叠为 `stack_capability_unproven` |
+| 无线（B2-7） | `unifi` / `unpoller_device_info{type="uap"}`；AP ICMP `infra-ap-ping` | 控制器视角与 AP ICMP 分开 | — | 控制器信息 90 s | 合同为 `fixture_only_unverified`；AP 目标按 MAC/IP 去重、代际递增、原子发布；读取失败保留上一组、1 h 后过期；≥10 个目标下降 ≥50% 需两次连续确认 |
+
+**WAN 清单（B2-1，迁移 0011）**：手工固定（target + ifIndex）、自动发现（与 V1 `discover-isp-targets.py` 一致的判定，附 V2 证据 `route_ifindex_wan_filter` 等）、两者合并与仅有名称的 `manual_unbound`。线路状态 current / stale（目标最近一次发现不完整、失败或过旧时保留最后已知良好）/ historical（端口变更、设备替换、移除，保留至 64 条）/ unbound。清单只在内容变化时写入（生成号 +1，并发变化拒绝而非覆盖），未变化的刷新只用读事务判定。WAN 发现结果只在采集提交窗口内、epoch 校验之后由采集引擎提交；端口只绑定已确认的归属。
+
+**比 V1 更严格的规则（已标注）**：见 [V1 兼容矩阵](V1-COMPATIBILITY-MATRIX.md) 的 B2 对照表。

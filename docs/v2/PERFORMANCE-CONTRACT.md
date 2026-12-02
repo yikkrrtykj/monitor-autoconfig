@@ -92,3 +92,18 @@ Prometheus `up` 只代表抓取存活与抓取新鲜度，不能代替设备源�
 - 授权撤销、跨 Workspace 隔离、迟到数据与慢 Prometheus 的正确性由单元测试与真实 Prometheus 测试验证（见采集合同），本表只记录性能。
 - A 阶段机制未退化：快照读取只读内存（P99 < 1 µs），`TestSnapshotReadPathQueriesAndWritesByComponent` 与分页测试仍通过。
 - 本表不替代 D1 现场性能证据，也不用于证明现场对等。
+
+## B2 基础设施快照（合成数据，非现场证据）
+
+`MONITOR_V2_B2_PERF=1 go test ./internal/infra -run TestB2Performance`（结果写入 `MONITOR_V2_B2_PERF_OUT`）。来源为内存读取器（不含网络时延），SQLite 为真实文件库。目标：快照读取 P95 ≤ 100 ms。
+
+| 设备 | Workspace | 源序列 | 请求/刷新 | 计算 P95 | 构建 P95 | 读取 P95 / P99 | CPU/刷新 | Heap | 响应体 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 50 | 1 | 1370 | 12 | 3.7 ms | 17.9 ms | 1.4 / 2.6 ms | 26 ms | 6.0 MiB | 117 KiB |
+| 200 | 1 | 5300 | 12 | 10.9 ms | 53.1 ms | 3.0 / 3.8 ms | 69 ms | 12.6 MiB | 272 KiB |
+| 1000 | 4 | 26440 | 13 | 16.5 ms | 53.3 ms | 3.1 / 4.0 ms | 79 ms | 42.7 MiB | 324 KiB |
+
+- 读取（含 JSON 编码与脱敏）不增加任何来源请求或 SQLite 提交；SQLite 只在每个 Workspace 首次刷新时提交一次，其后清单未变化只走读事务。
+- 慢 ICMP 来源只让网关域变为 partial，WAN 等其他域正常；整次刷新约 320–340 ms 内结束（请求超时预算 5 s 内）。
+- 端到端年龄上界约为一次刷新间隔（30 s）加构建时间。
+- 本表不替代 D1 现场性能证据。

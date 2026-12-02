@@ -1,0 +1,545 @@
+package infra
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
+)
+
+// Data attribution (B2-R01). Raw Prometheus series carry no Workspace:
+// a series belongs to a Workspace only through the B0 binding history —
+// the windows in which one of the Workspace's devices held the scraped
+// address (management_addresses) and, for an interface, in which an
+// ifIndex pointed at one of its stable ports in one boot epoch
+// (port_index_map). The batch queries of a refresh stay; what changes is
+// that every device metric sample is checked against these windows:
+//
+//   - a sample is attributable to a subject only inside one segment of
+//     its binding (half-open [From, To)) and outside every window in
+//     which another device of any Workspace held the same address;
+//   - a rate needs both samples, and every sample between them, in the
+//     same segment (same device, port, ifIndex and boot epoch);
+//   - a device that is not verified, is retired or in conflict binds
+//     nothing; an address no device of the Workspace holds binds nothing:
+//     a configured address never grants another Workspace's data.
+//
+// The binding is read in a short read transaction before the requests
+// and again before publishing (no transaction is held across HTTP). A
+// subject whose fingerprint changed in between is not published as
+// current (binding_changed). As in B0, a change made and undone between
+// the two reads (ABA) is not detected.
+//
+// Non-device targets (ISP gateways, remote probes, AP ICMP, the wireless
+// controller) have no inventory identity. Their trust is a target scope:
+// the configured (job, address) must be claimed by exactly one active
+// Workspace, and the address must not be held by a device of another
+// Workspace inside the window (target_scope.go).
+
+// Subject is one thing whose metrics are attributed: a device (Address),
+// one of its interfaces by ifIndex, or one by interface name.
+type Subject struct {
+	Key       string
+	Address   string
+	IfIndex   int
+	PortNames []string
+}
+
+// Seg is one attributable window of a subject.
+type Seg struct {
+	From     time.Time
+	To       time.Time // zero while open
+	DeviceID string
+	PortID   string
+	IfIndex  int
+	Epoch    string
+}
+
+// Key identifies the continuity domain of a segment: a rate never spans
+// two keys.
+func (s Seg) Key() string {
+	return s.DeviceID + "|" + s.PortID + "|" + fmt.Sprint(s.IfIndex) + "|" + s.Epoch + "|" + s.From.UTC().Format(time.RFC3339Nano)
+}
+
+func (s Seg) holds(t time.Time) bool {
+	return !t.Before(s.From) && (s.To.IsZero() || t.Before(s.To))
+}
+
+// Interval is another holder's window [From, To); To zero while open.
+type Interval struct{ From, To time.Time }
+
+func (iv Interval) holds(t time.Time) bool {
+	return !t.Before(iv.From) && (iv.To.IsZero() || t.Before(iv.To))
+}
+
+// Binding states.
+const (
+	BindingBound      = "bound"
+	BindingUnbound    = "unbound"     // no device of the Workspace holds the address in the window
+	BindingNoPort     = "no_port"     // the device holds the address, no port maps the interface
+	BindingAmbiguous  = "ambiguous"   // two ports match the interface name at once
+	BindingUntrusted  = "untrusted"   // the holder is not verified, retired or in conflict
+	BindingFragmented = "fragmented"  // more windows than the bound
+	BindingChanged    = "changed"     // differs between the two reads of a refresh
+	BindingInactive   = "inactive_ws" // the Workspace is not active
+)
+
+// Binding is the resolved history of one subject in the window.
+type Binding struct {
+	State       string
+	Segments    []Seg
+	Others      []Interval
+	Fingerprint string
+}
+
+// Current returns the segment holding at t.
+func (b Binding) Current(t time.Time) (Seg, bool) {
+	for i := len(b.Segments) - 1; i >= 0; i-- {
+		if b.Segments[i].holds(t) {
+			return b.Segments[i], true
+		}
+	}
+	return Seg{}, false
+}
+
+// SegmentAt returns the key of the segment holding t, and false when the
+// sample is not attributable (no segment, or another holder's window).
+func (b Binding) SegmentAt(t time.Time) (Seg, bool) {
+	if b.State != BindingBound {
+		return Seg{}, false
+	}
+	for _, o := range b.Others {
+		if o.holds(t) {
+			return Seg{}, false
+		}
+	}
+	return b.Current(t)
+}
+
+// Bindings is the result of one resolution.
+type Bindings struct {
+	// Active is false when the Workspace is not active: nothing is bound.
+	Active bool
+	By     map[string]Binding
+	// Holders maps an address to the Workspaces whose devices held it in
+	// the window (target scopes).
+	Holders map[string][]string
+}
+
+// Get returns the binding of key (unbound when absent).
+func (b Bindings) Get(key string) Binding {
+	if x, ok := b.By[key]; ok {
+		return x
+	}
+	return Binding{State: BindingUnbound}
+}
+
+// Attributor resolves bindings for a Workspace over [from, to].
+type Attributor interface {
+	Resolve(ctx context.Context, ws string, subjects []Subject, addresses []string, from, to time.Time) (Bindings, error)
+}
+
+// MaxBindingWindows bounds the history rows read per subject (B0-R05).
+const MaxBindingWindows = 64
+
+// StoreAttributor reads bindings from the B0 tables.
+type StoreAttributor struct{ Store *storage.Store }
+
+// Resolve reads every subject in one read transaction. addresses are the
+// non-device target addresses whose holders are needed for target scopes.
+func (a StoreAttributor) Resolve(ctx context.Context, ws string, subjects []Subject, addresses []string, from, to time.Time) (Bindings, error) {
+	out := Bindings{By: map[string]Binding{}, Holders: map[string][]string{}}
+	err := a.Store.Read(ctx, func(tx *sql.Tx) error {
+		var status string
+		err := tx.QueryRowContext(ctx, `SELECT status FROM workspaces WHERE id=?`, ws).Scan(&status)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if out.Active = status == "active"; !out.Active {
+			return nil
+		}
+		devices := map[string]deviceWindows{}
+		for _, s := range subjects {
+			dw, ok := devices[s.Address]
+			if !ok {
+				if dw, err = readDeviceWindows(ctx, tx, ws, s.Address, from, to); err != nil {
+					return err
+				}
+				devices[s.Address] = dw
+			}
+			b, err := resolveSubject(ctx, tx, ws, s, dw, from, to)
+			if err != nil {
+				return err
+			}
+			out.By[s.Key] = b
+		}
+		for _, addr := range uniqueStrings(addresses) {
+			ws, err := holders(ctx, tx, addr, from, to)
+			if err != nil {
+				return err
+			}
+			out.Holders[addr] = ws
+		}
+		return nil
+	})
+	return out, err
+}
+
+// deviceWindows are the windows in which devices held one address.
+type deviceWindows struct {
+	mine    []devWin // devices of this Workspace
+	others  []Interval
+	tooMany bool
+}
+
+type devWin struct {
+	device              string
+	from, to            time.Time // to zero while open
+	identity, lifecycle string
+}
+
+func parseOpt(s sql.NullString) (time.Time, error) {
+	if !s.Valid {
+		return time.Time{}, nil
+	}
+	return timefmt.Parse(s.String)
+}
+
+func readDeviceWindows(ctx context.Context, tx *sql.Tx, ws, address string, from, to time.Time) (deviceWindows, error) {
+	var dw deviceWindows
+	rows, err := tx.QueryContext(ctx, `SELECT m.workspace_id, m.device_id, m.valid_from, m.valid_to, d.identity_state, d.lifecycle
+		FROM management_addresses m JOIN devices d ON d.workspace_id = m.workspace_id AND d.id = m.device_id
+		WHERE m.address = ? AND m.valid_from <= ? AND (m.valid_to IS NULL OR m.valid_to > ?)
+		ORDER BY m.valid_from LIMIT ?`, address, timefmt.Format(to), timefmt.Format(from), 2*MaxBindingWindows+1)
+	if err != nil {
+		return dw, err
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		n++
+		var w, dev, f, idState, life string
+		var t sql.NullString
+		if err := rows.Scan(&w, &dev, &f, &t, &idState, &life); err != nil {
+			return dw, err
+		}
+		ft, err := timefmt.Parse(f)
+		if err != nil {
+			return dw, err
+		}
+		tt, err := parseOpt(t)
+		if err != nil {
+			return dw, err
+		}
+		if w == ws {
+			dw.mine = append(dw.mine, devWin{device: dev, from: ft, to: tt, identity: idState, lifecycle: life})
+		} else {
+			dw.others = append(dw.others, Interval{From: ft, To: tt})
+		}
+	}
+	dw.tooMany = n > 2*MaxBindingWindows
+	return dw, rows.Err()
+}
+
+// holders returns the Workspaces whose devices held address in the window.
+func holders(ctx context.Context, tx *sql.Tx, address string, from, to time.Time) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT workspace_id FROM management_addresses
+		WHERE address = ? AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?) LIMIT ?`, address, timefmt.Format(to), timefmt.Format(from), MaxBindingWindows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var w string
+		if err := rows.Scan(&w); err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	sort.Strings(out)
+	return out, rows.Err()
+}
+
+func resolveSubject(ctx context.Context, tx *sql.Tx, ws string, s Subject, dw deviceWindows, from, to time.Time) (Binding, error) {
+	b := Binding{State: BindingBound}
+	if dw.tooMany {
+		b.State = BindingFragmented
+		return finish(b, s), nil
+	}
+	// Other holders: every window of another Workspace, and windows of
+	// other devices of this Workspace (handled below per device).
+	b.Others = append(b.Others, dw.others...)
+	if len(dw.mine) == 0 {
+		b.State = BindingUnbound
+		return finish(b, s), nil
+	}
+	// The device that holds the address at the end of the window decides
+	// the current state; earlier holders of this Workspace become other
+	// holders of the subject (their samples are never mixed in).
+	last := dw.mine[len(dw.mine)-1]
+	for _, d := range dw.mine {
+		if d.device != last.device {
+			b.Others = append(b.Others, Interval{From: d.from, To: d.to})
+		}
+	}
+	if last.identity != "verified" || last.lifecycle == "retired" {
+		b.State = BindingUntrusted
+		return finish(b, s), nil
+	}
+	var addrWins []Seg
+	for _, d := range dw.mine {
+		if d.device == last.device {
+			addrWins = append(addrWins, Seg{From: d.from, To: d.to, DeviceID: d.device})
+		}
+	}
+	if s.IfIndex == 0 && len(s.PortNames) == 0 {
+		b.Segments = clip(addrWins, from, to)
+		return finish(b, s), nil
+	}
+	ports, err := portWindows(ctx, tx, ws, last.device, s, from, to)
+	if err != nil {
+		return b, err
+	}
+	if ports == nil {
+		b.State = BindingFragmented
+		return finish(b, s), nil
+	}
+	if len(ports) == 0 {
+		b.State = BindingNoPort
+		return finish(b, s), nil
+	}
+	if len(s.PortNames) > 0 {
+		// Two ports carrying the name at overlapping times: ambiguous.
+		for i := range ports {
+			for j := i + 1; j < len(ports); j++ {
+				if ports[i].PortID != ports[j].PortID && overlap(ports[i], ports[j]) {
+					b.State = BindingAmbiguous
+					return finish(b, s), nil
+				}
+			}
+		}
+	}
+	var segs []Seg
+	for _, a := range addrWins {
+		for _, p := range ports {
+			f := later(a.From, p.From)
+			t := earliestOpen(a.To, p.To)
+			if t.IsZero() || f.Before(t) {
+				segs = append(segs, Seg{From: f, To: t, DeviceID: a.DeviceID, PortID: p.PortID, IfIndex: p.IfIndex, Epoch: p.Epoch})
+			}
+		}
+	}
+	sort.Slice(segs, func(i, j int) bool { return segs[i].From.Before(segs[j].From) })
+	b.Segments = clip(segs, from, to)
+	if len(b.Segments) == 0 {
+		b.State = BindingNoPort
+	}
+	return finish(b, s), nil
+}
+
+// portWindows returns the ifIndex windows of the subject's port on device
+// (by ifIndex, or by name intersected with the name windows). nil means
+// too many rows.
+func portWindows(ctx context.Context, tx *sql.Tx, ws, device string, s Subject, from, to time.Time) ([]Seg, error) {
+	lo, hi := timefmt.Format(from), timefmt.Format(to)
+	read := func(query string, args ...any) ([]Seg, bool, error) {
+		rows, err := tx.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, false, err
+		}
+		defer rows.Close()
+		var out []Seg
+		for rows.Next() {
+			var port, epoch, f string
+			var t sql.NullString
+			var idx int
+			if err := rows.Scan(&port, &idx, &epoch, &f, &t); err != nil {
+				return nil, false, err
+			}
+			ft, err := timefmt.Parse(f)
+			if err != nil {
+				return nil, false, err
+			}
+			tt, err := parseOpt(t)
+			if err != nil {
+				return nil, false, err
+			}
+			out = append(out, Seg{From: ft, To: tt, PortID: port, IfIndex: idx, Epoch: epoch})
+		}
+		return out, len(out) > MaxBindingWindows, rows.Err()
+	}
+	if s.IfIndex > 0 {
+		segs, tooMany, err := read(`SELECT m.port_id, m.if_index, m.boot_epoch, m.valid_from, m.valid_to FROM port_index_map m
+			JOIN ports p ON p.workspace_id = m.workspace_id AND p.id = m.port_id
+			WHERE m.workspace_id=? AND m.device_id=? AND m.if_index=? AND p.state <> 'conflict'
+			AND m.valid_from <= ? AND (m.valid_to IS NULL OR m.valid_to > ?)
+			ORDER BY m.valid_from LIMIT ?`, ws, device, s.IfIndex, hi, lo, MaxBindingWindows+1)
+		if tooMany {
+			return nil, err
+		}
+		if segs == nil {
+			segs = []Seg{}
+		}
+		return segs, err
+	}
+	var names []any
+	var marks []string
+	for _, n := range s.PortNames {
+		names = append(names, strings.ToLower(n))
+		marks = append(marks, "?")
+	}
+	args := append([]any{ws, device}, names...)
+	args = append(args, hi, lo, MaxBindingWindows+1)
+	nameRows, err := tx.QueryContext(ctx, `SELECT n.port_id, n.valid_from, n.valid_to FROM port_names n
+		JOIN ports p ON p.workspace_id = n.workspace_id AND p.id = n.port_id
+		WHERE n.workspace_id=? AND p.device_id=? AND p.state <> 'conflict' AND lower(n.name) IN (`+strings.Join(marks, ",")+`)
+		AND n.valid_from <= ? AND (n.valid_to IS NULL OR n.valid_to > ?) ORDER BY n.valid_from LIMIT ?`, args...)
+	if err != nil {
+		return nil, err
+	}
+	type nameWin struct {
+		port     string
+		from, to time.Time
+	}
+	var nws []nameWin
+	for nameRows.Next() {
+		var port, f string
+		var t sql.NullString
+		if err := nameRows.Scan(&port, &f, &t); err != nil {
+			nameRows.Close()
+			return nil, err
+		}
+		ft, err := timefmt.Parse(f)
+		if err != nil {
+			nameRows.Close()
+			return nil, err
+		}
+		tt, err := parseOpt(t)
+		if err != nil {
+			nameRows.Close()
+			return nil, err
+		}
+		nws = append(nws, nameWin{port: port, from: ft, to: tt})
+	}
+	nameRows.Close()
+	if err := nameRows.Err(); err != nil {
+		return nil, err
+	}
+	if len(nws) > MaxBindingWindows {
+		return nil, nil
+	}
+	out := []Seg{}
+	for _, nw := range nws {
+		segs, tooMany, err := read(`SELECT port_id, if_index, boot_epoch, valid_from, valid_to FROM port_index_map
+			WHERE workspace_id=? AND port_id=? AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)
+			ORDER BY valid_from LIMIT ?`, ws, nw.port, hi, lo, MaxBindingWindows+1)
+		if err != nil || tooMany {
+			return nil, err
+		}
+		for _, sg := range segs {
+			f := later(sg.From, nw.from)
+			t := earliestOpen(sg.To, nw.to)
+			if t.IsZero() || f.Before(t) {
+				sg.From, sg.To = f, t
+				out = append(out, sg)
+			}
+		}
+		if len(out) > MaxBindingWindows {
+			return nil, nil
+		}
+	}
+	return out, nil
+}
+
+func overlap(a, b Seg) bool {
+	return (a.To.IsZero() || b.From.Before(a.To)) && (b.To.IsZero() || a.From.Before(b.To))
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// earliestOpen is the earlier end where zero means open.
+func earliestOpen(a, b time.Time) time.Time {
+	switch {
+	case a.IsZero():
+		return b
+	case b.IsZero():
+		return a
+	case a.Before(b):
+		return a
+	}
+	return b
+}
+
+func clip(segs []Seg, from, to time.Time) []Seg {
+	var out []Seg
+	for _, s := range segs {
+		if !s.To.IsZero() && !s.To.After(from) || s.From.After(to) {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func finish(b Binding, s Subject) Binding {
+	h := sha256.New()
+	fmt.Fprintf(h, "%s|%s|%d|%s|%s\n", s.Key, s.Address, s.IfIndex, strings.Join(s.PortNames, ","), b.State)
+	for _, sg := range b.Segments {
+		fmt.Fprintf(h, "seg %d|%d|%s|%s|%d|%s\n", sg.From.UnixNano(), sg.To.UnixNano(), sg.DeviceID, sg.PortID, sg.IfIndex, sg.Epoch)
+	}
+	others := append([]Interval(nil), b.Others...)
+	sort.Slice(others, func(i, j int) bool { return others[i].From.Before(others[j].From) })
+	b.Others = others
+	for _, o := range others {
+		fmt.Fprintf(h, "other %d|%d\n", o.From.UnixNano(), o.To.UnixNano())
+	}
+	b.Fingerprint = hex.EncodeToString(h.Sum(nil))
+	return b
+}
+
+func uniqueStrings(xs []string) []string {
+	set := map[string]bool{}
+	var out []string
+	for _, x := range xs {
+		if x != "" && !set[x] {
+			set[x] = true
+			out = append(out, x)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// filterAttributed keeps only the samples of series attributable to b
+// (device-level metrics: HA role, resources). A binding that is not bound
+// keeps nothing.
+func filterAttributed(series []Series, b Binding) []Series {
+	out := make([]Series, 0, len(series))
+	for _, s := range series {
+		c := Series{Labels: s.Labels}
+		for _, x := range s.Samples {
+			if _, ok := b.SegmentAt(x.At); ok {
+				c.Samples = append(c.Samples, x)
+			}
+		}
+		out = append(out, c)
+	}
+	return out
+}

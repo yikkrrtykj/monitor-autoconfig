@@ -55,3 +55,24 @@
 | AP 公共 attachment、私有 placement/reachability shadow、BS Wireless、Topology AP 模型 | Owner 批准退役整套定位展示及影子。独立 AP ICMP 是保留链，旧深链接应具明确退役响应；保留历史时序/告警数据。现有定位走有界 GET，资源收益需实测 |
 
 六条强制业务规则由 [Roadmap](MASTER-ROADMAP.md) 统一定义。
+
+## B2 基础设施监控对照（V1 → V2）
+
+B2 只新增 V2 代码，不修改 V1 运行时；V2 读取的 job、标签位置与 V1 相同（见 [采集源映射](COLLECTION-SOURCE-MATRIX.md)）。V2 尚未承接 V1 页面，V1 继续是生产口径；以下差异在 V2 视图中标注，不回写 V1。
+
+| 功能 | V1 行为 | V2（B2）行为 | 关系 | 证据 |
+| --- | --- | --- | --- | --- |
+| ISP 发现判定 | `discover-isp-targets.py`：WAN 过滤、默认路由、公网地址、子网首主机网关 | 同一判定，另给证据枚举与网关来源 | 一致（V1 golden 对拍） | `gen_b2_isp_golden.py --check`、`wan_discovery_test.go` |
+| 手工 ISP 元数据冲突 | 冲突时跳过覆盖并告警 | 同样跳过，线路保留原生身份并给冲突原因 | 一致 | ISP golden |
+| WAN 速率 | `rate(ifHC*[1m])*8`，按 target + ifIndex | 同窗口同单位，原始样本计算 | 一致（数值） | 真实 Prometheus 2.53.1 / 3.5.0 测试 |
+| WAN reset / 断续 | `rate()` 自动修复 reset | 窗口内有下降、断续或无效值即不给速率 | **更严格** | `wan_traffic_test.go`、fixture `ifIndex 2` |
+| WAN 缺样 | 曲线断开 | 不补 0，趋势点为空，当前值过期为 Stale | 一致（显式状态） | fixture `ifIndex 4` |
+| WAN 容量 | `isp-bandwidth-resolver.py`：单一值或 `名称:下/上`，取两方向较大值；`*` 通配作为默认 | 按方向分别保存；`*` 通配标为 untrusted，不用于利用率；缺一方向不显示总利用率，绝不默认 1 Gbps | **更严格** | `isp_inventory_test.go` |
+| HA 成员 WAN | 按目标展示 | VIP 与成员去重，成员视图不计入总和 | **更严格** | fixture `192.0.2.11 ifIndex 5` |
+| HA 角色 | `network_ha.py` 读 sysHAStatus | 同源，180 s 新鲜度；Ping 不推断角色 | 一致 | `ha_test.go` |
+| Remote OB / 业务 VLAN | `traffic_bc.py`：40 s / 95 s 陈旧，不用 rate() 修复 | 同 job、同标签、同陈旧阈值；ifIndex 改变只取最新 | 一致；ifIndex 变更 **更严格** | `bc_test.go`、fixture OB 10:57 重建 |
+| 网关 ICMP | 固定 job 的 probe_success / rtt | 同源；丢包只来自同时刻 `up==1` 的有效样本，≥3 个才显示 | **更严格** | `gateway_test.go` |
+| 资源 | Cisco CPU/内存、uptime | 同源；非 Cisco 为 Unsupported | 一致（范围受限） | `resource_test.go` |
+| AP 目标发布 | Collector 原子写 `ap-ping-targets.json` | 独立 V2 文件，代际、去重；读取失败保留上一组，1 h 过期；大幅下降需确认 | **更严格**；不得写 V1 文件 | `wireless_test.go` |
+| LibreNMS 驱动的发现 | V1 依赖 LibreNMS | 未迁移 | 差异（B3 之后评估） | — |
+| 仅有名称的手工线路 | 显示名称 | `manual_unbound`，无流量归属 | **更严格** | `isp_inventory_test.go` |

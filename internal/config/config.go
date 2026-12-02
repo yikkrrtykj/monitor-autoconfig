@@ -128,6 +128,19 @@ type Config struct {
 	CollectionConcurrency    int      `json:"collection_concurrency"`
 	CollectionQueueLimit     int      `json:"collection_queue_limit"`
 	CollectionReloadInterval Duration `json:"collection_reload_interval"`
+
+	// B2 infrastructure monitoring (COLLECTION-CONTRACT "B2 基础设施").
+	// Off unless enabled; needs prometheus_url. The file lists ISP, HA,
+	// tunnel, VLAN, gateway, resource and wireless configuration.
+	InfraEnabled bool   `json:"infra_enabled"`
+	InfraFile    string `json:"infra_file"`
+	// InfraRefreshInterval is the scheduler tick; each domain refreshes at
+	// its own cadence (gateway ICMP 5 s, WAN / tunnels 10 s, others 30 s).
+	InfraRefreshInterval Duration `json:"infra_refresh_interval"`
+	// InfraAPTargetDir is the controlled directory of the per-Workspace AP
+	// target files (empty: AP targets are never written). It must not
+	// overlap the V1 topology target directory.
+	InfraAPTargetDir string `json:"infra_ap_target_dir"`
 }
 
 // Default returns the defaults used for any field the file omits.
@@ -179,6 +192,8 @@ func Default() Config {
 		CollectionConcurrency:    16,
 		CollectionQueueLimit:     4096,
 		CollectionReloadInterval: Duration(time.Minute),
+
+		InfraRefreshInterval: Duration(5 * time.Second),
 	}
 }
 
@@ -331,6 +346,15 @@ func (c Config) Validate() error {
 	if c.CollectionConcurrency < 1 || c.CollectionConcurrency > 256 || c.CollectionQueueLimit < 1 || c.CollectionQueueLimit > 100000 ||
 		c.CollectionReloadInterval.D() < 10*time.Second || c.CollectionReloadInterval.D() > time.Hour {
 		problems = append(problems, "collection_concurrency must be 1..256, collection_queue_limit 1..100000 and collection_reload_interval 10s..1h")
+	}
+	if c.InfraEnabled && (c.InfraFile == "" || !filepath.IsAbs(c.InfraFile) || c.PrometheusURL == "") {
+		problems = append(problems, "infra_file must be an absolute path and prometheus_url set when infra_enabled is true")
+	}
+	if c.InfraRefreshInterval.D() < time.Second || c.InfraRefreshInterval.D() > 30*time.Second {
+		problems = append(problems, "infra_refresh_interval must be 1s..30s")
+	}
+	if c.InfraAPTargetDir != "" && !filepath.IsAbs(c.InfraAPTargetDir) {
+		problems = append(problems, "infra_ap_target_dir must be an absolute path")
 	}
 	if len(problems) > 0 {
 		return errors.New("invalid config: " + strings.Join(problems, "; "))
