@@ -114,9 +114,9 @@ type Point struct {
 type SeriesResult struct {
 	Name string `json:"name"`
 	Unit string `json:"unit"`
-	// Quality: historical (the binding ended before the request end: an
-	// address released, a port's ifIndex window ended or frozen; the last
-	// values are kept but are never current health), ok (data and a fresh source sample), stale (the newest
+	// Quality: historical (the values belong to bindings that are not
+	// current health: the binding ended before the request end, or the
+	// current binding has no attributable value yet; B0-R10/R12), ok (data and a fresh source sample), stale (the newest
 	// source sample of this holder is older than the bound, or none is
 	// within the lookback although points exist: Prometheus repeats old
 	// values for up to the lookback), unknown (the newest sample belongs to
@@ -136,7 +136,9 @@ type SeriesResult struct {
 	// RuleEvaluatedAt is the newest recording rule evaluation (recorded
 	// templates only).
 	RuleEvaluatedAt string `json:"rule_evaluated_at,omitempty"`
-	Freshness       string `json:"freshness"` // fresh, stale, unknown, ended
+	// Freshness: fresh, stale, unknown, ended (binding ended), pending (the
+	// current binding has no attributable value yet; B0-R12).
+	Freshness string `json:"freshness"`
 }
 
 // SegmentView shows which binding window produced data.
@@ -165,13 +167,17 @@ type Result struct {
 	HorizonSeconds int64 `json:"horizon_seconds"`
 	// BindingCurrent reports whether the binding still holds at the end of
 	// the served range (B0-R10). When false the series are historical.
-	BindingCurrent bool           `json:"binding_current"`
-	FreshnessAt    string         `json:"freshness_at,omitempty"`
-	Series         []SeriesResult `json:"series"`
-	Segments       []SegmentView  `json:"segments"`
-	Errors         []string       `json:"errors,omitempty"`
-	Cached         bool           `json:"cached"`
-	Shared         bool           `json:"shared"`
+	BindingCurrent bool `json:"binding_current"`
+	// CurrentFrom is set while the current binding has no attributable
+	// instant in the served range yet: the first instant at which it will
+	// (B0-R12). The series then carry only earlier bindings' history.
+	CurrentFrom string         `json:"current_from,omitempty"`
+	FreshnessAt string         `json:"freshness_at,omitempty"`
+	Series      []SeriesResult `json:"series"`
+	Segments    []SegmentView  `json:"segments"`
+	Errors      []string       `json:"errors,omitempty"`
+	Cached      bool           `json:"cached"`
+	Shared      bool           `json:"shared"`
 }
 
 // Counters reports Prometheus requests, merged, cached and refused queries.
@@ -253,9 +259,10 @@ func (s *Service) binding(ctx context.Context, ws string, req Request, t Templat
 // Linearisation (B0-R02): the binding is read before the Prometheus
 // requests and read again after them, each in its own short read
 // transaction (no transaction is held across HTTP). The result is returned
-// only if both reads give the same fingerprint, i.e. it is consistent with
-// the binding state at every instant between the two reads; otherwise it
-// is discarded (409, retry). The authorisation of the original session is
+// only if both reads give the same fingerprint; it is then linearised at
+// the second read. A change made and undone between the two reads (ABA) is
+// not detected (COLLECTION-CONTRACT). A different fingerprint discards the
+// result (409, retry). The authorisation of the original session is
 // checked after that (B0-R03). Prometheus data itself is what Prometheus
 // returned at request time.
 func (s *Service) Query(ctx context.Context, p auth.Principal, ws string, req Request) (*Result, error) {
@@ -318,7 +325,8 @@ func (s *Service) Query(ctx context.Context, p auth.Principal, ws string, req Re
 		return nil, apperr.New(apperr.CodeConflict, "the device or port binding changed during the query; retry")
 	}
 	if !cached && (res.Status == "ok" || res.Status == "no_data") {
-		// Only complete answers whose binding held throughout are cached.
+		// Only complete answers whose two binding reads matched are cached
+		// (keyed by that fingerprint).
 		raw, _ := json.Marshal(res)
 		s.cache.put(key, ws, res, int64(len(raw)))
 	}
@@ -400,17 +408,24 @@ func (s *Service) execute(ctx context.Context, t Template, req Request, b Bindin
 		series[i] = SeriesResult{Name: e.Name, Unit: e.Unit, Points: []Point{}}
 	}
 	failed, queried, samples := 0, 0, 0
-	var lastSeg *Segment
+	// B0-R12: current health is decided by the binding that holds at the
+	// end of the range (the final segment), never by an earlier one.
+	final := len(b.Segments) - 1
+	finalQueried := false
+	currentPoints := make([]int, len(series))
 	for si, seg := range b.Segments {
 		view := SegmentView{BindingFrom: timefmt.Format(seg.BindingFrom), From: timefmt.Format(seg.From), To: timefmt.Format(seg.To),
 			Target: seg.Target, IfIndex: seg.IfIndex}
 		first, last, ok := pointRange(req, seg, horizon)
 		if !ok {
+			if si == final {
+				// Not attributable yet: report when it will be.
+				r.CurrentFrom = timefmt.Format(first)
+			}
 			r.Segments = append(r.Segments, view)
 			continue
 		}
-
-		lastSeg = &b.Segments[si]
+		finalQueried = finalQueried || si == final
 		view.FirstPoint = timefmt.Format(first)
 		for i, e := range t.Expressions {
 			queried++
@@ -441,24 +456,46 @@ func (s *Service) execute(ctx context.Context, t Template, req Request, b Bindin
 						continue
 					}
 					series[i].Points = append(series[i].Points, Point{T: timefmt.Format(at), V: smp.V})
+					if si == final {
+						currentPoints[i]++
+					}
 				}
 			}
 		}
 		r.Segments = append(r.Segments, view)
 	}
-	if lastSeg != nil {
-		s.freshness(ctx, t, req, *lastSeg, r, series)
-	}
-	if n := len(b.Segments); n > 0 {
-		end := b.Segments[n-1]
+	if final >= 0 {
+		end := b.Segments[final]
 		r.BindingCurrent = !end.Closed && !end.To.Before(req.End)
 	}
+	if !r.BindingCurrent {
+		r.CurrentFrom = ""
+	}
+	// Freshness is probed for the current binding only, and only once it
+	// is attributable; an ended binding's freshness would not be shown.
+	if r.BindingCurrent && finalQueried {
+		s.freshness(ctx, t, req, b.Segments[final], r, series)
+	}
+	pending := r.BindingCurrent && !finalQueried
 	anyData := false
 	for i := range series {
 		switch {
 		case series[i].Quality == "error":
 		case len(series[i].Points) == 0:
 			series[i].Quality, series[i].Freshness = "no_data", "unknown"
+			if pending {
+				series[i].Freshness = "pending"
+			}
+		case pending || (r.BindingCurrent && currentPoints[i] == 0):
+			// The current binding has no attributable value: earlier
+			// bindings' values stay readable as history; current data is
+			// not available yet (pending) or its source is stale.
+			anyData = true
+			series[i].LatestPointAt = series[i].Points[len(series[i].Points)-1].T
+			series[i].Quality = "historical"
+			if series[i].Freshness != "stale" && series[i].Freshness != "unknown" {
+				series[i].Freshness = "pending"
+			}
 		case !r.BindingCurrent:
 			// The last window ended: its values stay readable as history,
 			// never as current health.
@@ -554,6 +591,11 @@ func (s *Service) freshness(ctx context.Context, t Template, req Request, seg Se
 			// this holder only if T-W >= BindingFrom.
 			if err != nil || !found || ruleAt.Before(seg.BindingFrom.Add(t.Window)) {
 				series[i].Freshness = "stale"
+				continue
+			}
+			if seg.othersIn(ruleAt.Add(-t.Window), ruleAt) {
+				// The evaluation read samples of another holder (B0-R12).
+				series[i].Freshness = "unknown"
 				continue
 			}
 			series[i].RuleEvaluatedAt = timefmt.Format(ruleAt)

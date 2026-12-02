@@ -192,6 +192,70 @@ func TestRealPrometheus(t *testing.T) {
 		}
 		check(label, res.Series[0].Points, reuse.Add(c.start), gapStart.Add(time.Second), c.want)
 	}
+	// B0-R12: the binding that holds at the end decides current health.
+	// Device sw moves from 192.0.2.80 to 192.0.2.88 at 10:00 (gauge), and
+	// port sw-p5 on 192.0.2.80 is frozen 09:40-10:00 then resumes (rate
+	// and recorded). Before the current binding is attributable, the
+	// earlier values are history (historical / pending), never fresh / ok.
+	e4 := newTestEnv(t, limits)
+	e4.svc.client = client
+	e4.device(t, "ws-new", "sw", "192.0.2.80", T0, ptr(reuse))
+	e4.exec(t, `INSERT INTO management_addresses (workspace_id, device_id, address, source, valid_from, valid_to) VALUES ('ws-new', 'sw', '192.0.2.88', 'test', ?, NULL)`, timefmt.Format(reuse))
+	v4 := e4.user(t, "viewer-sw", auth.RoleViewer, "ws-new")
+	// A separate database for the port: in e4 both devices would hold
+	// 192.0.2.80 and the query would correctly be refused.
+	e5 := newTestEnv(t, limits)
+	e5.svc.client = client
+	e5.device(t, "ws-new", "pd", "192.0.2.80", T0, nil)
+	e5.port(t, "ws-new", "pd", "sw-p5", 5, T0, reuse.Add(-20*time.Minute), 5, reuse, nil)
+	v5 := e5.user(t, "viewer-sw", auth.RoleViewer, "ws-new")
+	for _, c := range []struct {
+		tpl, device, port string
+		end               time.Duration
+		currentFrom       time.Duration // 0: current data expected from firstCurrent
+		firstCurrent      time.Duration
+		history, current  float64
+	}{
+		{"device_scrape_up", "sw", "", 2 * time.Minute, 5 * time.Minute, 0, 1, 0},
+		{"device_scrape_up", "sw", "", 10 * time.Minute, 0, 5 * time.Minute, 1, 1},
+		{"interface_traffic", "", "sw-p5", 2 * time.Minute, 5 * time.Minute, 0, 8000, 0},
+		{"interface_traffic", "", "sw-p5", 10 * time.Minute, 0, 5 * time.Minute, 8000, 24000},
+		{"interface_traffic_recorded", "", "sw-p5", 8 * time.Minute, 10 * time.Minute, 0, 8000, 0},
+		{"interface_traffic_recorded", "", "sw-p5", 15 * time.Minute, 0, 10 * time.Minute, 8000, 24000},
+	} {
+		start, env, viewer := reuse.Add(-30*time.Minute), e4, v4
+		if c.port != "" {
+			start, env, viewer = reuse.Add(-40*time.Minute), e5, v5 // inside the window before the freeze
+		}
+		res, err := env.svc.Query(ctx, viewer, "ws-new", Request{Template: c.tpl, DeviceID: c.device, PortID: c.port, Start: start, End: reuse.Add(c.end), Step: time.Minute})
+		label := fmt.Sprintf("current binding: %s to +%s", c.tpl, c.end)
+		if err != nil || len(res.Series[0].Points) == 0 {
+			t.Fatalf("%s: %+v %v", label, res, err)
+		}
+		s := res.Series[0]
+		var hist, cur []Point
+		for _, p := range s.Points {
+			if at(p).Before(reuse) {
+				hist = append(hist, p)
+			} else {
+				cur = append(cur, p)
+			}
+		}
+		check(label+" history", hist, start, reuse, c.history)
+		if c.currentFrom != 0 {
+			if !res.BindingCurrent || res.CurrentFrom != timefmt.Format(reuse.Add(c.currentFrom)) || s.Quality != "historical" || s.Freshness != "pending" || len(cur) != 0 {
+				violations++
+				t.Errorf("%s: binding_current=%t current_from=%q quality=%s freshness=%s current points=%d, want pending history only",
+					label, res.BindingCurrent, res.CurrentFrom, s.Quality, s.Freshness, len(cur))
+			}
+			continue
+		}
+		check(label+" current", cur, reuse.Add(c.firstCurrent), reuse.Add(c.end+time.Second), c.current)
+		if res.CurrentFrom != "" || s.Quality != "ok" || s.Freshness != "fresh" || len(cur) == 0 || cur[0].T != timefmt.Format(reuse.Add(c.firstCurrent)) {
+			violations++
+			t.Errorf("%s: current_from=%q quality=%s freshness=%s current=%v", label, res.CurrentFrom, s.Quality, s.Freshness, cur)
+		}
+	}
 	if violations != 0 {
 		t.Fatalf("%d attribution violations", violations)
 	}

@@ -996,7 +996,11 @@ func TestEndedBindingIsHistorical(t *testing.T) {
 		e.fake.add(map[string]string{"__name__": "up", "instance": ip, "job": "snmp"}, T0, e.now, time.Minute, func(time.Time) string { return "1" })
 	}
 	v := e.user(t, "viewer-a", auth.RoleViewer, "ws-new")
+	instants := e.fake.instants.Load()
 	r, err := e.svc.Query(ctx, v, "ws-new", Request{Template: "device_scrape_up", DeviceID: "gone", Start: T0, End: T0.Add(3 * time.Hour), Step: time.Minute})
+	if n := e.fake.instants.Load() - instants; n != 0 {
+		t.Fatalf("an ended binding was probed for freshness (%d instant queries): its freshness is never shown", n)
+	}
 	if err != nil || r.BindingCurrent || r.Series[0].Quality != "historical" || r.Series[0].Freshness != "ended" || len(r.Series[0].Points) == 0 {
 		t.Fatalf("released address: %+v %v", r, err)
 	}
@@ -1063,5 +1067,186 @@ func TestEntryBudget(t *testing.T) {
 	}
 	for len(e.svc.admit) != 0 {
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// B0-R12: the current binding decides current health. When the binding
+// that holds at the end of the range has no attributable data yet (address
+// or ifIndex switched, a frozen port resumed, a recording rule still
+// waiting for its window), the earlier binding's values stay readable as
+// history but its freshness never makes the current metric fresh / ok.
+func TestCurrentBindingWithoutAttributableData(t *testing.T) {
+	switchAt := T0.Add(120 * time.Minute)
+	min := func(m int) time.Time { return switchAt.Add(time.Duration(m) * time.Minute) }
+	one := func(time.Time) string { return "1" }
+	type env struct {
+		*testEnv
+		v auth.Principal
+	}
+	newEnv := func(lookback time.Duration) env {
+		e := newTestEnv(t, testLimits())
+		if lookback > 0 {
+			e.svc.opts.LookbackDelta = lookback
+			e.svc.client.lookback = lookback
+		}
+		return env{e, e.user(t, "viewer-a", auth.RoleViewer, "ws-new")}
+	}
+	// addressSwitch: device d moves from .101 to .102 at switchAt.
+	addressSwitch := func(e env, newHasData bool) {
+		e.device(t, "ws-new", "d", "192.0.2.101", T0, ptr(switchAt))
+		e.exec(t, `INSERT INTO management_addresses (workspace_id, device_id, address, source, valid_from, valid_to) VALUES ('ws-new', 'd', '192.0.2.102', 'test', ?, NULL)`, timefmt.Format(switchAt))
+		addrs := []string{"192.0.2.101"}
+		if newHasData {
+			addrs = append(addrs, "192.0.2.102")
+		}
+		for _, ip := range addrs {
+			e.fake.add(map[string]string{"__name__": "up", "instance": ip, "job": "snmp"}, T0, e.now, time.Minute, one)
+			for _, m := range []string{"ifHCInOctets", "ifHCOutOctets", "monitor_v2:interface_in_bits:rate5m", "monitor_v2:interface_out_bits:rate5m"} {
+				e.fake.add(map[string]string{"__name__": m, "instance": ip, "ifIndex": "5"}, T0, e.now, time.Minute, one)
+			}
+		}
+	}
+	portData := func(e env, ip string, indexes ...string) {
+		e.fake.add(map[string]string{"__name__": "up", "instance": ip, "job": "snmp"}, T0, e.now, time.Minute, one)
+		for _, ix := range indexes {
+			for _, m := range []string{"ifHCInOctets", "ifHCOutOctets"} {
+				e.fake.add(map[string]string{"__name__": m, "instance": ip, "ifIndex": ix}, T0, e.now, time.Minute, one)
+			}
+		}
+	}
+	query := func(e env, tpl, device, port string, end time.Time) *Result {
+		t.Helper()
+		r, err := e.svc.Query(ctx, e.v, "ws-new", Request{Template: tpl, DeviceID: device, PortID: port, Start: T0.Add(60 * time.Minute), End: end, Step: time.Minute})
+		if err != nil {
+			t.Fatalf("%s to %s: %v", tpl, timefmt.Format(end), err)
+		}
+		return r
+	}
+	// pending: only history before switchAt, current not yet attributable.
+	pending := func(label string, r *Result, currentFrom time.Time) {
+		t.Helper()
+		if !r.BindingCurrent || r.CurrentFrom != timefmt.Format(currentFrom) {
+			t.Fatalf("%s: binding_current=%t current_from=%q, want true and %s", label, r.BindingCurrent, r.CurrentFrom, timefmt.Format(currentFrom))
+		}
+		for _, s := range r.Series {
+			if s.Quality != "historical" || s.Freshness != "pending" || len(s.Points) == 0 {
+				t.Fatalf("%s %s: quality=%s freshness=%s points=%d, want historical/pending with history", label, s.Name, s.Quality, s.Freshness, len(s.Points))
+			}
+			if s.SourceSampleAt != "" || s.RuleEvaluatedAt != "" {
+				t.Fatalf("%s %s: earlier binding's freshness evidence reported: %+v", label, s.Name, s)
+			}
+			for _, p := range s.Points {
+				if at, _ := timefmt.Parse(p.T); !at.Before(switchAt) {
+					t.Fatalf("%s %s: point %s after the switch", label, s.Name, p.T)
+				}
+			}
+		}
+	}
+	current := func(label string, r *Result, firstCurrent time.Time) {
+		t.Helper()
+		if !r.BindingCurrent || r.CurrentFrom != "" {
+			t.Fatalf("%s: binding_current=%t current_from=%q", label, r.BindingCurrent, r.CurrentFrom)
+		}
+		for _, s := range r.Series {
+			if s.Quality != "ok" || s.Freshness != "fresh" {
+				t.Fatalf("%s %s: quality=%s freshness=%s, want ok/fresh", label, s.Name, s.Quality, s.Freshness)
+			}
+			found := false
+			for _, p := range s.Points {
+				found = found || p.T == timefmt.Format(firstCurrent)
+			}
+			if !found {
+				t.Fatalf("%s %s: no current point at %s", label, s.Name, timefmt.Format(firstCurrent))
+			}
+		}
+	}
+
+	// Address switch, gauge (horizon = lookback 5m).
+	e := newEnv(0)
+	addressSwitch(e, true)
+	pending("address switch gauge", query(e, "device_scrape_up", "d", "", min(2)), min(5))
+	current("address switch gauge later", query(e, "device_scrape_up", "d", "", min(10)), min(5))
+
+	// ifIndex switch, raw rate (horizon = 5m).
+	e = newEnv(0)
+	e.device(t, "ws-new", "d", "192.0.2.103", T0, nil)
+	e.port(t, "ws-new", "d", "p", 5, T0, switchAt, 7, switchAt, nil)
+	portData(e, "192.0.2.103", "5", "7")
+	pending("ifIndex switch", query(e, "interface_traffic", "", "p", min(2)), min(5))
+	current("ifIndex switch later", query(e, "interface_traffic", "", "p", min(10)), min(5))
+
+	// Frozen port resumed (window gap 100m..120m, same ifIndex).
+	e = newEnv(0)
+	e.device(t, "ws-new", "d", "192.0.2.104", T0, nil)
+	e.port(t, "ws-new", "d", "p", 5, T0, T0.Add(100*time.Minute), 5, switchAt, nil)
+	portData(e, "192.0.2.104", "5")
+	pending("frozen then resumed", query(e, "interface_traffic", "", "p", min(2)), min(5))
+	current("frozen then resumed later", query(e, "interface_traffic", "", "p", min(10)), min(5))
+
+	// Recording rule waiting window: raw rate would be attributable from
+	// +5m, the recorded series only from +10m (lookback + rule window).
+	e = newEnv(0)
+	addressSwitch(e, true)
+	e.port(t, "ws-new", "d", "p", 5, T0, nil)
+	pending("recorded waiting", query(e, "interface_traffic_recorded", "", "p", min(8)), min(10))
+	current("recorded later", query(e, "interface_traffic_recorded", "", "p", min(15)), min(10))
+
+	// The current holder is attributable but has no data at all: history
+	// only, never ok, and the earlier holder's sample is not its freshness.
+	e = newEnv(0)
+	addressSwitch(e, false)
+	r := query(e, "device_scrape_up", "d", "", min(15))
+	if !r.BindingCurrent || r.CurrentFrom != "" || r.Series[0].Quality != "historical" || r.Series[0].Freshness != "stale" || len(r.Series[0].Points) == 0 {
+		t.Fatalf("silent current holder: %+v", r)
+	}
+	// The current holder's source is fresh (a sample at +4m30s, inside the
+	// probe's lookback) but no evaluation instant of the range has an
+	// attributable value yet: history, freshness pending, never fresh.
+	e.fake.add(map[string]string{"__name__": "up", "instance": "192.0.2.102", "job": "snmp"}, min(4).Add(30*time.Second), min(4).Add(30*time.Second), time.Minute, one)
+	r = query(e, "device_scrape_up", "d", "", min(6))
+	if !r.BindingCurrent || r.CurrentFrom != "" || r.Series[0].Quality != "historical" || r.Series[0].Freshness != "pending" || len(r.Series[0].Points) == 0 {
+		t.Fatalf("current source fresh without a current value: %+v", r.Series[0])
+	}
+}
+
+// B0-R12: the freshness of a recorded series also checks the full source
+// window of the rule evaluation it reports, (ruleAt - window, ruleAt]:
+// another holder there makes freshness unknown, even when the probe's own
+// lookback does not reach it.
+func TestRecordedFreshnessChecksTheRuleSourceWindow(t *testing.T) {
+	e := newTestEnv(t, testLimits())
+	ip := "192.0.2.105"
+	ref := T0.Add(150 * time.Minute)
+	ruleAt := ref.Add(-time.Minute) // within the 5m probe lookback
+	one := func(time.Time) string { return "1" }
+	e.fake.add(map[string]string{"__name__": "ifHCInOctets", "instance": ip, "ifIndex": "5"}, T0, ref, time.Minute, one)
+	e.fake.add(map[string]string{"__name__": "ifHCOutOctets", "instance": ip, "ifIndex": "5"}, T0, ref, time.Minute, one)
+	for _, m := range []string{"monitor_v2:interface_in_bits:rate5m", "monitor_v2:interface_out_bits:rate5m"} {
+		e.fake.add(map[string]string{"__name__": m, "instance": ip, "ifIndex": "5"}, T0, ruleAt, time.Minute, one)
+	}
+	tpl := Templates["interface_traffic_recorded"]
+	run := func(others []Interval) []SeriesResult {
+		seg := Segment{From: T0, To: ref, BindingFrom: T0, Target: ip, IfIndex: 5, Others: others}
+		series := []SeriesResult{{Points: []Point{{T: timefmt.Format(ref)}}}, {Points: []Point{{T: timefmt.Format(ref)}}}}
+		r := &Result{}
+		e.svc.freshness(ctx, tpl, Request{End: ref}, seg, r, series)
+		return series
+	}
+	for _, s := range run(nil) {
+		if s.Freshness != "fresh" {
+			t.Fatalf("no other holder: %+v", s)
+		}
+	}
+	// Another holder at ref-6m+10s .. ref-5m: inside the rule's source
+	// window (ruleAt-5m, ruleAt] = (ref-6m, ref-1m], outside the probe
+	// lookback (ref-5m, ref] (holding windows are half-open).
+	other := Interval{From: ref.Add(-6*time.Minute + 10*time.Second), To: ref.Add(-5 * time.Minute)}
+	if other.overlaps(ref.Add(-5*time.Minute), ref) {
+		t.Fatal("test setup: the other holder must lie outside the probe lookback")
+	}
+	for _, s := range run([]Interval{other}) {
+		if s.Freshness != "unknown" {
+			t.Fatalf("other holder inside the rule source window: freshness %s", s.Freshness)
+		}
 	}
 }

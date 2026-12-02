@@ -3736,7 +3736,8 @@
                     "fresh",
                     "stale",
                     "unknown",
-                    "ended"
+                    "ended",
+                    "pending"
                   ]
                 }
               },
@@ -3810,7 +3811,12 @@
           },
           "binding_current": {
             "type": "boolean",
-            "description": "Whether the binding still holds at the end of the served range; false makes every series historical (B0-R10)."
+            "description": "Whether the binding still holds at the end of the served range; false makes every series historical (B0-R10). True with current_from set: the current binding has no attributable instant yet and the series are earlier bindings' history (B0-R12)."
+          },
+          "current_from": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Set while the current binding has no attributable evaluation instant in the served range: the first instant it will have one (B0-R12). Series are then quality historical, freshness pending."
           }
         },
         "required": [

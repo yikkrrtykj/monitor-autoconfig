@@ -61,12 +61,13 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 - 入口预算（B0-R10）：每个指标请求在做任何事之前（读取绑定、缓存、Flight）先取得入口名额（`metrics_max_requests`，默认 128），名额满即 503，不读数据库；缓存命中同样需要名额；调用方取消或返回即释放。
 - 资源预算前置（B0-R05）：地址与 ifIndex 历史按 `valid_from` 有序、带行数上限读取（索引范围扫描，迁移 0008），超过段数上限即拒绝，不加载全部历史；两份有序窗口线性合并。最多 `metrics_max_flights`（16）个不同查询同时执行，每个查询最多 `metrics_max_waiters`（64）个等待者，超出立即返回 503，不排队；调用方取消即离开，执行方受总预算约束并在结束后释放。
 - 预算（可配置）：范围 ≤ 7 天，步长 ≥ 15 s 且为整秒，每序列 ≤ 1440 点，每次响应 ≤ 8 条序列与 8 MiB，每次查询 ≤ 20 000 个样本、≤ 32 段；单请求超时 2 s，单次查询总预算 3 倍超时，全局并发 4。
-- 新鲜度（B0-R06）：`query_range` 的点时刻是求值时刻，不是采集时刻，Prometheus 在抓取停止后仍会在 lookback 内重复旧值。因此在参考时刻（服务范围终点或最后一个绑定窗口终点，`freshness_at`）另查 `timestamp(<原始指标>{选择器})`，得到本持有者最新原始样本的时间 `source_sample_at`：
+- 新鲜度（B0-R06）：`query_range` 的点时刻是求值时刻，不是采集时刻，Prometheus 在抓取停止后仍会在 lookback 内重复旧值。因此在参考时刻（服务范围终点，`freshness_at`）对**当前绑定**（在服务范围终点仍有效的最后一个绑定窗口）另查 `timestamp(<原始指标>{选择器})`，得到本持有者最新原始样本的时间 `source_sample_at`：
   - 不晚于 `metrics_source_max_age`（默认 2 分钟）为 `fresh`，更早为 `stale`；
   - lookback 内没有样本但有点为 `stale`；
   - 最新样本属于前一持有者为 `unknown`。
-  - Recording Rule 另查规则最新求值时间 `rule_evaluated_at`：规则停止更新即为 `stale`，即使原始计数器仍在更新。
-  - 历史与当前（B0-R10）：最后一个绑定窗口在服务范围终点之前结束（地址已释放、端口 ifIndex 窗口已结束或已冻结）时，`binding_current` 为 false。此时序列的质量为 `historical`、新鲜度为 `ended`：保留最后的历史值，但从不作为当前健康的 fresh 数据。
+  - Recording Rule 另查规则最新求值时间 `rule_evaluated_at`：规则停止更新即为 `stale`，即使原始计数器仍在更新。该求值读取的完整源样本窗口 (rule_evaluated_at − 规则窗口, rule_evaluated_at] 与其他持有者相交时为 `unknown`（B0-R12），不论探针自身的 lookback 是否到达。
+  - 历史与当前（B0-R10）：最后一个绑定窗口在服务范围终点之前结束（地址已释放、端口 ifIndex 窗口已结束或已冻结）时，`binding_current` 为 false。此时序列的质量为 `historical`、新鲜度为 `ended`：保留最后的历史值，但从不作为当前健康的 fresh 数据。已结束的绑定不做新鲜度探针。
+  - 当前绑定尚无可归属数据（B0-R12）：地址切换、ifIndex 切换、冻结后恢复、Recording Rule 等待窗口（lookback + 规则窗口）期间，当前绑定在服务范围内还没有可归属的求值时刻时，`binding_current` 为 true，`current_from` 给出当前绑定首个可归属时刻；不对旧绑定做新鲜度探针，序列的质量为 `historical`、新鲜度为 `pending`，保留旧绑定的历史值。当前绑定已可归属但其序列没有任何点时，同样为 `historical`；新鲜度取当前绑定探针结果，探针为 fresh 时改为 `pending`。旧绑定的新鲜度从不用于当前指标。
 - 质量：`ok`（有点且新鲜）、`stale`、`unknown`、`historical`、`no_data`（查询成功但无样本，即 Unknown，从不补 0）、`error`（超时、不可用、被拒绝、过大、歧义）。`latest_point_at` 只表示最后一个点的求值时刻。真实 0 原样返回，NaN 与无穷丢弃并计数。只缓存完整结果，且只在绑定复查通过后缓存。
 - 合并与缓存（B0-R03）：按安全合同，缓存与 Singleflight 以（主体，授权版本，Workspace）隔离，另含合同版本、模板所需权限类别、模板、对象、对齐后的时间范围与步长、绑定指纹、lookback 与新鲜度上限。合并只发生在同一主体、同一授权版本的重复查询之间（如同一页面的多个组件、周期刷新），跨主体不共享结果；Prometheus 负载由全局并发与 Flight 预算约束。每次返回前（缓存、本次查询或合并查询）都核对原会话，见[安全合同](SECURITY-CONTRACT.md)。
 - Recording Rules：`deploy/v2/prometheus/monitor-v2.rules.yml`，命名 `monitor_v2:<对象>_<量>:<运算><窗口>`，保留输入的身份标签；名称须在允许名单内并由测试核对。
