@@ -139,9 +139,11 @@ type Report struct {
 	FDB               []FDBEntry     `json:"fdb,omitempty"`
 	// FDBStatusMissing and FDBNotLearned count forwarding rows left out
 	// because their status is absent/unreadable or not learned(3).
-	FDBStatusMissing int   `json:"fdb_status_missing,omitempty"`
-	FDBNotLearned    int   `json:"fdb_not_learned,omitempty"`
-	Usage            Usage `json:"usage"`
+	FDBStatusMissing int `json:"fdb_status_missing,omitempty"`
+	FDBNotLearned    int `json:"fdb_not_learned,omitempty"`
+	// WAN is the wan section's evidence (nil when not requested).
+	WAN   *WANEvidence `json:"wan,omitempty"`
+	Usage Usage        `json:"usage"`
 	// Error is the category of the failure that ended the run early.
 	Error string `json:"error,omitempty"`
 }
@@ -176,6 +178,10 @@ func (c Collector) Collect(ctx context.Context, s *Session, caps map[string]bool
 	}{
 		{CapIfMIB, c.ifmib}, {CapLAG, c.lag}, {CapEntity, c.entity}, {CapStackWise, c.stackwise},
 		{CapLLDP, c.lldp}, {CapCDP, c.cdp}, {CapFDB, c.fdb},
+		{CapWAN, func(ctx context.Context, s *Session, r *Report) {
+			c.wan(ctx, s, r)
+			r.Sections[CapWAN] = wanSectionStatus(r.WAN)
+		}},
 	}
 	for _, st := range steps {
 		if !caps[st.cap] {
