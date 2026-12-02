@@ -19,6 +19,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect/sched"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/config"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/httpapi"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
@@ -39,7 +40,9 @@ type App struct {
 	Metrics    *prom.Service
 	API        *httpapi.Server
 	// Collection is the B1 collection runtime (nil unless enabled).
-	Collection      *collect.Engine
+	Collection *collect.Engine
+	// Infra is the B2 infrastructure runtime (nil unless enabled).
+	Infra           *infra.Runtime
 	collectionSched *sched.Scheduler
 	draining        atomic.Bool
 	mode            Mode
@@ -120,12 +123,22 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 			closeAll()
 			return nil, err
 		}
+		if cfg.InfraEnabled && mode == ModeServe {
+			// B2: its own bounded reader on the same Prometheus client
+			// limits; reads of /infra never reach it.
+			a.Infra = infra.NewRuntime(infra.Options{Reader: client, Store: infra.InventoryStore{Store: store},
+				Interval: cfg.InfraRefreshInterval.D(), Logger: logger})
+		}
 	}
 	if cfg.CollectionEnabled && mode == ModeServe {
 		if a.Collection, a.collectionSched, err = a.newCollection(); err != nil {
 			closeAll()
 			return nil, err
 		}
+	}
+	var infraView httpapi.InfraView
+	if a.Infra != nil {
+		infraView = a.Infra
 	}
 	var collection httpapi.CollectionView
 	if a.Collection != nil {
@@ -134,7 +147,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 	a.API = httpapi.New(httpapi.Deps{
 		Store: store, Auth: authService, Workspaces: a.Workspaces, Inventory: a.Inventory, Snapshots: a.Snapshots, Metrics: a.Metrics,
 		Logger: logger, AllowedOrigins: cfg.AllowedOrigins, AllowedHosts: cfg.AllowedHosts, SecureCookies: cfg.SecureCookies,
-		Ready: a.ready, Collection: collection,
+		Ready: a.ready, Collection: collection, Infra: infraView,
 	})
 	return a, nil
 }
@@ -191,6 +204,13 @@ func (a *App) Serve(ctx context.Context, ready func(addr string)) error {
 		go func() {
 			defer workers.Done()
 			a.runCollection(background)
+		}()
+	}
+	if a.Infra != nil {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			a.runInfra(background)
 		}()
 	}
 	go func() {

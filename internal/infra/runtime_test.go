@@ -172,7 +172,7 @@ func TestRuntimeRefreshPublishAndReadsDoNoIO(t *testing.T) {
 	clock := end
 	rt := NewRuntime(Options{Reader: rd, Store: st, Now: func() time.Time { return clock }})
 	rt.Apply(Plan{Workspaces: []Config{runtimeConfig()}})
-	if _, ok := rt.Get("ws"); ok {
+	if _, ok := rt.Get("ws", true); ok {
 		t.Fatal("published before any refresh")
 	}
 	if !rt.SubmitWAN("ws", wanReport("192.0.2.1", end.Add(-time.Minute))) || rt.SubmitWAN("ws", wanReport("198.51.100.9", end)) {
@@ -181,7 +181,7 @@ func TestRuntimeRefreshPublishAndReadsDoNoIO(t *testing.T) {
 	if err := rt.Refresh(context.Background(), "ws"); err != nil {
 		t.Fatal(err)
 	}
-	v, ok := rt.Get("ws")
+	v, ok := rt.Get("ws", true)
 	if !ok || v.Freshness != "fresh" || v.Snapshot.Summary.ISPTotal != 1 || v.Snapshot.Summary.ISPOnline != 1 {
 		t.Fatalf("view %+v / %+v", v, v.Snapshot.Summary)
 	}
@@ -196,10 +196,15 @@ func TestRuntimeRefreshPublishAndReadsDoNoIO(t *testing.T) {
 		t.Fatalf("requests %d calls %d saves %d", v.Snapshot.Requests, calls, saves)
 	}
 	for i := 0; i < 1000; i++ {
-		rt.Get("ws")
+		rt.Get("ws", true)
 	}
 	if rd.calls.Load() != calls || st.saves != saves {
 		t.Fatal("a read caused I/O")
+	}
+	// Without identity value rights no address or MAC is served.
+	red, _ := rt.Get("ws", false)
+	if !red.AddressesRedacted || regexp.MustCompile(`\d+\.\d+\.\d+\.\d+`).Match(red.Body) || !strings.Contains(string(v.Body), "192.0.2.1") {
+		t.Fatalf("redaction: %s", red.Body)
 	}
 	// An unchanged inventory is not rewritten.
 	if err := rt.Refresh(context.Background(), "ws"); err != nil || st.saves != 1 {
@@ -207,12 +212,12 @@ func TestRuntimeRefreshPublishAndReadsDoNoIO(t *testing.T) {
 	}
 	// Age: stale after StaleAfter, last known state kept.
 	clock = end.Add(5 * time.Minute)
-	if v, _ := rt.Get("ws"); v.Freshness != "stale" || v.State != Stale || v.LastKnownState != Healthy {
+	if v, _ := rt.Get("ws", true); v.Freshness != "stale" || v.State != Stale || v.LastKnownState != Healthy {
 		t.Fatalf("stale view %+v", v)
 	}
 	// Removal: never served again.
 	rt.Apply(Plan{})
-	if _, ok := rt.Get("ws"); ok {
+	if _, ok := rt.Get("ws", true); ok {
 		t.Fatal("removed workspace served")
 	}
 }
@@ -226,7 +231,7 @@ func TestRuntimeDomainIsolationAndStoreFailures(t *testing.T) {
 	if err := rt.Refresh(context.Background(), "ws"); err != nil {
 		t.Fatal(err)
 	}
-	v, _ := rt.Get("ws")
+	v, _ := rt.Get("ws", true)
 	s := v.Snapshot
 	if s.HA.State != "error" || s.Sources["ha"].State != "error" || s.Sources["wan"].State != "ok" || !near(s.WAN.Total.InBPS, 50e6) {
 		t.Fatalf("isolation: ha %+v sources %+v", s.HA, s.Sources)
@@ -242,7 +247,7 @@ func TestRuntimeDomainIsolationAndStoreFailures(t *testing.T) {
 	if err := rt2.Refresh(context.Background(), "ws"); err == nil {
 		t.Fatal("load failure ignored")
 	}
-	if _, ok := rt2.Get("ws"); ok {
+	if _, ok := rt2.Get("ws", true); ok {
 		t.Fatal("published without the stored inventory")
 	}
 	st2.load = nil
@@ -257,7 +262,7 @@ func TestRuntimeDomainIsolationAndStoreFailures(t *testing.T) {
 	if err := rt2.Refresh(context.Background(), "ws"); err != nil {
 		t.Fatal(err)
 	}
-	if v, _ := rt2.Get("ws"); v.Snapshot.Summary.ISPTotal != 1 || v.LastError != "inventory_save_failed" {
+	if v, _ := rt2.Get("ws", true); v.Snapshot.Summary.ISPTotal != 1 || v.LastError != "inventory_save_failed" {
 		t.Fatalf("save failure replaced the inventory: %+v %s", v.Snapshot.Summary, v.LastError)
 	}
 }

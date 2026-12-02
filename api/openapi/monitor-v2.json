@@ -1812,6 +1812,70 @@
           }
         ]
       }
+    },
+    "/api/v2/workspaces/{ws}/infra": {
+      "get": {
+        "operationId": "getInfra",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/InfraView"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "snapshot.read",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "description": "B2 infrastructure snapshot (WAN/ISP, Hillstone HA, Remote OB tunnels, business VLAN SVIs, gateway ICMP, device resources, wireless) published by the infra refresher. A GET only computes the age of the published snapshot: it never queries Prometheus, walks SNMP or reads the database. Without inventory.identity_values every IPv4 and MAC address in the body (IDs and anomaly codes included) is replaced by a keyed per-process token (addresses_redacted=true). 503 while infrastructure monitoring is disabled or before the first snapshot. Values without trusted evidence are null with a state/reason, never 0."
+      }
     }
   },
   "components": {
@@ -4395,6 +4459,693 @@
             }
           }
         }
+      },
+      "InfraDirection": {
+        "type": "object",
+        "required": [
+          "bps",
+          "sample_at",
+          "validity",
+          "points"
+        ],
+        "properties": {
+          "bps": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "sample_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "validity": {
+            "type": "string",
+            "enum": [
+              "valid",
+              "unknown",
+              "stale"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "points": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "t",
+                "bps"
+              ],
+              "properties": {
+                "t": {
+                  "type": "string"
+                },
+                "bps": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "steps": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "InfraBCItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "target",
+          "interface",
+          "interface_status",
+          "traffic_presence",
+          "traffic_validity",
+          "rx",
+          "tx",
+          "kind",
+          "source"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "interface": {
+            "type": "string"
+          },
+          "if_index": {
+            "type": "integer"
+          },
+          "interface_status": {
+            "type": "string",
+            "enum": [
+              "up",
+              "down",
+              "unknown"
+            ]
+          },
+          "traffic_presence": {
+            "type": "string",
+            "enum": [
+              "present",
+              "zero",
+              "unknown"
+            ]
+          },
+          "traffic_validity": {
+            "type": "string",
+            "enum": [
+              "valid",
+              "unknown",
+              "stale"
+            ]
+          },
+          "rx": {
+            "$ref": "#/components/schemas/InfraDirection"
+          },
+          "tx": {
+            "$ref": "#/components/schemas/InfraDirection"
+          },
+          "sa_status": {
+            "type": "string",
+            "enum": [
+              "unverified"
+            ]
+          },
+          "egress_isp": {
+            "type": "string",
+            "enum": [
+              "unknown"
+            ]
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "svi_l3",
+              "tunnel_interface"
+            ]
+          },
+          "source": {
+            "type": "string"
+          }
+        }
+      },
+      "InfraBC": {
+        "type": "object",
+        "required": [
+          "state",
+          "max_age_seconds",
+          "items"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "ready",
+              "unconfigured",
+              "error"
+            ]
+          },
+          "max_age_seconds": {
+            "type": "integer"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InfraBCItem"
+            }
+          }
+        }
+      },
+      "InfraSnapshot": {
+        "type": "object",
+        "required": [
+          "schema",
+          "workspace_id",
+          "sequence",
+          "built_at",
+          "source_at",
+          "build_ms",
+          "prometheus_requests",
+          "summary",
+          "wan",
+          "ha",
+          "remote_ob",
+          "business_vlans",
+          "gateways",
+          "resources",
+          "wireless",
+          "discovery",
+          "sources"
+        ],
+        "properties": {
+          "schema": {
+            "type": "integer"
+          },
+          "workspace_id": {
+            "type": "string"
+          },
+          "sequence": {
+            "type": "integer"
+          },
+          "built_at": {
+            "type": "string"
+          },
+          "source_at": {
+            "type": "string"
+          },
+          "build_ms": {
+            "type": "number"
+          },
+          "prometheus_requests": {
+            "type": "integer"
+          },
+          "summary": {
+            "type": "object",
+            "required": [
+              "state",
+              "all_good",
+              "domains",
+              "monitoring_confidence",
+              "isp_online",
+              "isp_total",
+              "infra_total",
+              "infra_up",
+              "infra_down",
+              "infra_unknown",
+              "device_anomalies",
+              "ap_anomalies"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "healthy",
+                  "degraded",
+                  "down",
+                  "unknown",
+                  "stale",
+                  "pending",
+                  "unconfigured",
+                  "historical"
+                ]
+              },
+              "all_good": {
+                "type": "boolean"
+              },
+              "monitoring_confidence": {
+                "type": "string",
+                "enum": [
+                  "complete",
+                  "partial",
+                  "none"
+                ]
+              },
+              "domains": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "domain",
+                    "state",
+                    "key"
+                  ],
+                  "properties": {
+                    "domain": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "healthy",
+                        "degraded",
+                        "down",
+                        "unknown",
+                        "stale",
+                        "pending",
+                        "unconfigured",
+                        "historical"
+                      ]
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "key": {
+                      "type": "boolean"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "isp_online": {
+                "type": "integer"
+              },
+              "isp_total": {
+                "type": "integer"
+              },
+              "infra_total": {
+                "type": "integer"
+              },
+              "infra_up": {
+                "type": "integer"
+              },
+              "infra_down": {
+                "type": "integer"
+              },
+              "infra_unknown": {
+                "type": "integer"
+              },
+              "device_anomalies": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "ap_anomalies": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false
+          },
+          "wan": {
+            "type": "object",
+            "required": [
+              "lines",
+              "total"
+            ],
+            "properties": {
+              "lines": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "generation",
+                    "name",
+                    "observation",
+                    "state",
+                    "capacity",
+                    "in",
+                    "out",
+                    "in_utilization",
+                    "out_utilization",
+                    "quality",
+                    "source"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "generation": {
+                      "type": "integer"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "observation": {
+                      "type": "string",
+                      "enum": [
+                        "logical",
+                        "member"
+                      ]
+                    },
+                    "duplicate_of": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "type": "string"
+                    },
+                    "capacity": {
+                      "type": "object"
+                    },
+                    "in": {
+                      "$ref": "#/components/schemas/InfraDirection"
+                    },
+                    "out": {
+                      "$ref": "#/components/schemas/InfraDirection"
+                    },
+                    "in_utilization": {
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "out_utilization": {
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "utilization_reason": {
+                      "type": "string"
+                    },
+                    "quality": {
+                      "type": "string",
+                      "enum": [
+                        "ok",
+                        "ok_inventory_stale",
+                        "stale",
+                        "unknown",
+                        "duplicate_series",
+                        "no_identity",
+                        "source_error"
+                      ]
+                    },
+                    "source": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "total": {
+                "type": "object",
+                "required": [
+                  "in_bps",
+                  "out_bps",
+                  "complete",
+                  "counted_lines",
+                  "valid_lines"
+                ],
+                "properties": {
+                  "in_bps": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "out_bps": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "complete": {
+                    "type": "boolean"
+                  },
+                  "counted_lines": {
+                    "type": "integer"
+                  },
+                  "valid_lines": {
+                    "type": "integer"
+                  }
+                }
+              },
+              "error": {
+                "type": "string"
+              }
+            }
+          },
+          "ha": {
+            "type": "object",
+            "required": [
+              "state",
+              "status",
+              "redundancy",
+              "units",
+              "collection_ok",
+              "role_switched",
+              "wan_lines"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "ready",
+                  "unconfigured",
+                  "error"
+                ]
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "normal",
+                  "standby_faulty",
+                  "dual_active_suspected",
+                  "no_active",
+                  "mode_mismatch",
+                  "single_unit",
+                  "unknown"
+                ]
+              },
+              "redundancy": {
+                "type": "string",
+                "enum": [
+                  "redundant",
+                  "degraded",
+                  "none",
+                  "unknown",
+                  "not_applicable"
+                ]
+              },
+              "units": {
+                "type": "array"
+              },
+              "collection_ok": {
+                "type": "boolean"
+              },
+              "role_switched": {
+                "type": "boolean"
+              },
+              "wan_lines": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "remote_ob": {
+            "$ref": "#/components/schemas/InfraBC"
+          },
+          "business_vlans": {
+            "$ref": "#/components/schemas/InfraBC"
+          },
+          "gateways": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "kind",
+                "job",
+                "key",
+                "state",
+                "rtt_ms",
+                "loss",
+                "valid_samples",
+                "window_seconds",
+                "source"
+              ],
+              "properties": {
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "up",
+                    "lossy",
+                    "down",
+                    "stale",
+                    "unknown"
+                  ]
+                },
+                "rtt_ms": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "rtt_mean_ms": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "rtt_stddev_ms": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "loss": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "valid_samples": {
+                  "type": "integer"
+                },
+                "scrape_failures": {
+                  "type": "integer"
+                },
+                "window_seconds": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "resources": {
+            "type": "array"
+          },
+          "wireless": {
+            "type": "object",
+            "required": [
+              "state",
+              "label_contract",
+              "controller",
+              "targets",
+              "icmp"
+            ],
+            "properties": {
+              "label_contract": {
+                "type": "string",
+                "enum": [
+                  "fixture_only_unverified"
+                ]
+              }
+            }
+          },
+          "discovery": {
+            "type": "array"
+          },
+          "sources": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "required": [
+                "state"
+              ],
+              "properties": {
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "ok",
+                    "error",
+                    "partial",
+                    "unconfigured"
+                  ]
+                }
+              }
+            }
+          },
+          "history_lines": {
+            "type": "integer"
+          }
+        }
+      },
+      "InfraView": {
+        "type": "object",
+        "required": [
+          "snapshot",
+          "addresses_redacted",
+          "age_seconds",
+          "freshness",
+          "state"
+        ],
+        "properties": {
+          "snapshot": {
+            "$ref": "#/components/schemas/InfraSnapshot"
+          },
+          "addresses_redacted": {
+            "type": "boolean"
+          },
+          "age_seconds": {
+            "type": "number"
+          },
+          "freshness": {
+            "type": "string",
+            "enum": [
+              "fresh",
+              "stale"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "healthy",
+              "degraded",
+              "down",
+              "unknown",
+              "stale",
+              "pending",
+              "unconfigured",
+              "historical"
+            ]
+          },
+          "last_known_state": {
+            "type": "string",
+            "enum": [
+              "healthy",
+              "degraded",
+              "down",
+              "unknown",
+              "stale",
+              "pending",
+              "unconfigured",
+              "historical"
+            ]
+          },
+          "last_refresh_error": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       }
     },
     "responses": {

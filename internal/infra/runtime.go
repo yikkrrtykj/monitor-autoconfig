@@ -2,6 +2,8 @@ package infra
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/json"
 	"log/slog"
 	"sort"
 	"sync"
@@ -77,6 +79,7 @@ type Runtime struct {
 	seq atomic.Int64
 
 	refreshes, failures atomic.Int64
+	redactKey           []byte
 }
 
 type wsState struct {
@@ -92,8 +95,16 @@ type wsState struct {
 	prevActive  string
 	lastSuccess map[string]string
 
-	current atomic.Pointer[Snapshot]
+	current atomic.Pointer[published]
 	lastErr atomic.Pointer[string]
+}
+
+// published is one immutable snapshot with its two serialised bodies,
+// produced once at publish time.
+type published struct {
+	snap     *Snapshot
+	full     json.RawMessage
+	redacted json.RawMessage
 }
 
 // NewRuntime returns a runtime.
@@ -119,7 +130,11 @@ func NewRuntime(o Options) *Runtime {
 	if o.Logger == nil {
 		o.Logger = slog.Default()
 	}
-	return &Runtime{o: o, ws: map[string]*wsState{}}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		panic(err)
+	}
+	return &Runtime{o: o, ws: map[string]*wsState{}, redactKey: key}
 }
 
 // Apply installs a validated plan: new Workspaces start empty, removed
@@ -197,8 +212,12 @@ func (r *Runtime) SubmitWAN(ws string, rep WANReport) bool {
 // View is what a read returns: the published snapshot and its age at the
 // read, computed without I/O.
 type View struct {
-	Snapshot   *Snapshot `json:"snapshot"`
-	AgeSeconds float64   `json:"age_seconds"`
+	// Snapshot is the published value (in-process use); Body is what is
+	// served: the full or the address-redacted serialisation.
+	Snapshot          *Snapshot       `json:"-"`
+	Body              json.RawMessage `json:"snapshot"`
+	AddressesRedacted bool            `json:"addresses_redacted"`
+	AgeSeconds        float64         `json:"age_seconds"`
 	// Freshness: fresh, or stale when the snapshot is older than
 	// StaleAfter (the summary is then reported stale, its last known
 	// state kept in LastKnownState).
@@ -209,18 +228,23 @@ type View struct {
 }
 
 // Get returns the published view of ws; ok is false when ws is not
-// configured or nothing was published yet.
-func (r *Runtime) Get(ws string) (View, bool) {
+// configured or nothing was published yet. identityValues selects the
+// body with management and MAC addresses.
+func (r *Runtime) Get(ws string, identityValues bool) (View, bool) {
 	st := r.state(ws)
 	if st == nil {
 		return View{}, false
 	}
-	s := st.current.Load()
-	if s == nil {
+	p := st.current.Load()
+	if p == nil {
 		return View{}, false
 	}
+	s := p.snap
 	age := r.o.Now().Sub(parseStamp(s.BuiltAt))
-	v := View{Snapshot: s, AgeSeconds: age.Seconds(), Freshness: "fresh", State: s.Summary.State}
+	v := View{Snapshot: s, Body: p.full, AgeSeconds: age.Seconds(), Freshness: "fresh", State: s.Summary.State}
+	if !identityValues {
+		v.Body, v.AddressesRedacted = p.redacted, true
+	}
 	if e := st.lastErr.Load(); e != nil {
 		v.LastError = *e
 	}
@@ -335,7 +359,15 @@ func (r *Runtime) Refresh(ctx context.Context, ws string) error {
 	if r.state(ws) != st {
 		return nil // removed while refreshing: never publish
 	}
-	st.current.Store(snap)
+	full, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	red, err := Redact(full, r.redactKey)
+	if err != nil {
+		return err
+	}
+	st.current.Store(&published{snap: snap, full: full, redacted: red})
 	if st.loaded {
 		st.lastErr.Store(nil)
 	}

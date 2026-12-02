@@ -16,8 +16,8 @@ import (
 	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect/sched"
-	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/intake"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/intake"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/snmp"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 )
@@ -594,6 +594,9 @@ func (e *Engine) runFDB(ctx context.Context, info sched.RunInfo, ws string, t Ta
 	}
 	return out
 }
+
+// SetWANSink installs the infra runtime's WAN intake (before Apply).
+func (e *Engine) SetWANSink(s WANSink) { e.d.WAN = s }
 
 // publishWAN hands the run's WAN evidence to the infra runtime inside the
 // commit window, only for an active Workspace. Ports are attached only for
