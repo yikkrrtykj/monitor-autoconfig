@@ -33,8 +33,9 @@ import (
 // agents (snmptest) and a real SQLite store per scenario. It is NOT field
 // evidence (D1): agents answer from memory on loopback, without device
 // CPU limits, packet loss or WAN latency. Enable with MONITOR_V2_B1_PERF=1;
-// MONITOR_V2_B1_PERF_SIZES (default 50,200,1000) and MONITOR_V2_B1_PERF_OUT
-// (a JSON-lines file) are optional.
+// MONITOR_V2_B1_PERF_SIZES (default 50,200,1000), MONITOR_V2_B1_PERF_SCENARIOS
+// (comma-separated names) and MONITOR_V2_B1_PERF_OUT (a JSON-lines file)
+// are optional.
 func TestB1Perf(t *testing.T) {
 	if os.Getenv("MONITOR_V2_B1_PERF") != "1" {
 		t.Skip("set MONITOR_V2_B1_PERF=1")
@@ -83,6 +84,9 @@ func TestB1Perf(t *testing.T) {
 	var all []perfResult
 	for _, n := range sizes {
 		for _, sc := range perfScenarios(n) {
+			if only := os.Getenv("MONITOR_V2_B1_PERF_SCENARIOS"); only != "" && !strings.Contains(","+only+",", ","+sc.name+",") {
+				continue
+			}
 			for i := 0; i < n; i++ {
 				agents[i].SetMode(snmptest.Normal)
 				agents[i].SetDelay(0)
@@ -176,7 +180,11 @@ func perfScenarios(n int) []perfScenario {
 	tenth, third, fifth := every(10), func(i int) bool { return i%10 < 3 }, every(5)
 	sc := []perfScenario{
 		{name: "normal", rounds: 3},
-		{name: "slow_10pct", rounds: 3, unhealthy: tenth, prepare: func(a []*snmptest.Agent, _ []map[string]snmptest.Value) {
+		// Learning which never-run targets are slow costs one slot hold
+		// per slow first run (2 tasks x 10% of n x hold / Global); at 1000
+		// targets and a 15 s period that is ~94 s, so freshness is judged
+		// after eight periods.
+		{name: "slow_10pct", rounds: 8, unhealthy: tenth, prepare: func(a []*snmptest.Agent, _ []map[string]snmptest.Value) {
 			for i := range a {
 				if tenth(i) {
 					a[i].SetDelay(150 * time.Millisecond)

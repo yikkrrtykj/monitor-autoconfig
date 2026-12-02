@@ -224,6 +224,58 @@ func TestSlowButAnsweringTargetsDoNotStarveHealthy(t *testing.T) {
 	}
 }
 
+// First runs: nothing is known about the targets yet, and the slow ones
+// (listed first, so they are due first) would hold every slot until their
+// deadline. A normal run reaching half its deadline moves to the degraded
+// pool or is shed, so healthy first runs proceed; in-flight never exceeds
+// Global plus the degraded pool.
+func TestUnprovenSlowFirstRunsDoNotStarveHealthy(t *testing.T) {
+	c := testConfig()
+	c.Global, c.PerWorkspace, c.PerSource, c.FailingShare = 4, 4, 4, 0.5
+	s := newSched(t, c)
+	g := newGauge()
+	healthy := make([]atomic.Int64, 12)
+	var tasks []Task
+	for i := 0; i < 12; i++ {
+		tasks = append(tasks, task("ws", fmt.Sprintf("slow%02d", i), "identity", time.Second, 400*time.Millisecond,
+			func(ctx context.Context, _ RunInfo) Outcome {
+				g.enter("all")
+				defer g.leave("all")
+				<-ctx.Done()
+				return Outcome{Status: StatusTimeout, ErrorCategory: "timeout"}
+			}))
+	}
+	for i := 0; i < 12; i++ {
+		i := i
+		tasks = append(tasks, task("ws", fmt.Sprintf("ok%02d", i), "identity", time.Second, 400*time.Millisecond,
+			func(ctx context.Context, _ RunInfo) Outcome {
+				g.enter("all")
+				defer g.leave("all")
+				healthy[i].Add(1)
+				return Outcome{Status: StatusOK}
+			}))
+	}
+	if err := s.Replace("ws", tasks); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	for i := range healthy {
+		if healthy[i].Load() == 0 {
+			t.Fatalf("healthy first run %d never started while slow first runs held the slots", i)
+		}
+	}
+	if m := g.max("all"); m > 6 {
+		t.Fatalf("in flight %d > hard limit 6", m)
+	}
+	if snap := s.Snapshot(); snap.PeakInFlight > snap.HardLimit || snap.HardLimit != 6 || snap.DegradedLimit != 2 {
+		t.Fatalf("snapshot %+v", snap)
+	}
+	st := classStats(s, "identity")
+	if st.Overdue == 0 || st.Shed == 0 || st.ByError["shed"] != st.Shed {
+		t.Fatalf("overdue %d shed %d errors %v", st.Overdue, st.Shed, st.ByError)
+	}
+}
+
 func TestBackoffIsBoundedAndResets(t *testing.T) {
 	c := testConfig()
 	c.MaxBackoff = 80 * time.Millisecond

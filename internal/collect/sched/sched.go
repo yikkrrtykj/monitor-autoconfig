@@ -7,10 +7,17 @@
 //
 //   - Budgets: global, per Workspace, per source and per target in-flight
 //     limits; a task waiting on a budget never blocks a task that fits.
-//   - Degraded tasks (last run failed, or succeeded but took more than
-//     half its deadline) may hold at most FailingShare of the global
-//     budget, so unreachable targets and slow-but-answering targets cannot
-//     starve healthy ones.
+//   - Two pools. The normal pool is bounded by the global, per-Workspace
+//     and per-source budgets. Degraded tasks (last run failed, or succeeded
+//     but took more than half its deadline) start only in the degraded
+//     pool, at most FailingShare of the global budget. A normal run may
+//     hold its normal slot for at most the slot hold (min(SlotHold, half
+//     its deadline)); then it moves to the degraded pool if there is room,
+//     or is shed (cancelled, counted as a failure "shed", nothing
+//     submitted) and its task retries in the degraded pool after backoff.
+//     So first runs against slow targets (not yet known to be degraded)
+//     cannot hold every slot either. In-flight runs never exceed Global
+//     plus the degraded pool; the per-target budget counts every run.
 //   - A task that is still queued or running when its next occurrence is
 //     due skips that occurrence (counted); occurrences never pile up.
 //   - The ready queue is bounded; a full queue drops the occurrence
@@ -99,12 +106,16 @@ type Config struct {
 	MaxTasks     int
 	MaxBackoff   time.Duration
 	MinPeriod    time.Duration
+	// SlotHold bounds how long a run may hold a normal slot (also capped at
+	// half the run's deadline); a run that succeeded but took longer marks
+	// its task degraded.
+	SlotHold time.Duration
 }
 
 // DefaultConfig is a conservative production default.
 func DefaultConfig() Config {
 	return Config{Global: 32, PerWorkspace: 32, PerSource: 32, PerTarget: 1, FailingShare: 0.25, QueueLimit: 4096,
-		MaxTasks: 20000, MaxBackoff: 30 * time.Minute, MinPeriod: 10 * time.Second}
+		MaxTasks: 20000, MaxBackoff: 30 * time.Minute, MinPeriod: 10 * time.Second, SlotHold: 10 * time.Second}
 }
 
 func (c Config) validate() error {
@@ -115,8 +126,8 @@ func (c Config) validate() error {
 		return errors.New("failing share must be in (0, 1]")
 	case c.QueueLimit < 1 || c.MaxTasks < 1:
 		return errors.New("queue and task limits must be positive")
-	case c.MaxBackoff <= 0 || c.MinPeriod <= 0:
-		return errors.New("backoff and minimum period must be positive")
+	case c.MaxBackoff <= 0 || c.MinPeriod <= 0 || c.SlotHold <= 0:
+		return errors.New("backoff, minimum period and slot hold must be positive")
 	}
 	return nil
 }
@@ -137,6 +148,12 @@ type entry struct {
 	// slow: the last completed run succeeded but used more than half of
 	// its deadline (B1-8: slow targets must not starve healthy ones).
 	slow bool
+	// pool of the current run: poolNormal or poolDegraded; runSeq tells
+	// the overdue timer which run it belongs to.
+	pool    int
+	runSeq  uint64
+	overdue *time.Timer
+	shed    bool // the current run was shed
 	// Last outcome (per task: bounded by MaxTasks).
 	lastStatus, lastCategory string
 	lastRun, lastSuccess     time.Time
@@ -168,6 +185,7 @@ type Scheduler struct {
 	queue     entryHeap
 	ready     []*entry
 	inflight  int
+	normalIn  int
 	failingIn int
 	perWS     map[string]int
 	perSource map[string]int
@@ -385,17 +403,57 @@ func (s *Scheduler) loop() {
 
 func (s *Scheduler) fits(e *entry) bool {
 	k := e.task.Key
-	if s.inflight >= s.cfg.Global || s.perWS[k.Workspace] >= s.cfg.PerWorkspace ||
-		s.perSource[k.Source] >= s.cfg.PerSource || s.perTarget[k.Workspace+"|"+k.Target] >= s.cfg.PerTarget {
+	if s.perTarget[k.Workspace+"|"+k.Target] >= s.cfg.PerTarget {
 		return false
 	}
 	if e.degraded() {
-		limit := max(1, int(float64(s.cfg.Global)*s.cfg.FailingShare))
-		if s.failingIn >= limit {
-			return false
+		return s.failingIn < s.degradedLimit()
+	}
+	return s.normalIn < s.cfg.Global && s.perWS[k.Workspace] < s.cfg.PerWorkspace && s.perSource[k.Source] < s.cfg.PerSource
+}
+
+// degradedLimit is the degraded pool: FailingShare of the global budget.
+func (s *Scheduler) degradedLimit() int {
+	return max(1, int(float64(s.cfg.Global)*s.cfg.FailingShare))
+}
+
+// hardLimit bounds all in-flight runs: the normal plus the degraded pool.
+func (s *Scheduler) hardLimit() int { return s.cfg.Global + s.degradedLimit() }
+
+// slotHold is how long a run of t may hold a normal slot.
+func (s *Scheduler) slotHold(t Task) time.Duration { return min(s.cfg.SlotHold, t.Timeout/2) }
+
+const (
+	poolNormal = iota + 1
+	poolDegraded
+	poolShed
+)
+
+// overdueLocked handles a normal run that reached its slot hold: it moves
+// to the degraded pool if there is room, otherwise it is shed. Either way
+// its normal slot is freed.
+func (s *Scheduler) overdueLocked(e *entry, seq uint64) {
+	if !e.running || e.runSeq != seq || e.pool != poolNormal {
+		return
+	}
+	k := e.task.Key
+	s.normalIn--
+	s.perWS[k.Workspace]--
+	s.perSource[k.Source]--
+	if s.failingIn < s.degradedLimit() {
+		s.failingIn++
+		e.pool = poolDegraded
+		s.stats.overdue(k)
+	} else {
+		// Still counted in flight (and per target) until the run returns.
+		e.pool = poolShed
+		e.shed = true
+		s.stats.shed(k)
+		if e.cancel != nil {
+			e.cancel()
 		}
 	}
-	return true
+	s.signal()
 }
 
 func (s *Scheduler) dispatchLocked(now time.Time) {
@@ -404,7 +462,7 @@ func (s *Scheduler) dispatchLocked(now time.Time) {
 		if e.removed {
 			continue
 		}
-		if s.inflight >= s.cfg.Global {
+		if s.inflight >= s.hardLimit() {
 			keep = append(keep, e)
 			continue
 		}
@@ -427,13 +485,23 @@ func (s *Scheduler) dispatchLocked(now time.Time) {
 func (s *Scheduler) startLocked(e *entry, now time.Time) {
 	k := e.task.Key
 	e.queued, e.running = false, true
-	failing := e.degraded()
 	s.inflight++
-	s.perWS[k.Workspace]++
-	s.perSource[k.Source]++
 	s.perTarget[k.Workspace+"|"+k.Target]++
-	if failing {
+	e.runSeq++
+	if e.degraded() {
+		e.pool = poolDegraded
 		s.failingIn++
+	} else {
+		e.pool = poolNormal
+		s.normalIn++
+		s.perWS[k.Workspace]++
+		s.perSource[k.Source]++
+		seq := e.runSeq
+		e.overdue = time.AfterFunc(s.slotHold(e.task), func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.overdueLocked(e, seq)
+		})
 	}
 	ctx, cancel := context.WithTimeout(s.base, e.task.Timeout)
 	e.cancel = cancel
@@ -449,12 +517,18 @@ func (s *Scheduler) startLocked(e *entry, now time.Time) {
 			out.ErrorCategory = "no_status"
 		}
 		// Cancelled by removal, replacement or shutdown (not by its own
-		// deadline): the occurrence is cancelled, not a target failure.
+		// deadline): the occurrence is cancelled, not a target failure. A
+		// shed run is a failure: it held a normal slot too long.
 		if errors.Is(ctx.Err(), context.Canceled) {
 			out.Status = StatusCanceled
+			s.mu.Lock()
+			if e.shed {
+				out.Status, out.ErrorCategory = StatusTimeout, "shed"
+			}
+			s.mu.Unlock()
 		}
 		cancel()
-		s.finish(e, failing, out, time.Since(started))
+		s.finish(e, out, time.Since(started))
 	}()
 }
 
@@ -470,17 +544,25 @@ func safeRun(ctx context.Context, fn RunFunc, info RunInfo) (out Outcome) {
 	return fn(ctx, info)
 }
 
-func (s *Scheduler) finish(e *entry, failing bool, out Outcome, dur time.Duration) {
+func (s *Scheduler) finish(e *entry, out Outcome, dur time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := e.task.Key
-	s.inflight--
-	s.perWS[k.Workspace]--
-	s.perSource[k.Source]--
-	s.perTarget[k.Workspace+"|"+k.Target]--
-	if failing {
-		s.failingIn--
+	if e.overdue != nil {
+		e.overdue.Stop()
+		e.overdue = nil
 	}
+	s.inflight--
+	s.perTarget[k.Workspace+"|"+k.Target]--
+	switch e.pool {
+	case poolDegraded:
+		s.failingIn--
+	case poolNormal:
+		s.normalIn--
+		s.perWS[k.Workspace]--
+		s.perSource[k.Source]--
+	}
+	e.pool, e.shed = 0, false
 	for _, m := range []map[string]int{s.perWS, s.perSource, s.perTarget} {
 		for key, n := range m {
 			if n == 0 {
@@ -511,7 +593,7 @@ func (s *Scheduler) finish(e *entry, failing bool, out Outcome, dur time.Duratio
 		}
 	case out.Status == StatusOK || out.Status == StatusPartial:
 		e.failures = 0
-		e.slow = dur > e.task.Timeout/2
+		e.slow = dur > s.slotHold(e.task)
 	}
 	e.lastStatus, e.lastCategory, e.lastRun = out.Status, out.ErrorCategory, now
 	if out.Status == StatusOK || out.Status == StatusPartial {

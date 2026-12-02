@@ -68,15 +68,19 @@ type ClassStats struct {
 	Dropped        int64            `json:"dropped_queue_full"`
 	Throttled      int64            `json:"throttled"`
 	Replaced       int64            `json:"replaced"`
-	Requests       int64            `json:"requests"`
-	Bytes          int64            `json:"bytes"`
-	ParseErrors    int64            `json:"parse_errors"`
-	Duration       Histogram        `json:"duration"`
-	Delay          Histogram        `json:"schedule_delay"`
-	LastStart      time.Time        `json:"last_start,omitzero"`
-	LastSuccess    time.Time        `json:"last_success,omitzero"`
-	LastFailure    time.Time        `json:"last_failure,omitzero"`
-	LastDataTime   time.Time        `json:"last_data_time,omitzero"`
+	// Overdue counts normal runs that reached their slot hold and moved
+	// to the degraded pool; Shed those cancelled because it was full.
+	Overdue      int64     `json:"overdue_to_degraded"`
+	Shed         int64     `json:"shed"`
+	Requests     int64     `json:"requests"`
+	Bytes        int64     `json:"bytes"`
+	ParseErrors  int64     `json:"parse_errors"`
+	Duration     Histogram `json:"duration"`
+	Delay        Histogram `json:"schedule_delay"`
+	LastStart    time.Time `json:"last_start,omitzero"`
+	LastSuccess  time.Time `json:"last_success,omitzero"`
+	LastFailure  time.Time `json:"last_failure,omitzero"`
+	LastDataTime time.Time `json:"last_data_time,omitzero"`
 }
 
 // maxCategories bounds the error-category map per class.
@@ -105,6 +109,8 @@ func (s *stats) skipped(k Key)   { s.class(k).SkippedOverlap++ }
 func (s *stats) dropped(k Key)   { s.class(k).Dropped++ }
 func (s *stats) throttled(k Key) { s.class(k).Throttled++ }
 func (s *stats) replaced(k Key)  { s.class(k).Replaced++ }
+func (s *stats) overdue(k Key)   { s.class(k).Overdue++ }
+func (s *stats) shed(k Key)      { s.class(k).Shed++ }
 
 func (s *stats) queue(depth, inflight int) {
 	s.queueDepth, s.inFlight = depth, inflight
@@ -171,17 +177,21 @@ type WorkspaceStats struct {
 
 // Snapshot is the scheduler's self-monitoring view.
 type Snapshot struct {
-	At           time.Time                 `json:"at"`
-	Tasks        int                       `json:"tasks"`
-	QueueDepth   int                       `json:"queue_depth"`
-	PeakQueue    int                       `json:"peak_queue_depth"`
-	QueueLimit   int                       `json:"queue_limit"`
-	InFlight     int                       `json:"in_flight"`
-	PeakInFlight int                       `json:"peak_in_flight"`
-	Global       int                       `json:"global_budget"`
-	FailingIn    int                       `json:"failing_in_flight"`
-	Classes      []ClassStats              `json:"classes"`
-	Workspaces   map[string]WorkspaceStats `json:"workspaces"`
+	At           time.Time `json:"at"`
+	Tasks        int       `json:"tasks"`
+	QueueDepth   int       `json:"queue_depth"`
+	PeakQueue    int       `json:"peak_queue_depth"`
+	QueueLimit   int       `json:"queue_limit"`
+	InFlight     int       `json:"in_flight"`
+	PeakInFlight int       `json:"peak_in_flight"`
+	Global       int       `json:"global_budget"`
+	FailingIn    int       `json:"failing_in_flight"`
+	// DegradedLimit is the degraded pool; HardLimit (Global plus the
+	// degraded pool) bounds all in-flight runs.
+	DegradedLimit int                       `json:"degraded_limit"`
+	HardLimit     int                       `json:"hard_limit"`
+	Classes       []ClassStats              `json:"classes"`
+	Workspaces    map[string]WorkspaceStats `json:"workspaces"`
 }
 
 func copyClass(c *ClassStats) ClassStats {
@@ -205,6 +215,7 @@ func (s *Scheduler) Snapshot() Snapshot {
 	now := s.now()
 	snap := Snapshot{At: now, Tasks: len(s.tasks), QueueDepth: len(s.ready), PeakQueue: s.stats.peakQueue, QueueLimit: s.cfg.QueueLimit,
 		InFlight: s.inflight, PeakInFlight: s.stats.peakInFlight, Global: s.cfg.Global, FailingIn: s.failingIn,
+		DegradedLimit: s.degradedLimit(), HardLimit: s.hardLimit(),
 		Workspaces: map[string]WorkspaceStats{}}
 	for _, c := range s.stats.classes {
 		snap.Classes = append(snap.Classes, copyClass(c))
