@@ -57,6 +57,24 @@ func (s InventoryStore) Save(ctx context.Context, ws string, inv Inventory, now 
 	if len(body) > MaxInventoryBytes {
 		return 0, false, fmt.Errorf("infra inventory exceeds %d bytes", MaxInventoryBytes)
 	}
+	// Unchanged content (the normal refresh) is decided in a read
+	// transaction: no write transaction, no WAL frame.
+	var cur int64
+	var old string
+	err = s.Store.Read(ctx, func(tx *sql.Tx) error {
+		err := tx.QueryRowContext(ctx, `SELECT generation, body FROM infra_wan_inventory WHERE workspace_id = ?`, ws).Scan(&cur, &old)
+		if errors.Is(err, sql.ErrNoRows) {
+			cur, old = 0, ""
+			return nil
+		}
+		return err
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	if cur > 0 && cur == inv.Generation && old == string(body) {
+		return cur, false, nil
+	}
 	var gen int64
 	changed := false
 	err = s.Store.Write(ctx, func(tx *sql.Tx) error {

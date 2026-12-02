@@ -327,7 +327,9 @@ func (r *Runtime) Refresh(ctx context.Context, ws string) error {
 		st.inv = inv
 	}
 	qs := Queries(cfg, inv, st.aps)
+	fetchStart := time.Now()
 	f := r.fetch(ctx, qs, now)
+	fetchDur := time.Since(fetchStart)
 	if cfg.Wireless.Enabled {
 		next := BuildAPTargets(st.aps, f.Series["wireless"], f.Errors["wireless"], now)
 		if cfg.Wireless.APTargetFile != "" && next.Generation != st.aps.Generation {
@@ -352,13 +354,15 @@ func (r *Runtime) Refresh(ctx context.Context, ws string) error {
 	}
 	snap := Build(BuildInput{Config: cfg, Inventory: inv, Fetched: f, APTargets: st.aps, PreviousActive: st.prevActive,
 		LastSuccess: copyMap(st.lastSuccess), Sequence: r.seq.Add(1)}, r.o.Now())
-	snap.BuildMillis = float64(time.Since(start).Microseconds()) / 1000
+	snap.FetchMillis = float64(fetchDur.Microseconds()) / 1000
 	if snap.HA.Active != "" {
 		st.prevActive = snap.HA.Active
 	}
 	if r.state(ws) != st {
 		return nil // removed while refreshing: never publish
 	}
+	snap.BuildMillis = float64(time.Since(start).Microseconds()) / 1000
+	snap.ComputeMillis = snap.BuildMillis - snap.FetchMillis
 	full, err := json.Marshal(snap)
 	if err != nil {
 		return err

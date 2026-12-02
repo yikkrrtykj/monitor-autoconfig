@@ -38,7 +38,7 @@ func TestInventoryStoreRealSQLite(t *testing.T) {
 		t.Fatalf("reload %+v %v", got, err)
 	}
 	after, _ := s.WriteCounts()
-	if after-committed > 1 {
+	if after != committed {
 		t.Fatalf("unchanged inventory wrote rows: %d commits", after-committed)
 	}
 	// Unknown Workspace: the foreign key refuses the row.

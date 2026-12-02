@@ -74,21 +74,25 @@ type Snapshot struct {
 	// BuiltAt is when computation finished; SourceAt the instant the
 	// Prometheus requests were evaluated; BuildMillis the refresh's
 	// fetch+compute time.
-	BuiltAt     string                  `json:"built_at"`
-	SourceAt    string                  `json:"source_at"`
-	BuildMillis float64                 `json:"build_ms"`
-	Requests    int                     `json:"prometheus_requests"`
-	Summary     Summary                 `json:"summary"`
-	WAN         WANResult               `json:"wan"`
-	HA          HAResult                `json:"ha"`
-	RemoteOB    BCResult                `json:"remote_ob"`
-	VLANs       BCResult                `json:"business_vlans"`
-	Gateways    []GatewayResult         `json:"gateways"`
-	Resources   []DeviceResources       `json:"resources"`
-	Wireless    WirelessSummary         `json:"wireless"`
-	Discovery   []TargetDiscovery       `json:"discovery"`
-	Sources     map[string]SourceStatus `json:"sources"`
-	HistoryLen  int                     `json:"history_lines"`
+	BuiltAt     string  `json:"built_at"`
+	SourceAt    string  `json:"source_at"`
+	BuildMillis float64 `json:"build_ms"`
+	// FetchMillis is the Prometheus part of BuildMillis, ComputeMillis
+	// the computation and serialisation.
+	FetchMillis   float64                 `json:"fetch_ms"`
+	ComputeMillis float64                 `json:"compute_ms"`
+	Requests      int                     `json:"prometheus_requests"`
+	Summary       Summary                 `json:"summary"`
+	WAN           WANResult               `json:"wan"`
+	HA            HAResult                `json:"ha"`
+	RemoteOB      BCResult                `json:"remote_ob"`
+	VLANs         BCResult                `json:"business_vlans"`
+	Gateways      []GatewayResult         `json:"gateways"`
+	Resources     []DeviceResources       `json:"resources"`
+	Wireless      WirelessSummary         `json:"wireless"`
+	Discovery     []TargetDiscovery       `json:"discovery"`
+	Sources       map[string]SourceStatus `json:"sources"`
+	HistoryLen    int                     `json:"history_lines"`
 }
 
 // BuildInput is everything one projection needs.

@@ -96,6 +96,7 @@ type DeviceResources struct {
 // request error.
 func ComputeResources(rs []Resource, series []Series, fetchErr map[string]string, now time.Time) []DeviceResources {
 	out := make([]DeviceResources, 0, len(rs))
+	idx := byTarget(series, "target_ip")
 	for _, r := range rs {
 		d := DeviceResources{ID: r.ID, Name: r.Name, Address: r.Address, Vendor: r.Vendor, Source: ResourceJob + "," + UptimeJob,
 			Stack: Value{State: "unsupported", Reason: "stack_capability_unproven"}}
@@ -105,11 +106,12 @@ func ComputeResources(rs []Resource, series []Series, fetchErr map[string]string
 			out = append(out, d)
 			continue
 		}
-		d.CPUPercent, d.CPUCount = cpu(r.Address, series, fetchErr[ResourceJob], now)
-		d.MemoryUsedFraction = memory(r.Address, series, fetchErr[ResourceJob], now)
-		d.UptimeSeconds = uptime(r.Address, series, fetchErr[UptimeJob], now)
-		d.ErrorPorts = portIncreases(r.Address, series, fetchErr[ErrorsJob], now, "ifInErrors", "ifOutErrors")
-		d.DiscardPorts = portIncreases(r.Address, series, fetchErr[ErrorsJob], now, "ifInDiscards", "ifOutDiscards")
+		resS, upS, errS := idx[ResourceJob+"|"+r.Address], idx[UptimeJob+"|"+r.Address], idx[ErrorsJob+"|"+r.Address]
+		d.CPUPercent, d.CPUCount = cpu(r.Address, resS, fetchErr[ResourceJob], now)
+		d.MemoryUsedFraction = memory(r.Address, resS, fetchErr[ResourceJob], now)
+		d.UptimeSeconds = uptime(r.Address, upS, fetchErr[UptimeJob], now)
+		d.ErrorPorts = portIncreases(r.Address, errS, fetchErr[ErrorsJob], now, "ifInErrors", "ifOutErrors")
+		d.DiscardPorts = portIncreases(r.Address, errS, fetchErr[ErrorsJob], now, "ifInDiscards", "ifOutDiscards")
 		out = append(out, d)
 	}
 	return out

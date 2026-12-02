@@ -163,3 +163,14 @@ func ClientLimits() prom.Limits {
 	l.MaxSeries, l.MaxSamples = 20_000, 1_000_000
 	return l
 }
+
+// byTarget indexes series by job and the value of label (one pass), so a
+// per-target lookup does not scan every series of the domain.
+func byTarget(all []Series, label string) map[string][]Series {
+	out := map[string][]Series{}
+	for _, s := range all {
+		k := s.Labels["job"] + "|" + s.Labels[label]
+		out[k] = append(out[k], s)
+	}
+	return out
+}

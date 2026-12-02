@@ -5086,6 +5086,12 @@
           },
           "history_lines": {
             "type": "integer"
+          },
+          "fetch_ms": {
+            "type": "number"
+          },
+          "compute_ms": {
+            "type": "number"
           }
         }
       },

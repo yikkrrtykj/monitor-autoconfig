@@ -114,6 +114,7 @@ type GatewayResult struct {
 func ComputeGateways(ts []GatewayTarget, series []Series, fetchErr map[string]string, now time.Time) []GatewayResult {
 	out := make([]GatewayResult, 0, len(ts))
 	from := now.Add(-GatewayWindow)
+	idx := byTarget(series, "target_ip")
 	for _, t := range ts {
 		r := GatewayResult{GatewayTarget: t, State: "unknown", WindowSeconds: int(GatewayWindow / time.Second), Source: "blackbox_icmp:" + t.Job}
 		if e := fetchErr[t.Job]; e != "" {
@@ -121,10 +122,11 @@ func ComputeGateways(ts []GatewayTarget, series []Series, fetchErr map[string]st
 			out = append(out, r)
 			continue
 		}
+		mine := idx[t.Job+"|"+t.Address]
 		base := map[string]string{"job": t.Job, "target_ip": t.Address}
-		succ := pick(series, with(base, "__name__", "probe_success"))
-		upS := pick(series, with(base, "__name__", "up"))
-		rtt := pick(series, with(with(base, "__name__", "probe_icmp_duration_seconds"), "phase", "rtt"))
+		succ := pick(mine, with(base, "__name__", "probe_success"))
+		upS := pick(mine, with(base, "__name__", "up"))
+		rtt := pick(mine, with(with(base, "__name__", "probe_icmp_duration_seconds"), "phase", "rtt"))
 		if len(succ) > 1 || len(upS) > 1 || len(rtt) > 1 {
 			r.Reason = "duplicate_series"
 			out = append(out, r)
