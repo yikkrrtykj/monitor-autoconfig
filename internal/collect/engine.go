@@ -17,6 +17,7 @@ import (
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect/sched"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/intake"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/snmp"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 )
@@ -58,6 +59,15 @@ type Deps struct {
 	// any refused refresh and the end of this interval submit the full
 	// observation. Default 15m (unchanged from B1).
 	UnchangedRefresh time.Duration
+	// WAN receives the WAN discovery evidence of targets with the wan
+	// capability (B2-1); nil disables it.
+	WAN WANSink
+}
+
+// WANSink is the infra runtime's discovery intake.
+type WANSink interface {
+	WantsWAN(ws, target string) bool
+	SubmitWAN(ws string, rep infra.WANReport) bool
 }
 
 // Engine runs the collection plan.
@@ -358,6 +368,7 @@ func (e *Engine) runInventory(ctx context.Context, info sched.RunInfo, ws string
 	defer end()
 	address := t.Address.String()
 	e.seedEpoch(sub, ws, address)
+	e.publishWAN(sub, ws, address, caps, r)
 	conv := snmp.Convert(ws, CollectorID, snmp.TargetMeta{Address: address, Kind: t.Kind, Role: t.Role}, r, e.d.Epochs)
 	for k, n := range conv.Gaps {
 		e.count(e.gaps, k, int64(n))
@@ -582,6 +593,43 @@ func (e *Engine) runFDB(ctx context.Context, info sched.RunInfo, ws string, t Ta
 		e.count(e.gaps, "fdb_truncated", 1)
 	}
 	return out
+}
+
+// publishWAN hands the run's WAN evidence to the infra runtime inside the
+// commit window, only for an active Workspace. Ports are attached only for
+// a confirmed attribution (B1-R02); otherwise the lines carry no device or
+// port. A run without complete IF-MIB and WAN tables is reported as
+// incomplete: the last complete discovery stays in force.
+func (e *Engine) publishWAN(ctx context.Context, ws, address string, caps map[string]bool, r snmp.Report) {
+	if e.d.WAN == nil || !caps[snmp.CapWAN] || !e.d.WAN.WantsWAN(ws, address) {
+		return
+	}
+	if !e.workspaceActive(ctx, ws) {
+		e.count(e.counters, "wan_refused_inactive", 1)
+		return
+	}
+	rep := infra.WANReport{Target: address, At: r.Finished, Interfaces: r.Interfaces}
+	switch {
+	case r.WAN == nil:
+		rep.Error = "wan_not_collected"
+	case !r.Sections[snmp.CapIfMIB].Usable():
+		rep.Error = "ifmib_incomplete"
+	case !r.WAN.Complete():
+		rep.Error = "wan_tables_incomplete"
+	default:
+		rep.Complete, rep.Evidence = true, *r.WAN
+	}
+	attr, err := e.attribute(ctx, ws, address, r)
+	if err != nil {
+		e.count(e.counters, "wan_attribution_errors", 1)
+	} else if attr.Confirmed {
+		rep.DeviceID, rep.Ports = attr.DeviceID, attr.Ports
+	}
+	if e.d.WAN.SubmitWAN(ws, rep) {
+		e.count(e.counters, "wan_reports", 1)
+	} else {
+		e.count(e.counters, "wan_reports_dropped", 1)
+	}
 }
 
 // attribute decides whether an FDB read continues the device the database
