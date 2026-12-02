@@ -164,6 +164,12 @@ var Templates = map[string]Template{
 			{Name: "out", Metric: "ifHCOutOctets", Format: "rate(ifHCOutOctets{%s}[%ds]) * 8", Unit: "bits_per_second", Source: "ifHCOutOctets"},
 			{Name: "in_raw", Metric: "ifHCInOctets", Format: "ifHCInOctets{%s}", Unit: "octets_counter_raw", Source: "ifHCInOctets"},
 			{Name: "out_raw", Metric: "ifHCOutOctets", Format: "ifHCOutOctets{%s}", Unit: "octets_counter_raw", Source: "ifHCOutOctets"},
+			// The raw values' own sample times (B1-R01): an instant selector
+			// repeats the newest sample for up to the lookback, so the
+			// evaluation instant is not the collection time. CounterSamples
+			// pairs each raw value with its sample time and drops repeats.
+			{Name: "in_raw_at", Metric: "ifHCInOctets", Format: "timestamp(ifHCInOctets{%s})", Unit: "unix_seconds_sample_time", Source: "ifHCInOctets"},
+			{Name: "out_raw_at", Metric: "ifHCOutOctets", Format: "timestamp(ifHCOutOctets{%s})", Unit: "unix_seconds_sample_time", Source: "ifHCOutOctets"},
 		}},
 	"firewall_interface_traffic": {Name: "firewall_interface_traffic", Description: "firewall interface throughput (bits/s) from V1 firewall-snmp (address in instance)",
 		Scope: ScopePort, Action: auth.ActionMetricsRead, FixedLabels: map[string]string{"job": "firewall-snmp"}, TargetLabel: "instance",
@@ -229,7 +235,7 @@ func selector(t Template, labels LabelContract, seg Segment) string {
 // promQL renders expression e of t for one segment.
 func promQL(t Template, e Expression, labels LabelContract, seg Segment) string {
 	sel := selector(t, labels, seg)
-	if strings.Count(e.Format, "%") == 2 {
+	if usesRange(e) {
 		return fmt.Sprintf(e.Format, sel, int(t.Window/time.Second))
 	}
 	return fmt.Sprintf(e.Format, sel)
@@ -244,6 +250,11 @@ func validateTemplates() error {
 		for _, e := range t.Expressions {
 			if !AllowedMetrics[e.Metric] || !metricName.MatchString(e.Metric) || !strings.Contains(e.Format, e.Metric+"{%s}") || !AllowedMetrics[e.Source] {
 				return fmt.Errorf("template %s uses a metric outside the allowlist or without the selector", name)
+			}
+			// A range expression needs the template window; an expression
+			// with any other format verb is not a known shape.
+			if pct := strings.Count(e.Format, "%"); (usesRange(e) && (pct != 2 || t.Window <= 0 || t.Recorded)) || (!usesRange(e) && pct != 1) {
+				return fmt.Errorf("template %s expression %s has an unsupported shape", name, e.Name)
 			}
 			if strings.HasPrefix(e.Metric, "probe_") && (t.Probe != "icmp" || !v1ICMPJobs[t.FixedLabels["job"]]) {
 				return fmt.Errorf("template %s reads probe results without a fixed ICMP job", name)
@@ -264,22 +275,41 @@ func validateTemplates() error {
 // Horizon is how far before an evaluation instant t the source samples of
 // a returned point can lie (B0-R01). A point at t is attributable to a
 // binding that started at B only if t-Horizon >= B (Prometheus windows and
-// lookback are left-open):
-//   - range-vector rate: the rate window W;
-//   - instant selector on a raw series: the lookback delta (the newest
-//     sample within it is returned, possibly the previous holder's);
+// lookback are left-open). A template's horizon is the largest of its
+// expressions' horizons (B1-R01): every series of one template is
+// attributed, refused and cached with the same window, so a template that
+// mixes a range rate with raw instant selectors draws on the longer one.
+func (t Template) Horizon(lookback time.Duration) time.Duration {
+	var h time.Duration
+	for _, e := range t.Expressions {
+		if eh := t.exprHorizon(e, lookback); eh > h {
+			h = eh
+		}
+	}
+	return h
+}
+
+// exprHorizon is the source window of one expression:
+//   - range-vector function over a raw series: the range window W;
+//   - instant selector on a raw series (a gauge or a raw counter): the
+//     lookback delta (the newest sample within it is returned, possibly
+//     the previous holder's);
 //   - recorded series: lookback plus the rule window: the returned sample
 //     was evaluated by the rule at some T in (t-lookback, t] from samples in
 //     (T-W, T], whatever the rule's evaluation schedule.
-func (t Template) Horizon(lookback time.Duration) time.Duration {
+func (t Template) exprHorizon(e Expression, lookback time.Duration) time.Duration {
 	switch {
 	case t.Recorded:
 		return lookback + t.Window
-	case t.Window > 0:
+	case usesRange(e):
 		return t.Window
 	}
 	return lookback
 }
+
+// usesRange reports whether the expression is a range-vector function of
+// its selector (the selector is followed by the [%ds] window).
+func usesRange(e Expression) bool { return strings.Contains(e.Format, "{%s}[%ds]") }
 
 // freshnessQuery returns the PromQL giving the timestamp of the newest raw
 // sample (or recorded evaluation) of metric for one segment.

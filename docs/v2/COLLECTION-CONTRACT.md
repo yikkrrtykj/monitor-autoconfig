@@ -42,7 +42,9 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 - 指标允许名单固定在代码中；选择器只用精确匹配，标签名来自合同（`prometheus_target_label`，默认 `instance`；`prometheus_ifindex_label`，默认 `ifIndex`；模板固定标签，如 `job="snmp"`），值来自已校验的地址与 ifIndex，并按 PromQL 字符串规则转义。
 - 绑定：按查询时间范围读取该设备管理地址与该端口 ifIndex 的有效窗，形成若干段，每段单独查询。每段记录真实绑定起点 `binding_from`（不随查询范围裁剪），据此判定数据归属（B0-R01）：
   - 一个求值时刻 t 的点只有在其全部源样本都属于本绑定时才返回，即 t − horizon ≥ binding_from（Prometheus 窗口与 lookback 都是左开区间）；
-  - horizon 的取值：原始 rate 为 rate 窗口；原始瞬时选择器（gauge）为 lookback；Recording Rule 为 lookback 加规则窗口，无论规则在何时求值都成立；
+  - horizon 的取值：原始 rate 为 rate 窗口；原始瞬时选择器（gauge 或原始计数器）为 lookback；Recording Rule 为 lookback 加规则窗口，无论规则在何时求值都成立；
+  - 一个模板含多条表达式时，模板 horizon 取各表达式 horizon 的最大值（B1-R01）：归属起点、其他持有者拒绝、绑定读取范围与缓存键对同一模板的所有序列一致，混合 rate 与原始选择器的模板按较长的 lookback 判定；
+  - Prometheus 2.x 的窗口左闭（[t − W, t]），3.x 左开；持有窗口为 [valid_from, valid_to)，重叠判定对两种语义都保守，两版本最多在同一持有者内部多返回一个边界时刻；
   - lookback 取 `prometheus_lookback_delta`（默认 5 分钟），并随每个请求以 `lookback_delta` 参数发给 Prometheus（B0-R09）：Prometheus 实际使用的 lookback 就是归属规则假定的值，与其 `--query.lookback-delta` 配置无关，不依赖手工同步。已在 Prometheus 3.5.0 上验证该参数生效；
   - 已结束的窗口为左闭右开，结束时刻属于下一持有者；
   - 查询范围按步长向内对齐，从不扩大；查询时间按毫秒精度传给 Prometheus，返回的点再按同一区间复核；
@@ -101,11 +103,11 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 | --- | --- | --- | --- |
 | `icmp_core` / `icmp_dist` / `icmp_fw` / `icmp_fw_unit` / `icmp_srv` | `infra-{core,dist,fw,fw-unit,srv}-ping` | `target_ip` | `probe_success`（ICMP 回复）、`probe_duration_seconds`、`up`（Exporter 抓取） |
 | `switch_uptime_raw` | `infra-switch-snmp` | `target_ip` | 原始 `sysUpTime` |
-| `switch_port_traffic` | `infra-switch-ifmib` | `target_ip` + `ifIndex` | 2 m rate ×8 与原始计数器 |
+| `switch_port_traffic` | `infra-switch-ifmib` | `target_ip` + `ifIndex` | 2 m rate ×8、原始计数器及其源样本时刻（`timestamp()`）；horizon 为 lookback |
 | `firewall_interface_traffic` | `firewall-snmp` | `instance` + `ifIndex` | 1 m rate ×8 |
 
 ICMP 模板只能绑定 Blackbox 模块为 icmp 的固定 job（静态校验），因此应用探测（http_2xx 等）失败永远不会读成 ICMP 丢包。Exporter 抓取失败时探测样本缺失，结果为 Unknown（no_data），从不补 0；`up=0` 说明原因。
 
-**计数器语义**（`internal/ingest/counter`）：正常、32 位回绕（同一纪元且速率在上限内）、64 位下降即 reset（Counter64 不可能在轮询间回绕）、纪元不同即重启、间隔超过上限即 gap、其余下降为无法判断；只有正常与回绕给出增量。原始值与其采样时刻保留，速率按原始采样时刻计算，不用查询求值时刻；Prometheus 以 float64 存储，超过 2^53 的计数器值视为失真。
+**计数器语义**（`internal/ingest/counter`）：正常、32 位回绕（同一纪元且速率在上限内）、64 位下降即 reset（Counter64 不可能在轮询间回绕）、纪元不同即重启、间隔超过上限即 gap、其余下降为无法判断；只有正常与回绕给出增量。原始值与其采样时刻保留，速率按原始采样时刻计算，不用查询求值时刻；`prom.CounterSamples` 按 `timestamp()` 序列把原始值配对到源样本时刻，并去掉 lookback 重复的同一样本（否则缺样期间会伪造零增量）；Prometheus 以 float64 存储，超过 2^53 的计数器值视为失真。
 
 **自监控**：`GET /api/v2/system/collection`（`audit.read`；关闭时返回 `{"enabled":false}`）给出调度快照（队列、在途、峰值、按来源/类别的状态、错误类别、请求数、字节数、耗时与延迟直方图）、证据缺口、纪元判定、接入质量与处置、FDB 缓存统计；`GET /api/v2/workspaces/{ws}/collection/targets` 给出该 Workspace 每个任务的状态。统计只按固定的来源、类别、状态与错误类别聚合（错误类别至多 32 种），从不以目标地址或设备 ID 作标签；没有数据的任务显示为从未运行，不推断为健康。统计在内存中，不写 SQLite。

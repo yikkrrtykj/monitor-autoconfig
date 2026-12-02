@@ -96,6 +96,8 @@ jobs:
           go test -mod=readonly -c -o "$RUNNER_TEMP/prom.test" ./internal/ingest/prom
           tools/v2/prometheus_isolated.sh "$RUNNER_TEMP/prometheus-${PROM_VERSION}.linux-amd64" "$RUNNER_TEMP/prom.test" | tee "$RUNNER_TEMP/prom.log"
           grep -qx -- '--- PASS: TestRealPrometheus ([0-9.]*s)' "$RUNNER_TEMP/prom.log"
+          grep -qx -- '--- PASS: TestRealPrometheusMixedTemplate ([0-9.]*s)' "$RUNNER_TEMP/prom.log"
+          grep -q 'B1-R01 isolation violations: 0' "$RUNNER_TEMP/prom.log"
       - name: Download pinned Blackbox Exporter (checksum verified)
         if: matrix.version == '2.53.1'
         env:

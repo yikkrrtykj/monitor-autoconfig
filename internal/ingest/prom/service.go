@@ -20,7 +20,7 @@ import (
 
 // ContractVersion is part of every cache key: changing templates, labels
 // or result semantics invalidates earlier entries.
-const ContractVersion = "b0.2"
+const ContractVersion = "b1.r1"
 
 // Authorizer is what the service needs from auth (B0-5, B0-R03).
 type Authorizer interface {

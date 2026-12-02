@@ -42,4 +42,4 @@ stop
 mv "$work"/rules/* "$work/data/"
 start
 cd "$root/internal/ingest/prom"
-MONITOR_V2_PROMETHEUS_URL="$url" "$testbin" -test.v -test.run '^TestRealPrometheus$' -test.timeout=120s
+MONITOR_V2_PROMETHEUS_URL="$url" "$testbin" -test.v -test.run '^TestRealPrometheus(MixedTemplate)?$' -test.timeout=120s

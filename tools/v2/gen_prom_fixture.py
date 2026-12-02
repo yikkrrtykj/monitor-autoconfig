@@ -12,7 +12,12 @@ Deterministic, no inputs. Reserved addresses only. Scenarios:
     another instance, and an instance scraped by two SNMP jobs (ambiguous);
   - gauge lookback (B0-R01): up{instance="192.0.2.88"} is 0 for the earlier
     holder until 09:59 and 1 for the later holder only from 10:03, so an
-    instant selector at 10:00-10:02 would return the earlier holder's value.
+    instant selector at 10:00-10:02 would return the earlier holder's value;
+  - B1-R01 mixed template (V1 infra-switch-ifmib, address in target_ip):
+    192.0.2.84 ifIndex 7 is the earlier holder's until 09:59 (counter near
+    9e9), the later holder's from 10:03 (no sample 10:00-10:02), which
+    reboots at 11:00 (counter and sysUpTime restart) and misses polls
+    11:20-11:29.
 """
 import datetime
 
@@ -55,6 +60,19 @@ for job in ("snmp", "snmp_dup"):
 
 series("up", {"instance": "192.0.2.88", "job": "snmp"},
        [(t, 0) for t in range(T0, REUSE, STEP)] + [(t, 1) for t in range(REUSE + 180, END, STEP)])
+
+# B1-R01: V1 job names and label positions (prometheus-gen-config.sh).
+sw = {"target_ip": "192.0.2.84", "ifIndex": "7", "job": "infra-switch-ifmib", "instance": "sw-84"}
+reboot, gap = T0 + 3 * 3600, (T0 + 3 * 3600 + 1200, T0 + 3 * 3600 + 1800)
+def rebooting(rate, start, stop, base):
+    first = [p for p in counter(rate, start, reboot, base=base)]
+    return first + counter(rate, reboot, stop, gap=gap)
+series("ifHCInOctets", sw, counter(1000, T0, REUSE, base=9_000_000_000) + rebooting(2000, REUSE + 180, END, 0))
+series("ifHCOutOctets", sw, counter(250, T0, REUSE, base=8_000_000_000) + rebooting(500, REUSE + 180, END, 0))
+up = {"target_ip": "192.0.2.84", "job": "infra-switch-snmp", "instance": "sw-84"}
+series("sysUpTime", up, [(t, (t - T0) * 100 + 5_000_000) for t in range(T0, REUSE, STEP)]
+       + [(t, (t - REUSE) * 100) for t in range(REUSE + 180, reboot, STEP)]
+       + [(t, (t - reboot) * 100) for t in range(reboot, END, STEP) if not gap[0] <= t < gap[1]])
 
 out = []
 for name in sorted({n for n, _ in lines}):
