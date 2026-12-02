@@ -112,5 +112,12 @@ func TestRealPrometheusInfra(t *testing.T) {
 		check(l.MetricTarget != "198.51.100.1", "workspace B line in A")
 		check(l.In.BPS == nil || *l.In.BPS < 900e6, "workspace B traffic in A: %s", l.ID)
 	}
+	red, _ := rt.Get("ws-a", false)
+	check(red.AddressesRedacted && !strings.Contains(string(red.Body), "192.0.2.") && !strings.Contains(string(red.Body), "100.64.1.1"), "redacted view leaks an address")
+	if out := os.Getenv("MONITOR_V2_B2_SAMPLE_OUT"); out != "" {
+		if err := os.WriteFile(out, red.Body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	t.Logf("B2 real Prometheus: requests ws-a=%d ws-b=%d build_ms=%.1f", a.Requests, vb.Snapshot.Requests, a.BuildMillis)
 }
