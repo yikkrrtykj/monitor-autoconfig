@@ -375,16 +375,20 @@ func TestParseFile(t *testing.T) {
 func TestUnchangedObservationsAreNotRewritten(t *testing.T) {
 	r := setup(t)
 	r.engine.d.UnchangedRefresh = time.Hour
-	if err := r.engine.Apply(context.Background(), r.plan(100*time.Millisecond)); err != nil {
+	if err := r.engine.Apply(context.Background(), r.plan(300*time.Millisecond)); err != nil {
 		t.Fatal(err)
 	}
+	// A run that misses its deadline on a slow machine (race detector) is
+	// partial, and a quality change is a real change: it and the next
+	// complete run are submitted. Only those may add rows.
+	partials := func() int { return int(r.engine.Status().Qualities[intake.QualityPartial]) }
 	obsRows := func() int {
 		return count(t, r.store, `SELECT count(*) FROM device_observations WHERE workspace_id='ws-a'`)
 	}
 	waitFor(t, "first observations", func() bool { return obsRows() == 2 })
 	waitFor(t, "suppressed polls", func() bool { return r.engine.Status().Counters["intake_unchanged_suppressed"] >= 6 })
-	if n := obsRows(); n != 2 {
-		t.Fatalf("unchanged observations rewritten: %d rows", n)
+	if n, p := obsRows(), partials(); n > 2+2*p {
+		t.Fatalf("unchanged observations rewritten: %d rows (%d partial submissions)", n, p)
 	}
 	table := loadFixture(t, "synthetic-cisco-access.snmprec")
 	table["1.3.6.1.2.1.1.5.0"] = snmptest.Value{Type: gosnmp.OctetString, Value: []byte("synthetic-access-renamed")}
@@ -394,14 +398,16 @@ func TestUnchangedObservationsAreNotRewritten(t *testing.T) {
 	})
 	// Refresh: with a short interval unchanged observations are accepted
 	// again, at most once per interval per target.
-	before := obsRows()
+	before, beforePartial := obsRows(), partials()
 	r.engine.mu.Lock()
-	r.engine.d.UnchangedRefresh = 300 * time.Millisecond
+	r.engine.d.UnchangedRefresh = 600 * time.Millisecond
 	r.engine.mu.Unlock()
-	time.Sleep(1300 * time.Millisecond)
-	got := obsRows() - before
-	if got < 2 || got > 2*6 {
-		t.Fatalf("refresh wrote %d observations in 1.3s for 2 targets (interval 300ms)", got)
+	time.Sleep(2500 * time.Millisecond)
+	got, extra := obsRows()-before, partials()-beforePartial
+	// 2.5 s at a 300 ms period: ~8 polls per target, at most one accepted
+	// per 600 ms interval (~4), plus quality changes.
+	if got < 2 || got > 2*6+2*extra {
+		t.Fatalf("refresh wrote %d observations in 2.5s for 2 targets (interval 600ms, %d partial)", got, extra)
 	}
 }
 
