@@ -125,7 +125,11 @@ type Report struct {
 	LocalChassis LLDPChassis        `json:"local_chassis"`
 	CDP          []CDPNeighbor      `json:"cdp,omitempty"`
 	FDB          []FDBEntry         `json:"fdb,omitempty"`
-	Usage        Usage              `json:"usage"`
+	// FDBStatusMissing and FDBNotLearned count forwarding rows left out
+	// because their status is absent/unreadable or not learned(3).
+	FDBStatusMissing int   `json:"fdb_status_missing,omitempty"`
+	FDBNotLearned    int   `json:"fdb_not_learned,omitempty"`
+	Usage            Usage `json:"usage"`
 	// Error is the category of the failure that ended the run early.
 	Error string `json:"error,omitempty"`
 }
@@ -641,7 +645,15 @@ func (c Collector) fdb(ctx context.Context, s *Session, r *Report) {
 			bad++
 			continue
 		}
-		if oks && status != 3 { // only learned entries
+		// Only an entry whose status column says learned(3) is a learned
+		// MAC (B1-R02); a missing, unreadable or other status (other,
+		// invalid, self, mgmt) is never taken for one.
+		if !oks {
+			r.FDBStatusMissing++
+			continue
+		}
+		if status != 3 {
+			r.FDBNotLearned++
 			continue
 		}
 		ifIndex, mapped := bridge[bp]

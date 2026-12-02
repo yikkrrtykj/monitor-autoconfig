@@ -2,7 +2,11 @@ package collect
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -47,9 +51,11 @@ type Deps struct {
 	// SubmitTimeout bounds the intake write after the network work.
 	SubmitTimeout time.Duration
 	// UnchangedRefresh is how long an observation whose content (all but
-	// observed_at) and quality are unchanged is not resubmitted (B1-7: no
-	// SQLite write amplification). Any change (boot epoch, interfaces,
-	// identity, components, quality) is submitted at once. Default 15m.
+	// observed_at) and quality are unchanged is recorded through the
+	// low-write refresh path instead of a full intake observation (B1-R03).
+	// Any change (boot epoch, interfaces, identity, components, quality),
+	// any refused refresh and the end of this interval submit the full
+	// observation. Default 1h.
 	UnchangedRefresh time.Duration
 }
 
@@ -57,22 +63,45 @@ type Deps struct {
 type Engine struct {
 	d Deps
 
+	// credKey keys the credential digest in task versions: a rotated
+	// community under the same name changes the version, while the digest
+	// (never logged or served) cannot be checked offline without the key,
+	// which never leaves the process.
+	credKey []byte
+
 	mu           sync.Mutex
 	active       map[string]Workspace // applied Workspaces
-	devices      map[string]string    // ws|address -> device ID from the last accepted observation
-	submitted    map[string]obsMemo   // ws|address -> last submitted observation content
-	linkMemo     map[string]linkMemo  // ws|device|local port -> last submitted neighbour
-	counters     map[string]int64     // fixed counter names
-	gaps         map[string]int64     // evidence gaps by fixed reason
-	verdicts     map[string]int64     // boot epoch verdicts
-	qualities    map[string]int64     // intake qualities submitted
+	plan         PlanStatus
+	submitted    map[string]obsMemo  // ws|address -> last full observation
+	linkMemo     map[string]linkMemo // ws|device|local port -> last submitted neighbour
+	counters     map[string]int64    // fixed counter names
+	gaps         map[string]int64    // evidence gaps by fixed reason
+	verdicts     map[string]int64    // boot epoch verdicts
+	qualities    map[string]int64    // intake qualities submitted
 	dispositions map[string]int64
+	staleReasons map[string]int64 // refused refreshes by fixed reason
 }
 
+// obsMemo is the last full observation of a target: its content
+// fingerprint, the device and observation row it produced, and when.
+// device is empty for an isolated observation (never refreshed: it
+// confirms nothing).
 type obsMemo struct {
 	fingerprint string
 	sent        time.Time
 	device      string
+	seq         int64
+}
+
+// PlanStatus reports the applied collection plan (B1-R04). A rejected or
+// failed plan never applies in part: the previous plan stays in force and
+// State says so.
+type PlanStatus struct {
+	Generation  int64  `json:"generation"`
+	AppliedAt   string `json:"applied_at,omitempty"`
+	State       string `json:"state"` // none, applied, previous_kept
+	LastError   string `json:"last_error,omitempty"`
+	LastErrorAt string `json:"last_error_at,omitempty"`
 }
 
 type linkMemo struct {
@@ -89,11 +118,15 @@ func NewEngine(d Deps) *Engine {
 		d.SubmitTimeout = 10 * time.Second
 	}
 	if d.UnchangedRefresh <= 0 {
-		d.UnchangedRefresh = 15 * time.Minute
+		d.UnchangedRefresh = time.Hour
 	}
-	return &Engine{d: d, active: map[string]Workspace{}, devices: map[string]string{}, submitted: map[string]obsMemo{}, linkMemo: map[string]linkMemo{},
-		counters: map[string]int64{}, gaps: map[string]int64{}, verdicts: map[string]int64{}, qualities: map[string]int64{},
-		dispositions: map[string]int64{}}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		panic(err) // crypto/rand failure is unrecoverable
+	}
+	return &Engine{d: d, credKey: key, active: map[string]Workspace{}, plan: PlanStatus{State: "none"}, submitted: map[string]obsMemo{},
+		linkMemo: map[string]linkMemo{}, counters: map[string]int64{}, gaps: map[string]int64{}, verdicts: map[string]int64{},
+		qualities: map[string]int64{}, dispositions: map[string]int64{}}
 }
 
 func (e *Engine) count(m map[string]int64, k string, n int64) {
@@ -102,84 +135,95 @@ func (e *Engine) count(m map[string]int64, k string, n int64) {
 	e.mu.Unlock()
 }
 
-// Apply installs a plan: Workspaces that are not active (or no longer in
-// the plan) lose their tasks and cached state; the others get their task
-// lists replaced (unchanged tasks keep their schedule).
+// Apply installs a plan atomically (B1-R04). Every Workspace's activity
+// is checked and every task list built first; then the scheduler swaps the
+// whole plan in one step (ReplaceAll), which returns only after no
+// occurrence of a removed or changed task is committing. Only then are the
+// removed targets' caches dropped: when Apply returns, nothing of the old
+// plan can publish again. Any error keeps the previous plan entirely and
+// is reported in Status (no part-old, part-new plan).
 func (e *Engine) Apply(ctx context.Context, plan Plan) error {
 	want := map[string]Workspace{}
+	tasks := map[string][]sched.Task{}
 	for _, w := range plan.Workspaces {
 		ok, err := e.d.Active(ctx, w.ID)
 		if err != nil {
-			return fmt.Errorf("workspace %s: %w", w.ID, err)
+			return e.planFailed(fmt.Errorf("workspace %s: activity check failed", w.ID))
 		}
 		if ok {
 			want[w.ID] = w
+			tasks[w.ID] = e.tasks(w)
 		}
+	}
+	if err := e.d.Scheduler.ReplaceAll(tasks); err != nil {
+		return e.planFailed(fmt.Errorf("plan rejected by the scheduler: %w", err))
 	}
 	e.mu.Lock()
-	var drop []string
-	for id := range e.active {
-		if _, ok := want[id]; !ok {
-			drop = append(drop, id)
-		}
-	}
-	e.mu.Unlock()
-	for _, id := range drop {
-		if err := e.d.Scheduler.RemoveWorkspace(id); err != nil {
-			return err
-		}
-		e.forgetWorkspace(id)
-	}
-	for id, w := range want {
-		if err := e.d.Scheduler.Replace(id, e.tasks(w)); err != nil {
-			return fmt.Errorf("workspace %s: %w", id, err)
-		}
-		e.mu.Lock()
-		if old, ok := e.active[id]; ok {
-			kept := map[netip.Addr]bool{}
-			for _, t := range w.Targets {
-				kept[t.Address] = true
-			}
+	var dropWS []string
+	for id, old := range e.active {
+		w, ok := want[id]
+		if !ok {
+			dropWS = append(dropWS, id)
 			for _, t := range old.Targets {
-				if !kept[t.Address] {
-					e.forgetTargetLocked(id, t.Address.String())
-				}
+				e.forgetTargetLocked(id, t.Address.String())
+			}
+			continue
+		}
+		kept := map[netip.Addr]bool{}
+		for _, t := range w.Targets {
+			kept[t.Address] = true
+		}
+		for _, t := range old.Targets {
+			if !kept[t.Address] {
+				e.forgetTargetLocked(id, t.Address.String())
 			}
 		}
-		e.active[id] = w
-		e.mu.Unlock()
+	}
+	e.active = want
+	e.plan.Generation++
+	e.plan.AppliedAt, e.plan.State = time.Now().UTC().Format(time.RFC3339Nano), "applied"
+	e.plan.LastError, e.plan.LastErrorAt = "", ""
+	e.mu.Unlock()
+	for _, id := range dropWS {
+		e.d.FDB.ForgetWorkspace(id)
 	}
 	return nil
 }
 
-func (e *Engine) forgetWorkspace(ws string) {
+// PlanRejected records a collection file that could not be read or parsed
+// (the previous plan stays in force). category is a fixed word.
+func (e *Engine) PlanRejected(category string) { _ = e.planFailed(errors.New(category)) }
+
+func (e *Engine) planFailed(err error) error {
 	e.mu.Lock()
-	if w, ok := e.active[ws]; ok {
-		for _, t := range w.Targets {
-			e.forgetTargetLocked(ws, t.Address.String())
-		}
+	if e.plan.Generation > 0 {
+		e.plan.State = "previous_kept"
 	}
-	delete(e.active, ws)
+	e.plan.LastError, e.plan.LastErrorAt = err.Error(), time.Now().UTC().Format(time.RFC3339Nano)
 	e.mu.Unlock()
-	e.d.FDB.ForgetWorkspace(ws)
+	return err
 }
 
 func (e *Engine) forgetTargetLocked(ws, address string) {
 	key := ws + "|" + address
-	delete(e.devices, key)
 	delete(e.submitted, key)
 	e.d.Epochs.Forget(key)
 	e.d.FDB.Forget(ws, address)
 }
 
-// version fingerprints the parts of a target that change a task.
-func version(t Target, class string) string {
+// version fingerprints the parts of a target that change a task,
+// including the credential content (keyed digest, B1-R04): a community
+// rotated under the same name replaces the task.
+func (e *Engine) version(t Target, class string) string {
 	caps := make([]string, 0, len(t.Capabilities))
 	for c := range t.Capabilities {
 		caps = append(caps, c)
 	}
 	sort.Strings(caps)
-	return fmt.Sprintf("%s|%d|%s|%s|%s|%v|%s|%s", class, t.Port, t.Kind, t.Role, t.CredentialName, caps, t.InventoryPeriod, t.FDBPeriod)
+	mac := hmac.New(sha256.New, e.credKey)
+	fmt.Fprintf(mac, "%s\x00%s", t.Credential.Version, t.Credential.Community)
+	return fmt.Sprintf("%s|%d|%s|%s|%s|%s|%v|%s|%s", class, t.Port, t.Kind, t.Role, t.CredentialName, hex.EncodeToString(mac.Sum(nil)),
+		caps, t.InventoryPeriod, t.FDBPeriod)
 }
 
 func timeoutFor(period time.Duration) time.Duration { return min(period/2, 2*time.Minute) }
@@ -195,12 +239,14 @@ func (e *Engine) tasks(w Workspace) []sched.Task {
 			}
 		}
 		out = append(out, sched.Task{Key: sched.Key{Workspace: w.ID, Source: SourceSNMP, Target: t.Address.String(), Class: ClassInventory},
-			Period: t.InventoryPeriod, Timeout: timeoutFor(t.InventoryPeriod), Version: version(t, ClassInventory),
-			Run: func(ctx context.Context, _ sched.RunInfo) sched.Outcome { return e.runInventory(ctx, w.ID, t, inv) }})
+			Period: t.InventoryPeriod, Timeout: timeoutFor(t.InventoryPeriod), Version: e.version(t, ClassInventory),
+			Run: func(ctx context.Context, info sched.RunInfo) sched.Outcome {
+				return e.runInventory(ctx, info, w.ID, t, inv)
+			}})
 		if t.Capabilities[snmp.CapFDB] {
 			out = append(out, sched.Task{Key: sched.Key{Workspace: w.ID, Source: SourceSNMP, Target: t.Address.String(), Class: ClassFDB},
-				Period: t.FDBPeriod, Timeout: timeoutFor(t.FDBPeriod), Version: version(t, ClassFDB),
-				Run: func(ctx context.Context, _ sched.RunInfo) sched.Outcome { return e.runFDB(ctx, w.ID, t) }})
+				Period: t.FDBPeriod, Timeout: timeoutFor(t.FDBPeriod), Version: e.version(t, ClassFDB),
+				Run: func(ctx context.Context, info sched.RunInfo) sched.Outcome { return e.runFDB(ctx, info, w.ID, t) }})
 		}
 	}
 	return out
@@ -243,15 +289,30 @@ func outcomeOf(r snmp.Report) sched.Outcome {
 	return out
 }
 
-// submitContext keeps the intake write bounded but independent of the
-// run's network deadline; a cancelled run (removed, replaced, shutdown)
-// never submits.
-func (e *Engine) submitContext(ctx context.Context) (context.Context, context.CancelFunc, bool) {
-	if ctx.Err() != nil && errors.Is(ctx.Err(), context.Canceled) {
+// commit opens the run's commit window (B1-R04) and returns a bounded
+// context for its writes, independent of the run's network deadline. ok
+// is false when the run was removed, replaced, shed or the scheduler is
+// stopping: the run publishes nothing. hook, when set (tests), runs at the
+// control points of a commit.
+func (e *Engine) commit(ctx context.Context, info sched.RunInfo) (context.Context, func(), bool) {
+	e.hook("before_commit")
+	if !info.BeginCommit() {
+		e.count(e.counters, "commits_refused", 1)
 		return nil, nil, false
 	}
 	c, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.d.SubmitTimeout)
-	return c, cancel, true
+	e.hook("commit_open")
+	return c, func() { cancel(); e.hook("before_end_commit"); info.EndCommit() }, true
+}
+
+// testHook is called at commit control points (deterministic concurrency
+// tests); nil in production.
+var testHook func(point string)
+
+func (e *Engine) hook(point string) {
+	if testHook != nil {
+		testHook(point)
+	}
 }
 
 func (e *Engine) seedEpoch(ctx context.Context, ws, address string) {
@@ -269,23 +330,24 @@ func (e *Engine) seedEpoch(ctx context.Context, ws, address string) {
 	}
 }
 
-func (e *Engine) runInventory(ctx context.Context, ws string, t Target, caps map[string]bool) sched.Outcome {
+func (e *Engine) runInventory(ctx context.Context, info sched.RunInfo, ws string, t Target, caps map[string]bool) sched.Outcome {
 	s, err := e.session(ctx, t)
 	if err != nil {
 		return sched.Outcome{Status: sched.StatusError, ErrorCategory: snmp.Category(err)}
 	}
 	r := snmp.Collector{MaxNeighbors: e.d.MaxNeighbors}.Collect(ctx, s, caps)
 	_ = s.Close()
+	e.hook("network_done")
 	out := outcomeOf(r)
 	if !r.SystemOK {
 		return out
 	}
-	sub, cancel, ok := e.submitContext(ctx)
+	sub, end, ok := e.commit(ctx, info)
 	if !ok {
-		out.Status = sched.StatusCanceled
+		out.Status, out.ErrorCategory = sched.StatusCanceled, "commit_refused"
 		return out
 	}
-	defer cancel()
+	defer end()
 	address := t.Address.String()
 	e.seedEpoch(sub, ws, address)
 	conv := snmp.Convert(ws, CollectorID, snmp.TargetMeta{Address: address, Kind: t.Kind, Role: t.Role}, r, e.d.Epochs)
@@ -300,16 +362,43 @@ func (e *Engine) runInventory(ctx context.Context, ws string, t Target, caps map
 	memo, seen := e.submitted[key]
 	refresh := e.d.UnchangedRefresh
 	e.mu.Unlock()
-	if seen && fp != "" && memo.fingerprint == fp && now.Sub(memo.sent) < refresh {
-		// Nothing changed since the last accepted submission: the scheduler
-		// status shows the run; SQLite is not written again.
-		e.count(e.counters, "intake_unchanged_suppressed", 1)
-		if memo.device != "" {
-			e.submitNeighbors(sub, ws, memo.device, t, r)
+	unchanged := seen && fp != "" && memo.fingerprint == fp && now.Sub(memo.sent) < refresh
+	switch {
+	case unchanged && memo.device != "":
+		// B1-R03: same content as the last full observation: the low-write
+		// path re-verifies identity, address and base in one transaction
+		// and moves only the last-success time.
+		e.hook("before_refresh")
+		rr, err := e.d.Inventory.RefreshObservation(sub, ws, inventory.RefreshRequest{Source: snmp.ObservationSource, Address: address,
+			DeviceID: memo.device, BaseSeq: memo.seq, ContentFingerprint: fp, BootEpoch: conv.Epoch, Quality: conv.Envelope.Quality,
+			ObservedAt: conv.Envelope.Observation.ObservedAt})
+		if err != nil {
+			e.count(e.counters, "refresh_errors", 1)
+			out.Status, out.ErrorCategory = sched.StatusError, "intake"
+			return out
 		}
+		switch rr.Status {
+		case inventory.RefreshApplied:
+			e.count(e.counters, "observations_refreshed", 1)
+			e.submitNeighbors(sub, ws, memo.device, t, r)
+			return out
+		case inventory.RefreshLate:
+			e.count(e.counters, "refresh_late", 1)
+			return out
+		}
+		e.count(e.refreshStale(), rr.Reason, 1)
+		e.mu.Lock()
+		delete(e.submitted, key)
+		e.mu.Unlock()
+	case unchanged:
+		// An isolated observation confirms nothing; it is resubmitted
+		// (review evidence refreshed) once per refresh interval only.
+		e.count(e.counters, "intake_unchanged_suppressed", 1)
 		return out
 	}
+	e.hook("before_submit")
 	res, err := e.d.Intake.Submit(sub, conv.Envelope)
+	e.hook("after_submit")
 	if err != nil {
 		e.count(e.counters, "intake_errors", 1)
 		out.Status, out.ErrorCategory = sched.StatusError, "intake"
@@ -318,35 +407,41 @@ func (e *Engine) runInventory(ctx context.Context, ws string, t Target, caps map
 	e.count(e.qualities, conv.Envelope.Quality, 1)
 	e.count(e.dispositions, res.Ingest.Disposition, 1)
 	device := res.Ingest.Decision.DeviceID
-	if res.Ingest.Disposition != inventory.DispositionLate {
-		e.mu.Lock()
-		e.submitted[key] = obsMemo{fingerprint: fp, sent: now, device: device}
-		e.mu.Unlock()
+	e.mu.Lock()
+	switch res.Ingest.Disposition {
+	case inventory.DispositionCreated, inventory.DispositionAttached, inventory.DispositionRefreshed:
+		e.submitted[key] = obsMemo{fingerprint: fp, sent: now, device: device, seq: res.Ingest.ObservationSeq}
+	case inventory.DispositionIsolated:
+		e.submitted[key] = obsMemo{fingerprint: fp, sent: now}
+	default:
+		// Late or duplicate: nothing to build on.
+		delete(e.submitted, key)
 	}
-	if device == "" {
-		// Review or rejected: the device is not resolved, so neither are
-		// its neighbours.
+	e.mu.Unlock()
+	if device == "" || res.Ingest.Disposition == inventory.DispositionLate || res.Ingest.Disposition == inventory.DispositionIsolated {
+		// Review, rejected or late: the device's current state is not this
+		// observation, so neither are its neighbours.
 		e.count(e.gaps, "device_unresolved", 1)
 		return out
 	}
-	e.mu.Lock()
-	e.devices[ws+"|"+address] = device
-	e.mu.Unlock()
 	e.submitNeighbors(sub, ws, device, t, r)
 	return out
 }
 
+// refreshStale returns the counter map for refused refreshes (reasons are
+// the repository's fixed vocabulary).
+func (e *Engine) refreshStale() map[string]int64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.staleReasons == nil {
+		e.staleReasons = map[string]int64{}
+	}
+	return e.staleReasons
+}
+
 // contentFingerprint identifies an envelope's content without its
 // observation time; empty when it cannot be computed (always submit).
-func contentFingerprint(env intake.Envelope) string {
-	obs := env.Observation
-	obs.ObservedAt = time.Time{}
-	fp, _, err := intake.Fingerprint(obs)
-	if err != nil {
-		return ""
-	}
-	return env.Quality + "|" + fp
-}
+func contentFingerprint(env intake.Envelope) string { return intake.ContentFingerprint(env) }
 
 // submitNeighbors hands resolvable LLDP neighbours to the B0 link intake,
 // which resolves the remote end by verified chassis evidence only. A
@@ -370,7 +465,8 @@ func (e *Engine) submitNeighbors(ctx context.Context, ws, device string, t Targe
 			continue
 		}
 		res, err := e.d.Inventory.IngestLink(ctx, ws, inventory.LinkObservation{ObservedAt: r.Finished.UTC(), Source: n.Source,
-			LocalDeviceID: device, LocalPort: n.LocalPort, RemoteChassisID: n.RemoteChassisMAC, RemotePort: n.RemotePort, HoldTime: hold})
+			LocalDeviceID: device, LocalPort: n.LocalPort, RemoteChassisID: n.RemoteChassisMAC, RemotePort: n.RemotePort, HoldTime: hold,
+			RequireActive: true})
 		if err != nil {
 			e.count(e.counters, "link_errors", 1)
 			continue
@@ -396,34 +492,74 @@ func (e *Engine) submitNeighbors(ctx context.Context, ws, device string, t Targe
 	}
 }
 
-func (e *Engine) runFDB(ctx context.Context, ws string, t Target) sched.Outcome {
+func (e *Engine) runFDB(ctx context.Context, info sched.RunInfo, ws string, t Target) sched.Outcome {
 	s, err := e.session(ctx, t)
 	if err != nil {
 		return sched.Outcome{Status: sched.StatusError, ErrorCategory: snmp.Category(err)}
 	}
 	r := snmp.Collector{MaxFDBRows: e.d.MaxFDBRows}.Collect(ctx, s, map[string]bool{snmp.CapSystem: true, snmp.CapFDB: true})
 	_ = s.Close()
+	e.hook("network_done")
 	out := outcomeOf(r)
-	if !r.SystemOK || errors.Is(ctx.Err(), context.Canceled) {
+	if !r.SystemOK {
 		return out
 	}
 	sec := r.Sections[snmp.CapFDB]
 	if sec.Status == snmp.SectionUnsupported || sec.Status == snmp.SectionNotRequested {
 		return out
 	}
+	sub, end, ok := e.commit(ctx, info)
+	if !ok {
+		out.Status, out.ErrorCategory = sched.StatusCanceled, "commit_refused"
+		return out
+	}
+	defer end()
+	e.count(e.gaps, "fdb_status_missing", int64(r.FDBStatusMissing))
+	e.count(e.gaps, "fdb_not_learned", int64(r.FDBNotLearned))
 	address := t.Address.String()
-	e.mu.Lock()
-	device := e.devices[ws+"|"+address]
-	e.mu.Unlock()
-	// Only a fully read table may remove entries; anything less adds.
-	res := e.d.FDB.Update(ws, address, device, r.Finished, r.FDB, sec.Usable())
-	if res.Rejected {
+	attr, err := e.attribute(sub, ws, address, r)
+	if err != nil {
+		e.count(e.counters, "fdb_attribution_errors", 1)
+		out.Status, out.ErrorCategory = sched.StatusError, "attribution"
+		return out
+	}
+	if !attr.Confirmed {
+		e.count(e.gaps, "fdb_unconfirmed_attribution", 1)
+	}
+	e.hook("before_fdb_publish")
+	// Only a fully read table may remove entries; anything less adds, and
+	// only within one confirmed device and boot epoch.
+	res := e.d.FDB.Update(ws, address, attr, r.Finished, r.FDB, sec.Usable())
+	switch {
+	case res.Rejected:
 		e.count(e.counters, "fdb_devices_rejected", 1)
+	case res.Late:
+		e.count(e.counters, "fdb_late", 1)
 	}
 	if res.Truncated {
 		e.count(e.gaps, "fdb_truncated", 1)
 	}
 	return out
+}
+
+// attribute decides whether an FDB read continues the device the database
+// shows at the address (B1-R02): the holder must be a verified, not
+// retired device whose live observation is this source's observation of
+// this address, and the read must continue its boot epoch with the same
+// sysObjectID and sysName. Anything else is an unconfirmed, independent
+// observation: no device, no port.
+func (e *Engine) attribute(ctx context.Context, ws, address string, r snmp.Report) (snmp.FDBAttribution, error) {
+	a, err := e.d.Inventory.TargetAttribution(ctx, ws, snmp.ObservationSource, address)
+	if err != nil {
+		return snmp.FDBAttribution{}, err
+	}
+	confirmed := a.DeviceID != "" && a.IdentityState == "verified" && a.Lifecycle != "retired" && a.BootEpoch != "" &&
+		a.SysObjectID == r.System.SysObjectID && a.Hostname == r.System.SysName &&
+		snmp.SameBoot(a.BootEpoch, a.LastSuccess, r.Finished, r.System.UptimeTicks)
+	if !confirmed {
+		return snmp.FDBAttribution{}, nil
+	}
+	return snmp.FDBAttribution{DeviceID: a.DeviceID, Epoch: a.BootEpoch, Confirmed: true, Ports: a.Ports}, nil
 }
 
 // ExpireLinks expires links whose evidence ran out, for every applied
@@ -435,6 +571,7 @@ func (e *Engine) ExpireLinks(ctx context.Context, now time.Time) {
 		ids = append(ids, id)
 	}
 	e.mu.Unlock()
+	e.d.FDB.Expire(now)
 	for _, id := range ids {
 		if n, err := e.d.Inventory.ExpireLinks(ctx, id, now); err != nil {
 			e.count(e.counters, "link_expiry_errors", 1)
@@ -469,7 +606,10 @@ type Status struct {
 	EpochVerdict map[string]int64 `json:"boot_epoch_verdicts"`
 	Qualities    map[string]int64 `json:"intake_qualities"`
 	Dispositions map[string]int64 `json:"intake_dispositions"`
+	// RefreshStale counts refused low-write refreshes by reason (B1-R03).
+	RefreshStale map[string]int64 `json:"refresh_stale"`
 	FDB          snmp.FDBStats    `json:"fdb_cache"`
+	Plan         PlanStatus       `json:"plan"`
 }
 
 func copyMap(m map[string]int64) map[string]int64 {
@@ -486,7 +626,8 @@ func (e *Engine) Status() Status {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	st := Status{Enabled: true, Scheduler: snap, Counters: copyMap(e.counters), Gaps: copyMap(e.gaps),
-		EpochVerdict: copyMap(e.verdicts), Qualities: copyMap(e.qualities), Dispositions: copyMap(e.dispositions), FDB: e.d.FDB.Stats()}
+		EpochVerdict: copyMap(e.verdicts), Qualities: copyMap(e.qualities), Dispositions: copyMap(e.dispositions), FDB: e.d.FDB.Stats(),
+		RefreshStale: copyMap(e.staleReasons), Plan: e.plan}
 	for id, w := range e.active {
 		st.Workspaces = append(st.Workspaces, id)
 		st.Targets += len(w.Targets)

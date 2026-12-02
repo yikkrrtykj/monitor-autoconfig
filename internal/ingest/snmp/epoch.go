@@ -171,3 +171,22 @@ func maxTime(a, b time.Time) time.Time {
 	}
 	return b
 }
+
+// SameBoot reports whether a read at observedAt with sysUpTime ticks
+// continues the boot epoch epoch, last seen up at lastSeen (B1-R02), without
+// touching any tracker. Undetermined epochs ("-u") never prove continuity.
+func SameBoot(epoch string, lastSeen, observedAt time.Time, ticks uint32) bool {
+	if strings.HasSuffix(epoch, "-u") {
+		return false
+	}
+	b, ok := parseEpoch(epoch)
+	if !ok {
+		return false
+	}
+	boot := observedAt.Add(-time.Duration(ticks) * 10 * time.Millisecond)
+	switch classifyBoot(epochState{epoch: epoch, boot: b, lastSeen: lastSeen}, boot, observedAt) {
+	case EpochSame, EpochWrapped:
+		return true
+	}
+	return false
+}

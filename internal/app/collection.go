@@ -24,7 +24,7 @@ func (a *App) newCollection() (*collect.Engine, *sched.Scheduler, error) {
 	}
 	e := collect.NewEngine(collect.Deps{Scheduler: s, Intake: intake.New(a.Inventory, intake.DefaultPolicy(), nil), Inventory: a.Inventory,
 		Active: collect.StoreChecker(a.Store.Reader()), Limits: snmp.DefaultLimits(), MaxFDBRows: 50000, MaxNeighbors: 2000,
-		FDB: snmp.NewFDBCache(collect.MaxTargetsPerWorkspace, 50000, 15*time.Minute), Epochs: snmp.NewEpochTracker(4 * collect.MaxTargetsPerWorkspace)})
+		FDB: snmp.NewFDBCache(snmp.DefaultFDBLimits(), 15*time.Minute), Epochs: snmp.NewEpochTracker(4 * collect.MaxTargetsPerWorkspace)})
 	return e, s, nil
 }
 
@@ -34,12 +34,14 @@ func (a *App) applyCollectionFile(ctx context.Context) {
 	f, err := os.Open(a.Config.CollectionFile)
 	if err != nil {
 		a.Logger.Warn("collection file unreadable; keeping the current plan", "error", err.Error())
+		a.Collection.PlanRejected("collection file unreadable")
 		return
 	}
 	plan, err := collect.ParseFile(f, collect.OSEnv())
 	_ = f.Close()
 	if err != nil {
 		a.Logger.Warn("collection file rejected; keeping the current plan", "error", err.Error())
+		a.Collection.PlanRejected("collection file rejected")
 		return
 	}
 	if err := a.Collection.Apply(ctx, plan); err != nil {

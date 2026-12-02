@@ -3174,7 +3174,7 @@
       },
       "LiveObservation": {
         "type": "object",
-        "description": "Latest accepted observation of the device (device detail only). Separate from stable identity and stable ports: weak evidence updates only this view; continuity weak_consistent is not proof of physical continuity.",
+        "description": "Latest accepted observation of the device (device detail only). Separate from stable identity and stable ports: weak evidence updates only this view; continuity weak_consistent is not proof of physical continuity. B1-R03 keeps four times apart: observed_at is the latest fully persisted observation; last_success_at the latest successful collection (a full observation or a low-write refresh of unchanged content that re-verified identity, address and epoch); content_changed_at when the content last changed; identity_confirmed_at the latest observation that attached to or created the device with stable identity (absent if never confirmed). refresh_count counts refreshes since observed_at. Refreshes never move observed_at, content_changed_at or identity_confirmed_at, never roll back, and never upgrade an unconfirmed device.",
         "properties": {
           "observation_seq": {
             "type": "integer"
@@ -3227,6 +3227,23 @@
               ],
               "additionalProperties": false
             }
+          },
+          "last_success_at": {
+            "type": "string"
+          },
+          "content_changed_at": {
+            "type": "string"
+          },
+          "identity_confirmed_at": {
+            "type": "string"
+          },
+          "refresh_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "quality": {
+            "type": "string",
+            "description": "Intake quality of the base (fully persisted) observation."
           }
         },
         "required": [
@@ -3237,7 +3254,11 @@
           "boot_epoch",
           "continuity",
           "complete_interfaces",
-          "interfaces"
+          "interfaces",
+          "last_success_at",
+          "content_changed_at",
+          "refresh_count",
+          "quality"
         ],
         "additionalProperties": false
       },
@@ -4123,6 +4144,10 @@
                     "last_data_time": {
                       "type": "string",
                       "format": "date-time"
+                    },
+                    "commit_refused": {
+                      "type": "integer",
+                      "description": "Runs whose final commit was refused (target removed or replaced, shed, or shutdown) (B1-R04)."
                     }
                   }
                 }
@@ -4184,6 +4209,7 @@
           },
           "fdb_cache": {
             "type": "object",
+            "description": "Shared FDB cache (B1-R02). Entries carry their attribution: confirmed only while the read continues the device's verified identity, SNMP source, sysObjectID, sysName and boot epoch; otherwise unconfirmed (no device or port). Bounded per device, per Workspace and globally; truncation, rejection, late reads, attribution changes and expiry are counted.",
             "properties": {
               "devices": {
                 "type": "integer"
@@ -4193,6 +4219,106 @@
               },
               "truncated_devices": {
                 "type": "integer"
+              },
+              "unconfirmed_devices": {
+                "type": "integer"
+              },
+              "limits": {
+                "type": "object",
+                "properties": {
+                  "max_devices": {
+                    "type": "integer"
+                  },
+                  "max_entries_per_device": {
+                    "type": "integer"
+                  },
+                  "max_entries_per_workspace": {
+                    "type": "integer"
+                  },
+                  "max_entries": {
+                    "type": "integer"
+                  },
+                  "max_devices_per_workspace": {
+                    "type": "integer"
+                  }
+                }
+              },
+              "entries_per_workspace": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "integer"
+                }
+              },
+              "counters": {
+                "type": "object",
+                "properties": {
+                  "late": {
+                    "type": "integer"
+                  },
+                  "devices_rejected": {
+                    "type": "integer"
+                  },
+                  "entries_dropped_attribution_change": {
+                    "type": "integer"
+                  },
+                  "unconfirmed_reads": {
+                    "type": "integer"
+                  },
+                  "truncated_device_limit": {
+                    "type": "integer"
+                  },
+                  "truncated_workspace_limit": {
+                    "type": "integer"
+                  },
+                  "truncated_global_limit": {
+                    "type": "integer"
+                  },
+                  "entries_expired": {
+                    "type": "integer"
+                  },
+                  "devices_expired": {
+                    "type": "integer"
+                  },
+                  "peak_entries": {
+                    "type": "integer"
+                  },
+                  "lookup_max_lock_micros": {
+                    "type": "integer"
+                  }
+                }
+              }
+            }
+          },
+          "refresh_stale": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "description": "Low-write refreshes refused by reason (B1-R03); each falls back to a full submission."
+          },
+          "plan": {
+            "type": "object",
+            "description": "Collection configuration generation (B1-R04). previous_kept: the last reload failed and the previous plan stays whole; last_error is a category, never a credential or digest.",
+            "properties": {
+              "generation": {
+                "type": "integer"
+              },
+              "applied_at": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "applied",
+                  "previous_kept"
+                ]
+              },
+              "last_error": {
+                "type": "string"
+              },
+              "last_error_at": {
+                "type": "string"
               }
             }
           }

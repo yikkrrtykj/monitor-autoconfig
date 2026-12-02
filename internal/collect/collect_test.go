@@ -65,7 +65,7 @@ func newEngine(t *testing.T, store *storage.Store) (*Engine, *sched.Scheduler, *
 	inv := inventory.New(store)
 	lim := snmp.DefaultLimits()
 	lim.RequestTimeout = 200 * time.Millisecond
-	fdb := snmp.NewFDBCache(100, 10000, 15*time.Minute)
+	fdb := snmp.NewFDBCache(snmp.DefaultFDBLimits(), 15*time.Minute)
 	e := NewEngine(Deps{Scheduler: s, Intake: intake.New(inv, intake.DefaultPolicy(), nil), Inventory: inv,
 		Active: StoreChecker(store.Reader()), Limits: lim, MaxFDBRows: 10000, MaxNeighbors: 1000, FDB: fdb,
 		Epochs: snmp.NewEpochTracker(1000)})
@@ -368,27 +368,44 @@ func TestParseFile(t *testing.T) {
 	}
 }
 
-// B1-7: an unchanged observation is not written again within the refresh
-// interval; a change (here the hostname) is submitted at the next poll,
-// and the refresh interval bounds how long an unchanged device goes
-// without an accepted observation.
+// B1-7 / B1-R03: an unchanged observation is not written again within
+// the refresh interval; it is refreshed instead (last success advances,
+// the content-change time and the identity watermark do not). A change
+// (here the hostname) is submitted in full at the next poll, and the
+// refresh interval bounds how long an unchanged device goes without a
+// fully persisted observation.
 func TestUnchangedObservationsAreNotRewritten(t *testing.T) {
 	r := setup(t)
 	r.engine.d.UnchangedRefresh = time.Hour
 	if err := r.engine.Apply(context.Background(), r.plan(300*time.Millisecond)); err != nil {
 		t.Fatal(err)
 	}
-	// A run that misses its deadline on a slow machine (race detector) is
-	// partial, and a quality change is a real change: it and the next
-	// complete run are submitted. Only those may add rows.
 	partials := func() int { return int(r.engine.Status().Qualities[intake.QualityPartial]) }
 	obsRows := func() int {
 		return count(t, r.store, `SELECT count(*) FROM device_observations WHERE workspace_id='ws-a'`)
 	}
 	waitFor(t, "first observations", func() bool { return obsRows() == 2 })
-	waitFor(t, "suppressed polls", func() bool { return r.engine.Status().Counters["intake_unchanged_suppressed"] >= 6 })
+	var changed0, confirmed0 string
+	if err := r.store.Reader().QueryRow(`SELECT min(content_changed_at), min(identity_confirmed_at) FROM device_live_view WHERE workspace_id='ws-a'`).
+		Scan(&changed0, &confirmed0); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "refreshed polls", func() bool { return r.engine.Status().Counters["observations_refreshed"] >= 6 })
 	if n, p := obsRows(), partials(); n > 2+2*p {
 		t.Fatalf("unchanged observations rewritten: %d rows (%d partial submissions)", n, p)
+	}
+	if n := count(t, r.store, `SELECT count(*) FROM device_live_view WHERE workspace_id='ws-a' AND refresh_count > 0 AND last_success_at > observed_at`); n == 0 {
+		t.Fatal("refresh did not advance last_success_at")
+	}
+	if partials() == 0 {
+		var changed, confirmed string
+		if err := r.store.Reader().QueryRow(`SELECT min(content_changed_at), min(identity_confirmed_at) FROM device_live_view WHERE workspace_id='ws-a'`).
+			Scan(&changed, &confirmed); err != nil {
+			t.Fatal(err)
+		}
+		if changed != changed0 || confirmed != confirmed0 {
+			t.Fatalf("refresh moved content/identity times: %s/%s -> %s/%s", changed0, confirmed0, changed, confirmed)
+		}
 	}
 	table := loadFixture(t, "synthetic-cisco-access.snmprec")
 	table["1.3.6.1.2.1.1.5.0"] = snmptest.Value{Type: gosnmp.OctetString, Value: []byte("synthetic-access-renamed")}
@@ -396,16 +413,14 @@ func TestUnchangedObservationsAreNotRewritten(t *testing.T) {
 	waitFor(t, "changed observation submitted", func() bool {
 		return count(t, r.store, `SELECT count(*) FROM device_observations WHERE workspace_id='ws-a' AND json_extract(evidence, '$.hostname')='synthetic-access-renamed'`) == 1
 	})
-	// Refresh: with a short interval unchanged observations are accepted
-	// again, at most once per interval per target.
+	// Refresh interval: with a short interval unchanged observations are
+	// persisted in full again, at most once per interval per target.
 	before, beforePartial := obsRows(), partials()
 	r.engine.mu.Lock()
 	r.engine.d.UnchangedRefresh = 600 * time.Millisecond
 	r.engine.mu.Unlock()
 	time.Sleep(2500 * time.Millisecond)
 	got, extra := obsRows()-before, partials()-beforePartial
-	// 2.5 s at a 300 ms period: ~8 polls per target, at most one accepted
-	// per 600 ms interval (~4), plus quality changes.
 	if got < 2 || got > 2*6+2*extra {
 		t.Fatalf("refresh wrote %d observations in 2.5s for 2 targets (interval 600ms, %d partial)", got, extra)
 	}

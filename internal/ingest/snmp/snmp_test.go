@@ -463,24 +463,26 @@ func TestEpochTrackerIsBounded(t *testing.T) {
 }
 
 func TestFDBCache(t *testing.T) {
-	c := NewFDBCache(2, 3, 15*time.Minute)
+	c := NewFDBCache(FDBLimits{MaxDevices: 2, MaxPerDevice: 3, MaxPerWorkspace: 100, MaxEntries: 100, MaxDevicesPerWork: 2}, 15*time.Minute)
+	dev1 := FDBAttribution{DeviceID: "dev1", Epoch: "sb-1", Confirmed: true, Ports: map[int]string{1: "p1", 2: "p2"}}
 	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	entries := []FDBEntry{{MAC: "00:00:5e:00:53:10", FDBID: 40, IfIndex: 1}, {MAC: "00:00:5e:00:53:11", FDBID: 40, IfIndex: 2},
 		{MAC: "00:00:5e:00:53:12", FDBID: 40, IfIndex: 2}, {MAC: "00:00:5e:00:53:13", FDBID: 40, IfIndex: 2}}
-	if r := c.Update("ws", "192.0.2.1", "dev1", t0, entries, true); !r.Truncated || r.Entries != 3 {
+	if r := c.Update("ws", "192.0.2.1", dev1, t0, entries, true); !r.Truncated || r.Entries != 3 {
 		t.Fatalf("bound: %+v", r)
 	}
-	// A partial read adds but never removes.
-	c.Update("ws", "192.0.2.1", "dev1", t0.Add(time.Minute), []FDBEntry{{MAC: "00:00:5e:00:53:10", FDBID: 40, IfIndex: 1}}, false)
-	if got := c.Lookup("ws", "00005e005311", t0.Add(2*time.Minute)); len(got) != 1 || got[0].PortMACs != 2 {
-		t.Fatalf("partial removed an entry: %+v", got)
+	// A partial read of the same device and epoch adds but never removes.
+	c.Update("ws", "192.0.2.1", dev1, t0.Add(time.Minute), []FDBEntry{{MAC: "00:00:5e:00:53:10", FDBID: 40, IfIndex: 1}}, false)
+	got := c.Lookup("ws", "00005e005311", t0.Add(2*time.Minute))
+	if len(got) != 1 || got[0].PortMACs != 2 || got[0].PortID != "p2" || got[0].Attribution != FDBConfirmed || !got[0].ObservedAt.Equal(t0) {
+		t.Fatalf("partial removed an entry or lost attribution: %+v", got)
 	}
 	// A late read never rolls back.
-	if r := c.Update("ws", "192.0.2.1", "dev1", t0, nil, true); !r.Late {
+	if r := c.Update("ws", "192.0.2.1", dev1, t0, nil, true); !r.Late {
 		t.Fatalf("late: %+v", r)
 	}
 	// A complete read replaces.
-	c.Update("ws", "192.0.2.1", "dev1", t0.Add(3*time.Minute), entries[:1], true)
+	c.Update("ws", "192.0.2.1", dev1, t0.Add(3*time.Minute), entries[:1], true)
 	if got := c.Lookup("ws", "00:00:5e:00:53:11", t0.Add(3*time.Minute)); len(got) != 0 {
 		t.Fatalf("complete read kept stale entry: %+v", got)
 	}
@@ -491,9 +493,127 @@ func TestFDBCache(t *testing.T) {
 	if got := c.Lookup("other", "00:00:5e:00:53:10", t0.Add(3*time.Minute)); len(got) != 0 {
 		t.Fatal("cross-Workspace lookup")
 	}
-	c.Update("ws", "192.0.2.2", "dev2", t0, nil, true)
-	if r := c.Update("ws", "192.0.2.3", "dev3", t0, nil, true); !r.Rejected {
+	c.Update("ws", "192.0.2.2", dev1, t0, nil, true)
+	if r := c.Update("ws", "192.0.2.3", dev1, t0, nil, true); !r.Rejected {
 		t.Fatalf("device bound: %+v", r)
+	}
+}
+
+// B1-R02: FDB entries are never inherited across devices, epochs or
+// unproven continuity; partial reads merge only inside one confirmed
+// device and epoch; unconfirmed reads carry no device or port.
+func TestFDBAttributionIsolation(t *testing.T) {
+	c := NewFDBCache(DefaultFDBLimits(), 15*time.Minute)
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	a := FDBAttribution{DeviceID: "dev-a", Epoch: "sb-100", Confirmed: true, Ports: map[int]string{1: "a1", 2: "a2"}}
+	macA, macB := "00:00:5e:00:53:a0", "00:00:5e:00:53:b0"
+	c.Update("ws", "192.0.2.1", a, t0, []FDBEntry{{MAC: macA, IfIndex: 1}}, true)
+	at := func(m int) time.Time { return t0.Add(time.Duration(m) * time.Minute) }
+	cases := []struct {
+		name    string
+		attr    FDBAttribution
+		partial []FDBEntry
+		keepA   bool
+	}{
+		// Device B replaced A at the address: a partial read of B must not
+		// keep A's entries.
+		{"replacement", FDBAttribution{DeviceID: "dev-b", Epoch: "sb-200", Confirmed: true, Ports: map[int]string{1: "b1"}}, []FDBEntry{{MAC: macB, IfIndex: 1}}, false},
+		// A rebooted (new epoch): ifIndex may be remapped, nothing carried.
+		{"reboot", FDBAttribution{DeviceID: "dev-a", Epoch: "sb-300", Confirmed: true, Ports: map[int]string{1: "a1"}}, []FDBEntry{{MAC: macB, IfIndex: 1}}, false},
+		// FDB before inventory after address reuse: unconfirmed.
+		{"unconfirmed", FDBAttribution{}, []FDBEntry{{MAC: macB, IfIndex: 1}}, false},
+		// Same device and epoch again: merges.
+		{"same", a, []FDBEntry{{MAC: macB, IfIndex: 2}}, true},
+	}
+	for i, tc := range cases {
+		// Reset to A's confirmed table before each case.
+		c.Update("ws", "192.0.2.1", a, at(10*i+1), []FDBEntry{{MAC: macA, IfIndex: 1}}, true)
+		r := c.Update("ws", "192.0.2.1", tc.attr, at(10*i+2), tc.partial, false)
+		gotA := c.Lookup("ws", macA, at(10*i+3))
+		if (len(gotA) == 1) != tc.keepA {
+			t.Fatalf("%s: A's entry kept=%v (%+v, update %+v)", tc.name, len(gotA) == 1, gotA, r)
+		}
+		if !tc.keepA && r.Discarded != 1 {
+			t.Fatalf("%s: discarded %d", tc.name, r.Discarded)
+		}
+		gotB := c.Lookup("ws", macB, at(10*i+3))
+		if len(gotB) != 1 {
+			t.Fatalf("%s: new entry %+v", tc.name, gotB)
+		}
+		b := gotB[0]
+		switch {
+		case !tc.attr.Confirmed && (b.Attribution != FDBUnconfirmed || b.DeviceID != "" || b.PortID != "" || b.PortMapped || b.BootEpoch != ""):
+			t.Fatalf("%s: unconfirmed read served as identity: %+v", tc.name, b)
+		case tc.attr.Confirmed && (b.DeviceID != tc.attr.DeviceID || b.BootEpoch != tc.attr.Epoch || b.PortID != tc.attr.Ports[b.IfIndex]):
+			t.Fatalf("%s: %+v", tc.name, b)
+		}
+	}
+	// Two unconfirmed partial reads never merge with each other.
+	c.Update("ws", "192.0.2.9", FDBAttribution{}, at(100), []FDBEntry{{MAC: macA, IfIndex: 1}}, false)
+	c.Update("ws", "192.0.2.9", FDBAttribution{}, at(101), []FDBEntry{{MAC: macB, IfIndex: 1}}, false)
+	for _, l := range c.Lookup("ws", macA, at(102)) {
+		if l.Address == "192.0.2.9" {
+			t.Fatalf("unconfirmed reads merged: %+v", l)
+		}
+	}
+	// A frozen or unmapped ifIndex is served without a port.
+	c.Update("ws", "192.0.2.1", FDBAttribution{DeviceID: "dev-a", Epoch: "sb-100", Confirmed: true, Ports: map[int]string{}}, at(200),
+		[]FDBEntry{{MAC: macA, IfIndex: 7}}, true)
+	if l := c.Lookup("ws", macA, at(201)); len(l) != 1 || l[0].PortMapped || l[0].PortID != "" || l[0].DeviceID != "dev-a" {
+		t.Fatalf("unmapped ifIndex: %+v", l)
+	}
+	if st := c.Stats(); st.Counters.AttributionDropped < 3 || st.Counters.Unconfirmed < 3 {
+		t.Fatalf("counters %+v", st.Counters)
+	}
+}
+
+// B1-R05 resources: global and per-Workspace bounds hold, one Workspace
+// cannot take another's share, expiry reclaims memory, and a lookup costs
+// its hits, not the cache size.
+func TestFDBResourceBounds(t *testing.T) {
+	limits := FDBLimits{MaxDevices: 1000, MaxPerDevice: 5000, MaxPerWorkspace: 20000, MaxEntries: 30000, MaxDevicesPerWork: 500}
+	c := NewFDBCache(limits, 15*time.Minute)
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	table := func(dev, n int) []FDBEntry {
+		out := make([]FDBEntry, n)
+		for i := range out {
+			out[i] = FDBEntry{MAC: fmt.Sprintf("02:%02x:%02x:%02x:%02x:%02x", dev>>8, dev&0xff, i>>16, (i>>8)&0xff, i&0xff), IfIndex: 1 + i%48}
+		}
+		return out
+	}
+	attr := func(d int) FDBAttribution {
+		return FDBAttribution{DeviceID: fmt.Sprint("d", d), Epoch: "sb-1", Confirmed: true}
+	}
+	// ws-big tries 10 devices × 5000 = 50 000 entries.
+	for d := 0; d < 10; d++ {
+		c.Update("ws-big", fmt.Sprint("192.0.2.", d), attr(d), t0, table(d, 5000), true)
+	}
+	st := c.Stats()
+	if st.Workspaces["ws-big"] != limits.MaxPerWorkspace || st.Counters.TruncatedWorkspace == 0 {
+		t.Fatalf("workspace bound: %+v", st)
+	}
+	// ws-small still gets its entries up to the global bound.
+	for d := 100; d < 104; d++ {
+		c.Update("ws-small", fmt.Sprint("198.51.100.", d), attr(d), t0, table(d, 5000), true)
+	}
+	st = c.Stats()
+	if st.Entries != limits.MaxEntries || st.Workspaces["ws-small"] != limits.MaxEntries-limits.MaxPerWorkspace || st.Counters.TruncatedGlobal == 0 {
+		t.Fatalf("global bound / fairness: entries=%d per-ws=%v counters=%+v", st.Entries, st.Workspaces, st.Counters)
+	}
+	// Lookup is indexed: lock held briefly even with a full cache.
+	for i := 0; i < 1000; i++ {
+		c.Lookup("ws-big", table(3, 10)[i%10].MAC, t0)
+	}
+	if l := c.Lookup("ws-big", table(3, 1)[0].MAC, t0); len(l) != 1 {
+		t.Fatalf("lookup %+v", l)
+	}
+	if us := c.Stats().Counters.LookupMaxHeldMicros; us > 50000 {
+		t.Fatalf("lookup held the lock %d µs", us)
+	}
+	// Expiry reclaims everything once the switches stop answering.
+	c.Expire(t0.Add(time.Hour))
+	if st := c.Stats(); st.Entries != 0 || st.Devices != 0 || len(st.Workspaces) != 0 {
+		t.Fatalf("expiry left %+v", st)
 	}
 }
 

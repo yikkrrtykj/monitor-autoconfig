@@ -11,6 +11,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect/sched"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/httpapi"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/snmp"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
 )
 
@@ -19,7 +20,9 @@ type fakeCollection struct{}
 func (fakeCollection) Status() collect.Status {
 	return collect.Status{Enabled: true, Workspaces: []string{"demo"}, Targets: 1,
 		Scheduler: sched.Snapshot{At: time.Now(), Tasks: 1, QueueLimit: 10, Global: 4, Workspaces: map[string]sched.WorkspaceStats{"demo": {Tasks: 1, NeverSucceeded: 1}}},
-		Counters:  map[string]int64{}, Gaps: map[string]int64{}, EpochVerdict: map[string]int64{}, Qualities: map[string]int64{}, Dispositions: map[string]int64{}}
+		Counters:  map[string]int64{}, Gaps: map[string]int64{}, EpochVerdict: map[string]int64{}, Qualities: map[string]int64{}, Dispositions: map[string]int64{},
+		RefreshStale: map[string]int64{"device_changed": 1}, FDB: snmp.NewFDBCache(snmp.DefaultFDBLimits(), time.Minute).Stats(),
+		Plan: collect.PlanStatus{Generation: 1, State: "applied", AppliedAt: time.Now().UTC().Format(time.RFC3339Nano)}}
 }
 
 func (fakeCollection) Targets(ws string) []sched.TargetStatus {

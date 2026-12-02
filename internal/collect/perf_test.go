@@ -326,7 +326,7 @@ func perfEngine(t *testing.T, store *storage.Store) (*Engine, *sched.Scheduler) 
 	lim.RequestTimeout = 500 * time.Millisecond
 	e := NewEngine(Deps{Scheduler: s, Intake: intake.New(inv, intake.DefaultPolicy(), nil), Inventory: inv,
 		Active: StoreChecker(store.Reader()), Limits: lim, MaxFDBRows: 10000, MaxNeighbors: 1000,
-		FDB: snmp.NewFDBCache(2000, 10000, 15*time.Minute), Epochs: snmp.NewEpochTracker(5000)})
+		FDB: snmp.NewFDBCache(snmp.DefaultFDBLimits(), 15*time.Minute), Epochs: snmp.NewEpochTracker(5000)})
 	return e, s
 }
 
