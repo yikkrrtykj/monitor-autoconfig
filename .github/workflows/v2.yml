@@ -58,9 +58,18 @@ jobs:
       - run: go test -mod=readonly -count=1 -timeout 5m ./...
 
   prometheus:
-    name: V2 isolated Prometheus
+    name: V2 isolated Prometheus ${{ matrix.version }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: 3.5.0
+            sha256: e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a
+          # The version V1 deploys (prom/prometheus:v2.53.1).
+          - version: 2.53.1
+            sha256: 2234aa0f66d9f9b854144f6faaaed72a316df7a680d9dad7cb48e49a6fa5332c
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -71,8 +80,8 @@ jobs:
           cache-dependency-path: go.sum
       - name: Download pinned Prometheus (checksum verified)
         env:
-          PROM_VERSION: 3.5.0
-          PROM_SHA256: e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a
+          PROM_VERSION: ${{ matrix.version }}
+          PROM_SHA256: ${{ matrix.sha256 }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
@@ -80,11 +89,65 @@ jobs:
           echo "${PROM_SHA256}  prom.tgz" | sha256sum -c -
           tar xzf prom.tgz
       - name: Query base against a real loopback Prometheus with fixture data
+        env:
+          PROM_VERSION: ${{ matrix.version }}
         run: |
           set -euo pipefail
           go test -mod=readonly -c -o "$RUNNER_TEMP/prom.test" ./internal/ingest/prom
-          tools/v2/prometheus_isolated.sh "$RUNNER_TEMP/prometheus-3.5.0.linux-amd64" "$RUNNER_TEMP/prom.test" | tee "$RUNNER_TEMP/prom.log"
+          tools/v2/prometheus_isolated.sh "$RUNNER_TEMP/prometheus-${PROM_VERSION}.linux-amd64" "$RUNNER_TEMP/prom.test" | tee "$RUNNER_TEMP/prom.log"
           grep -qx -- '--- PASS: TestRealPrometheus ([0-9.]*s)' "$RUNNER_TEMP/prom.log"
+      - name: Download pinned Blackbox Exporter (checksum verified)
+        if: matrix.version == '2.53.1'
+        env:
+          BB_VERSION: 0.25.0
+          BB_SHA256: c651ced6405c5e0cd292a400f47ae9b34f431f16c7bb098afbcd38f710144640
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o bb.tgz "https://github.com/prometheus/blackbox_exporter/releases/download/v${BB_VERSION}/blackbox_exporter-${BB_VERSION}.linux-amd64.tar.gz"
+          echo "${BB_SHA256}  bb.tgz" | sha256sum -c -
+          tar xzf bb.tgz
+      - name: B1 ICMP templates against real Blackbox and the V1-generated configuration
+        if: matrix.version == '2.53.1'
+        run: |
+          set -euo pipefail
+          # The ICMP prober needs a raw socket, so the script runs as root;
+          # every listener binds loopback only.
+          sudo -E env "PATH=$PATH" tools/v2/blackbox_isolated.sh "$RUNNER_TEMP/prometheus-2.53.1.linux-amd64" \
+            "$RUNNER_TEMP/blackbox_exporter-0.25.0.linux-amd64" "$RUNNER_TEMP/prom.test" | tee "$RUNNER_TEMP/bb.log"
+          grep -qx -- '--- PASS: TestRealBlackbox ([0-9.]*s)' "$RUNNER_TEMP/bb.log"
+          grep -q 'ICMP LOSS CASE VERIFIED' "$RUNNER_TEMP/bb.log"
+
+  snmp:
+    name: V2 real SNMP agents
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: go.sum
+      - name: Install snmpd and snmpsim
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq snmpd snmp
+          sudo systemctl stop snmpd || true
+          python -m venv "$RUNNER_TEMP/snmpsim"
+          "$RUNNER_TEMP/snmpsim/bin/pip" install -q snmpsim==1.1.7
+      - name: Collector against snmpsim (differential) and net-snmp snmpd
+        run: |
+          set -euo pipefail
+          go test -mod=readonly -c -o "$RUNNER_TEMP/snmp.test" ./internal/ingest/snmp
+          tools/v2/snmp_isolated.sh "$RUNNER_TEMP/snmpsim/bin/snmpsim-command-responder" "$RUNNER_TEMP/snmp.test" | tee "$RUNNER_TEMP/snmp.log"
+          grep -qx -- '--- PASS: TestRealSNMPSim ([0-9.]*s)' "$RUNNER_TEMP/snmp.log"
+          grep -qx -- '--- PASS: TestRealSnmpd ([0-9.]*s)' "$RUNNER_TEMP/snmp.log"
 
   race:
     name: V2 Go race detector

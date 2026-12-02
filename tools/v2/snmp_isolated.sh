@@ -36,6 +36,9 @@ agentaddress udp:127.0.0.1:$dport
 rocommunity $community 127.0.0.1
 CONF
 chmod 600 "$work/snmpd.conf"
+# Keep snmpd's persistent state inside the work directory (non-root runs).
+mkdir -p "$work/persist"
+export SNMP_PERSISTENT_DIR="$work/persist"
 snmpd -f -Lf "$work/snmpd.log" -C -c "$work/snmpd.conf" -p "$work/snmpd.pid" &
 pids+=($!)
 ready() {

@@ -55,6 +55,44 @@ type Template struct {
 	Window time.Duration
 	// Recorded marks templates served from Recording Rules.
 	Recorded bool
+	// TargetLabel and IfIndexLabel override the global label contract for
+	// this template: V1 jobs do not agree on where the address is (most
+	// relabel it into target_ip and put the display name in instance;
+	// firewall-snmp keeps the address in instance). Only labels written by
+	// Prometheus relabelling from the scrape target are trusted.
+	TargetLabel  string
+	IfIndexLabel string
+	// Probe is set on Blackbox templates: the prober the fixed job uses.
+	// An ICMP template only binds jobs whose module is icmp, so an
+	// application probe failure can never be read as ICMP loss.
+	Probe string
+}
+
+// trustedLabels are the labels a template may bind identity to: they are
+// written by relabelling from the scrape target (target_ip, instance) or
+// by the SNMP exporter's index (ifIndex), never by file_sd metadata such
+// as display_name, team or switch.
+var trustedLabels = map[string]bool{"target_ip": true, "instance": true, "ifIndex": true}
+
+// v1ICMPJobs are the V1 Prometheus jobs whose Blackbox module is icmp
+// (prometheus-gen-config.sh write_ping_job; COLLECTION-SOURCE-MATRIX).
+var v1ICMPJobs = map[string]bool{
+	"infra-core-ping": true, "infra-dist-ping": true, "infra-fw-ping": true, "infra-fw-unit-ping": true,
+	"infra-srv-ping": true, "infra-isp-ping": true, "infra-ap-ping": true, "player-ping": true, "custom-ping": true,
+}
+
+func (t Template) targetLabel(c LabelContract) string {
+	if t.TargetLabel != "" {
+		return t.TargetLabel
+	}
+	return c.Target
+}
+
+func (t Template) ifIndexLabel(c LabelContract) string {
+	if t.IfIndexLabel != "" {
+		return t.IfIndexLabel
+	}
+	return c.IfIndex
 }
 
 // metricName is the allowlist pattern for metric names in templates; every
@@ -67,6 +105,21 @@ var metricName = regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]*$`)
 var AllowedMetrics = map[string]bool{
 	"ifHCInOctets": true, "ifHCOutOctets": true, "ifInErrors": true, "ifOutErrors": true, "up": true,
 	"monitor_v2:interface_in_bits:rate5m": true, "monitor_v2:interface_out_bits:rate5m": true,
+	"probe_success": true, "probe_duration_seconds": true, "sysUpTime": true,
+}
+
+// icmpTemplate is the B1 template for one V1 ICMP job. probe_success is
+// the Blackbox verdict of one probe (1 reply, 0 no reply within the
+// module timeout); an absent sample (exporter down, scrape failed, target
+// not configured) is Unknown, never loss. scrape is the job's own up: 0
+// means the probe result is unknown, not that the device is down.
+func icmpTemplate(name, job, desc string) Template {
+	return Template{Name: name, Description: desc, Scope: ScopeDevice, Action: auth.ActionMetricsRead,
+		FixedLabels: map[string]string{"job": job}, TargetLabel: "target_ip", Probe: "icmp", Expressions: []Expression{
+			{Name: "reply", Metric: "probe_success", Format: "probe_success{%s}", Unit: "icmp_reply_boolean", Source: "probe_success"},
+			{Name: "duration", Metric: "probe_duration_seconds", Format: "probe_duration_seconds{%s}", Unit: "seconds", Source: "probe_duration_seconds"},
+			{Name: "scrape", Metric: "up", Format: "up{%s}", Unit: "exporter_scrape_boolean", Source: "up"},
+		}}
 }
 
 // Templates are the representative B0 templates. WAN, HA, Tunnel, SVI,
@@ -90,6 +143,33 @@ var Templates = map[string]Template{
 		Scope: ScopePort, Action: auth.ActionMetricsRead, Recorded: true, Window: 5 * time.Minute, Expressions: []Expression{
 			{Name: "in", Metric: "monitor_v2:interface_in_bits:rate5m", Format: "monitor_v2:interface_in_bits:rate5m{%s}", Unit: "bits_per_second", Source: "ifHCInOctets"},
 			{Name: "out", Metric: "monitor_v2:interface_out_bits:rate5m", Format: "monitor_v2:interface_out_bits:rate5m{%s}", Unit: "bits_per_second", Source: "ifHCOutOctets"},
+		}},
+	// B1 V1-contract templates (COLLECTION-SOURCE-MATRIX). The job names
+	// and label positions are those prometheus-gen-config.sh writes; their
+	// presence on a real deployment is 待证 (real label verification).
+	"icmp_core":    icmpTemplate("icmp_core", "infra-core-ping", "ICMP reachability of a core switch (V1 infra-core-ping)"),
+	"icmp_dist":    icmpTemplate("icmp_dist", "infra-dist-ping", "ICMP reachability of a distribution/access switch (V1 infra-dist-ping)"),
+	"icmp_fw":      icmpTemplate("icmp_fw", "infra-fw-ping", "ICMP reachability of the firewall VIP (V1 infra-fw-ping)"),
+	"icmp_fw_unit": icmpTemplate("icmp_fw_unit", "infra-fw-unit-ping", "ICMP reachability of one firewall unit (V1 infra-fw-unit-ping)"),
+	"icmp_srv":     icmpTemplate("icmp_srv", "infra-srv-ping", "ICMP reachability of a server (V1 infra-srv-ping)"),
+	"switch_uptime_raw": {Name: "switch_uptime_raw", Description: "raw sysUpTime (TimeTicks, 1/100 s; wraps at 2^32) from V1 infra-switch-snmp",
+		Scope: ScopeDevice, Action: auth.ActionMetricsRead, FixedLabels: map[string]string{"job": "infra-switch-snmp"}, TargetLabel: "target_ip",
+		Expressions: []Expression{
+			{Name: "uptime", Metric: "sysUpTime", Format: "sysUpTime{%s}", Unit: "timeticks_raw", Source: "sysUpTime"},
+		}},
+	"switch_port_traffic": {Name: "switch_port_traffic", Description: "switch port throughput (bits/s) from V1 infra-switch-ifmib (30 s scrape)",
+		Scope: ScopePort, Action: auth.ActionMetricsRead, FixedLabels: map[string]string{"job": "infra-switch-ifmib"}, TargetLabel: "target_ip",
+		Window: 2 * time.Minute, Expressions: []Expression{
+			{Name: "in", Metric: "ifHCInOctets", Format: "rate(ifHCInOctets{%s}[%ds]) * 8", Unit: "bits_per_second", Source: "ifHCInOctets"},
+			{Name: "out", Metric: "ifHCOutOctets", Format: "rate(ifHCOutOctets{%s}[%ds]) * 8", Unit: "bits_per_second", Source: "ifHCOutOctets"},
+			{Name: "in_raw", Metric: "ifHCInOctets", Format: "ifHCInOctets{%s}", Unit: "octets_counter_raw", Source: "ifHCInOctets"},
+			{Name: "out_raw", Metric: "ifHCOutOctets", Format: "ifHCOutOctets{%s}", Unit: "octets_counter_raw", Source: "ifHCOutOctets"},
+		}},
+	"firewall_interface_traffic": {Name: "firewall_interface_traffic", Description: "firewall interface throughput (bits/s) from V1 firewall-snmp (address in instance)",
+		Scope: ScopePort, Action: auth.ActionMetricsRead, FixedLabels: map[string]string{"job": "firewall-snmp"}, TargetLabel: "instance",
+		Window: time.Minute, Expressions: []Expression{
+			{Name: "in", Metric: "ifHCInOctets", Format: "rate(ifHCInOctets{%s}[%ds]) * 8", Unit: "bits_per_second", Source: "ifHCInOctets"},
+			{Name: "out", Metric: "ifHCOutOctets", Format: "rate(ifHCOutOctets{%s}[%ds]) * 8", Unit: "bits_per_second", Source: "ifHCOutOctets"},
 		}},
 }
 
@@ -127,9 +207,9 @@ func escapeLabelValue(v string) string {
 // selector builds the exact-match selector body for one segment. Only
 // label names from the contract and the template's fixed labels appear.
 func selector(t Template, labels LabelContract, seg Segment) string {
-	matchers := map[string]string{labels.Target: seg.Target}
+	matchers := map[string]string{t.targetLabel(labels): seg.Target}
 	if t.Scope == ScopePort {
-		matchers[labels.IfIndex] = strconv.Itoa(seg.IfIndex)
+		matchers[t.ifIndexLabel(labels)] = strconv.Itoa(seg.IfIndex)
 	}
 	for k, v := range t.FixedLabels {
 		matchers[k] = v
@@ -164,6 +244,17 @@ func validateTemplates() error {
 		for _, e := range t.Expressions {
 			if !AllowedMetrics[e.Metric] || !metricName.MatchString(e.Metric) || !strings.Contains(e.Format, e.Metric+"{%s}") || !AllowedMetrics[e.Source] {
 				return fmt.Errorf("template %s uses a metric outside the allowlist or without the selector", name)
+			}
+			if strings.HasPrefix(e.Metric, "probe_") && (t.Probe != "icmp" || !v1ICMPJobs[t.FixedLabels["job"]]) {
+				return fmt.Errorf("template %s reads probe results without a fixed ICMP job", name)
+			}
+		}
+		if t.Probe != "" && (t.Probe != "icmp" || !v1ICMPJobs[t.FixedLabels["job"]]) {
+			return fmt.Errorf("template %s: probe template must bind a fixed ICMP job", name)
+		}
+		for _, l := range []string{t.TargetLabel, t.IfIndexLabel} {
+			if l != "" && !trustedLabels[l] {
+				return fmt.Errorf("template %s uses an untrusted identity label", name)
 			}
 		}
 	}
