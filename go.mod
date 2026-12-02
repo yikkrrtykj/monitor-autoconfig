@@ -4,7 +4,10 @@ go 1.26.0
 
 toolchain go1.26.11
 
-require modernc.org/sqlite v1.63.0
+require (
+	github.com/gosnmp/gosnmp v1.47.0
+	modernc.org/sqlite v1.63.0
+)
 
 require (
 	github.com/dustin/go-humanize v1.1.0 // indirect

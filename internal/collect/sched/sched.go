@@ -1,0 +1,513 @@
+// Package sched is the V2 collection scheduler (B1-2). It runs collection
+// tasks (one Workspace, source, target and class each) on their own
+// periods with bounded concurrency, a bounded ready queue and bounded
+// backoff, and never runs two occurrences of one task at once.
+//
+// Guarantees (COLLECTION-CONTRACT "采集调度"):
+//
+//   - Budgets: global, per Workspace, per source and per target in-flight
+//     limits; a task waiting on a budget never blocks a task that fits.
+//   - Failing tasks (last run failed) may hold at most FailingShare of the
+//     global budget, so slow or unreachable targets cannot starve healthy
+//     ones.
+//   - A task that is still queued or running when its next occurrence is
+//     due skips that occurrence (counted); occurrences never pile up.
+//   - The ready queue is bounded; a full queue drops the occurrence
+//     (counted) and the task keeps its next period.
+//   - Every run has a deadline; removal, replacement and shutdown cancel
+//     the run's context, and the collector checks it before submitting.
+//   - Tasks are staggered by a hash of their key inside their period.
+//   - The scheduler never touches SQLite: what a run writes, it writes
+//     after its network work, through intake.
+package sched
+
+import (
+	"container/heap"
+	"context"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"regexp"
+	"sync"
+	"time"
+)
+
+// Key identifies a task.
+type Key struct {
+	Workspace string `json:"workspace_id"`
+	Source    string `json:"source"`
+	Target    string `json:"target"`
+	Class     string `json:"class"`
+}
+
+func (k Key) String() string { return k.Workspace + "|" + k.Source + "|" + k.Target + "|" + k.Class }
+
+// Run statuses.
+const (
+	StatusOK       = "ok"
+	StatusPartial  = "partial"
+	StatusTimeout  = "timeout"
+	StatusError    = "error"
+	StatusCanceled = "canceled"
+)
+
+// Outcome is what a run reports.
+type Outcome struct {
+	Status string
+	// ErrorCategory is a fixed category (never free text, never data).
+	ErrorCategory string
+	Requests      int64
+	Bytes         int64
+	// DataTime is the time of the data the run produced (zero: none).
+	DataTime time.Time
+	// ParseErrors counts rows that could not be parsed.
+	ParseErrors int64
+}
+
+func (o Outcome) failed() bool { return o.Status == StatusTimeout || o.Status == StatusError }
+
+// RunInfo tells a run about its occurrence.
+type RunInfo struct {
+	Due     time.Time
+	Started time.Time
+}
+
+// RunFunc performs one occurrence. It must honour ctx.
+type RunFunc func(ctx context.Context, info RunInfo) Outcome
+
+// Task is one scheduled collection.
+type Task struct {
+	Key
+	Period  time.Duration
+	Timeout time.Duration
+	Run     RunFunc
+	// Version fingerprints the task's configuration: a different version
+	// replaces the task (the running occurrence is cancelled).
+	Version string
+}
+
+// Config bounds the scheduler.
+type Config struct {
+	Global       int
+	PerWorkspace int
+	PerSource    int
+	PerTarget    int
+	// FailingShare is the fraction of Global that failing tasks may use.
+	FailingShare float64
+	QueueLimit   int
+	MaxTasks     int
+	MaxBackoff   time.Duration
+	MinPeriod    time.Duration
+}
+
+// DefaultConfig is a conservative production default.
+func DefaultConfig() Config {
+	return Config{Global: 32, PerWorkspace: 32, PerSource: 32, PerTarget: 1, FailingShare: 0.25, QueueLimit: 4096,
+		MaxTasks: 20000, MaxBackoff: 30 * time.Minute, MinPeriod: 10 * time.Second}
+}
+
+func (c Config) validate() error {
+	switch {
+	case c.Global < 1 || c.Global > 4096, c.PerWorkspace < 1, c.PerSource < 1, c.PerTarget < 1:
+		return errors.New("budgets must be positive (global at most 4096)")
+	case c.FailingShare <= 0 || c.FailingShare > 1:
+		return errors.New("failing share must be in (0, 1]")
+	case c.QueueLimit < 1 || c.MaxTasks < 1:
+		return errors.New("queue and task limits must be positive")
+	case c.MaxBackoff <= 0 || c.MinPeriod <= 0:
+		return errors.New("backoff and minimum period must be positive")
+	}
+	return nil
+}
+
+var namePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,31}$`)
+
+type entry struct {
+	task      Task
+	next      time.Time // next due occurrence
+	due       time.Time // due time of the queued occurrence
+	index     int       // heap index, -1 when not in the heap
+	queued    bool
+	throttled bool
+	running   bool
+	removed   bool
+	cancel    context.CancelFunc
+	failures  int
+	// Last outcome (per task: bounded by MaxTasks).
+	lastStatus, lastCategory string
+	lastRun, lastSuccess     time.Time
+}
+
+type entryHeap []*entry
+
+func (h entryHeap) Len() int           { return len(h) }
+func (h entryHeap) Less(i, j int) bool { return h[i].next.Before(h[j].next) }
+func (h entryHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i]; h[i].index = i; h[j].index = j }
+func (h *entryHeap) Push(x any)        { e := x.(*entry); e.index = len(*h); *h = append(*h, e) }
+func (h *entryHeap) Pop() any {
+	old := *h
+	e := old[len(old)-1]
+	*h = old[:len(old)-1]
+	e.index = -1
+	return e
+}
+
+// Scheduler runs tasks.
+type Scheduler struct {
+	cfg  Config
+	now  func() time.Time
+	base context.Context
+	kill context.CancelFunc
+
+	mu        sync.Mutex
+	tasks     map[Key]*entry
+	queue     entryHeap
+	ready     []*entry
+	inflight  int
+	failingIn int
+	perWS     map[string]int
+	perSource map[string]int
+	perTarget map[string]int
+	stopping  bool
+	started   bool
+	stats     *stats
+
+	wake chan struct{}
+	done chan struct{}
+	runs sync.WaitGroup
+}
+
+// New returns a scheduler; Start begins dispatching.
+func New(cfg Config) (*Scheduler, error) {
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	base, kill := context.WithCancel(context.Background())
+	return &Scheduler{cfg: cfg, now: time.Now, base: base, kill: kill, tasks: map[Key]*entry{},
+		perWS: map[string]int{}, perSource: map[string]int{}, perTarget: map[string]int{},
+		stats: newStats(), wake: make(chan struct{}, 1), done: make(chan struct{})}, nil
+}
+
+func (s *Scheduler) signal() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// stagger places a task inside its period by a hash of its key.
+func stagger(k Key, period time.Duration) time.Duration {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(k.String()))
+	return time.Duration(h.Sum64() % uint64(period))
+}
+
+func (s *Scheduler) validTask(ws string, t Task) error {
+	switch {
+	case t.Workspace != ws:
+		return fmt.Errorf("task %s belongs to another Workspace", t.Key)
+	case !namePattern.MatchString(t.Source) || !namePattern.MatchString(t.Class):
+		return fmt.Errorf("task %s: invalid source or class", t.Key)
+	case t.Target == "" || len(t.Target) > 128:
+		return fmt.Errorf("task %s: invalid target", t.Key)
+	case t.Period < s.cfg.MinPeriod:
+		return fmt.Errorf("task %s: period below the minimum %s", t.Key, s.cfg.MinPeriod)
+	case t.Timeout <= 0:
+		return fmt.Errorf("task %s: timeout is required", t.Key)
+	case t.Run == nil:
+		return fmt.Errorf("task %s: no run function", t.Key)
+	}
+	return nil
+}
+
+// Replace sets the complete task list of a Workspace: new tasks are
+// added, removed tasks are cancelled, tasks whose Version changed are
+// replaced (their running occurrence is cancelled). Unchanged tasks keep
+// their schedule, backoff and statistics.
+func (s *Scheduler) Replace(ws string, tasks []Task) error {
+	seen := map[Key]bool{}
+	for _, t := range tasks {
+		if err := s.validTask(ws, t); err != nil {
+			return err
+		}
+		if seen[t.Key] {
+			return fmt.Errorf("duplicate task %s", t.Key)
+		}
+		seen[t.Key] = true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopping {
+		return errors.New("scheduler is stopping")
+	}
+	other := 0
+	for k := range s.tasks {
+		if k.Workspace != ws {
+			other++
+		}
+	}
+	if other+len(tasks) > s.cfg.MaxTasks {
+		return fmt.Errorf("task limit %d exceeded", s.cfg.MaxTasks)
+	}
+	now := s.now()
+	for k, e := range s.tasks {
+		if k.Workspace == ws && !seen[k] {
+			s.removeLocked(e)
+		}
+	}
+	for _, t := range tasks {
+		if e, ok := s.tasks[t.Key]; ok {
+			if e.task.Version == t.Version {
+				e.task.Run, e.task.Period, e.task.Timeout = t.Run, t.Period, t.Timeout
+				continue
+			}
+			s.removeLocked(e)
+			s.stats.replaced(t.Key)
+		}
+		e := &entry{task: t, next: now.Add(stagger(t.Key, t.Period)), index: -1}
+		s.tasks[t.Key] = e
+		heap.Push(&s.queue, e)
+	}
+	s.signal()
+	return nil
+}
+
+// RemoveWorkspace cancels and removes every task of a Workspace.
+func (s *Scheduler) RemoveWorkspace(ws string) error { return s.Replace(ws, nil) }
+
+func (s *Scheduler) removeLocked(e *entry) {
+	e.removed = true
+	if e.cancel != nil {
+		e.cancel()
+	}
+	if e.index >= 0 {
+		heap.Remove(&s.queue, e.index)
+	}
+	delete(s.tasks, e.task.Key)
+}
+
+// Start begins dispatching.
+func (s *Scheduler) Start() {
+	s.mu.Lock()
+	if s.started {
+		s.mu.Unlock()
+		return
+	}
+	s.started = true
+	s.mu.Unlock()
+	go s.loop()
+}
+
+// Stop stops dispatching and waits for running occurrences until ctx is
+// done; then it cancels them and waits for them to return. It returns
+// ctx.Err() when runs had to be cancelled.
+func (s *Scheduler) Stop(ctx context.Context) error {
+	s.mu.Lock()
+	s.stopping = true
+	started := s.started
+	s.mu.Unlock()
+	s.signal()
+	if started {
+		<-s.done
+	}
+	finished := make(chan struct{})
+	go func() { s.runs.Wait(); close(finished) }()
+	select {
+	case <-finished:
+		s.kill()
+		return nil
+	case <-ctx.Done():
+		s.kill()
+		<-finished
+		return ctx.Err()
+	}
+}
+
+// advance moves e.next past now keeping the task's phase.
+func advance(next, now time.Time, period time.Duration) time.Time {
+	if next.After(now) {
+		return next
+	}
+	n := now.Sub(next)/period + 1
+	return next.Add(n * period)
+}
+
+func (s *Scheduler) loop() {
+	defer close(s.done)
+	timer := time.NewTimer(time.Hour)
+	defer timer.Stop()
+	for {
+		s.mu.Lock()
+		if s.stopping {
+			s.mu.Unlock()
+			return
+		}
+		now := s.now()
+		for len(s.queue) > 0 && !s.queue[0].next.After(now) {
+			e := s.queue[0]
+			due := e.next
+			e.next = advance(e.next.Add(e.task.Period), now, e.task.Period)
+			heap.Fix(&s.queue, 0)
+			switch {
+			case e.queued || e.running:
+				s.stats.skipped(e.task.Key)
+			case len(s.ready) >= s.cfg.QueueLimit:
+				s.stats.dropped(e.task.Key)
+			default:
+				e.queued, e.due, e.throttled = true, due, false
+				s.ready = append(s.ready, e)
+			}
+		}
+		s.dispatchLocked(now)
+		s.stats.queue(len(s.ready), s.inflight)
+		wait := time.Hour
+		if len(s.queue) > 0 {
+			wait = s.queue[0].next.Sub(now)
+		}
+		s.mu.Unlock()
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(max(wait, 0))
+		select {
+		case <-timer.C:
+		case <-s.wake:
+		}
+	}
+}
+
+func (s *Scheduler) fits(e *entry) bool {
+	k := e.task.Key
+	if s.inflight >= s.cfg.Global || s.perWS[k.Workspace] >= s.cfg.PerWorkspace ||
+		s.perSource[k.Source] >= s.cfg.PerSource || s.perTarget[k.Workspace+"|"+k.Target] >= s.cfg.PerTarget {
+		return false
+	}
+	if e.failures > 0 {
+		limit := max(1, int(float64(s.cfg.Global)*s.cfg.FailingShare))
+		if s.failingIn >= limit {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Scheduler) dispatchLocked(now time.Time) {
+	keep := s.ready[:0]
+	for _, e := range s.ready {
+		if e.removed {
+			continue
+		}
+		if s.inflight >= s.cfg.Global {
+			keep = append(keep, e)
+			continue
+		}
+		if !s.fits(e) {
+			if !e.throttled {
+				e.throttled = true
+				s.stats.throttled(e.task.Key)
+			}
+			keep = append(keep, e)
+			continue
+		}
+		s.startLocked(e, now)
+	}
+	for i := len(keep); i < len(s.ready); i++ {
+		s.ready[i] = nil
+	}
+	s.ready = keep
+}
+
+func (s *Scheduler) startLocked(e *entry, now time.Time) {
+	k := e.task.Key
+	e.queued, e.running = false, true
+	failing := e.failures > 0
+	s.inflight++
+	s.perWS[k.Workspace]++
+	s.perSource[k.Source]++
+	s.perTarget[k.Workspace+"|"+k.Target]++
+	if failing {
+		s.failingIn++
+	}
+	ctx, cancel := context.WithTimeout(s.base, e.task.Timeout)
+	e.cancel = cancel
+	task, due := e.task, e.due
+	s.stats.started(k, now.Sub(due))
+	s.runs.Add(1)
+	go func() {
+		defer s.runs.Done()
+		started := time.Now()
+		out := safeRun(ctx, task.Run, RunInfo{Due: due, Started: started})
+		if out.Status == "" {
+			out.Status = StatusError
+			out.ErrorCategory = "no_status"
+		}
+		// Cancelled by removal, replacement or shutdown (not by its own
+		// deadline): the occurrence is cancelled, not a target failure.
+		if errors.Is(ctx.Err(), context.Canceled) {
+			out.Status = StatusCanceled
+		}
+		cancel()
+		s.finish(e, failing, out, time.Since(started))
+	}()
+}
+
+func safeRun(ctx context.Context, fn RunFunc, info RunInfo) (out Outcome) {
+	defer func() {
+		if recover() != nil {
+			out = Outcome{Status: StatusError, ErrorCategory: "panic"}
+		}
+	}()
+	return fn(ctx, info)
+}
+
+func (s *Scheduler) finish(e *entry, failing bool, out Outcome, dur time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := e.task.Key
+	s.inflight--
+	s.perWS[k.Workspace]--
+	s.perSource[k.Source]--
+	s.perTarget[k.Workspace+"|"+k.Target]--
+	if failing {
+		s.failingIn--
+	}
+	for _, m := range []map[string]int{s.perWS, s.perSource, s.perTarget} {
+		for key, n := range m {
+			if n == 0 {
+				delete(m, key)
+			}
+		}
+	}
+	e.running, e.cancel = false, nil
+	now := s.now()
+	s.stats.finished(k, out, dur, now)
+	if e.removed {
+		s.signal()
+		return
+	}
+	switch {
+	case out.Status == StatusCanceled:
+	case out.failed():
+		e.failures++
+		backoff := e.task.Period << min(e.failures-1, 16)
+		if backoff <= 0 || backoff > s.cfg.MaxBackoff {
+			backoff = s.cfg.MaxBackoff
+		}
+		if until := now.Add(backoff); until.After(e.next) {
+			e.next = until
+			if e.index >= 0 {
+				heap.Fix(&s.queue, e.index)
+			}
+		}
+	case out.Status == StatusOK || out.Status == StatusPartial:
+		e.failures = 0
+	}
+	e.lastStatus, e.lastCategory, e.lastRun = out.Status, out.ErrorCategory, now
+	if out.Status == StatusOK || out.Status == StatusPartial {
+		e.lastSuccess = now
+	}
+	s.signal()
+}
