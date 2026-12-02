@@ -38,7 +38,7 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 
 ## Prometheus 查询底座（B0-4）
 
-- 只有服务端模板：`interface_traffic`、`interface_errors`、`device_scrape_up`、`interface_traffic_recorded`（代表性模板；WAN、HA、Tunnel、SVI、Ping、DNS 与选手适配属正式 B 阶段）。请求只能指定模板、本 Workspace 的设备或端口、时间范围与步长；任何 PromQL、匹配器或额外参数一律拒绝。
+- 只有服务端模板：B0 代表性模板 `interface_traffic`、`interface_errors`、`device_scrape_up`、`interface_traffic_recorded`；B1 V1 合同模板见下文“B1 采集运行时”（WAN、HA、Tunnel、SVI、DNS 与选手业务属 B2/B3）。请求只能指定模板、本 Workspace 的设备或端口、时间范围与步长；任何 PromQL、匹配器或额外参数一律拒绝。
 - 指标允许名单固定在代码中；选择器只用精确匹配，标签名来自合同（`prometheus_target_label`，默认 `instance`；`prometheus_ifindex_label`，默认 `ifIndex`；模板固定标签，如 `job="snmp"`），值来自已校验的地址与 ifIndex，并按 PromQL 字符串规则转义。
 - 绑定：按查询时间范围读取该设备管理地址与该端口 ifIndex 的有效窗，形成若干段，每段单独查询。每段记录真实绑定起点 `binding_from`（不随查询范围裁剪），据此判定数据归属（B0-R01）：
   - 一个求值时刻 t 的点只有在其全部源样本都属于本绑定时才返回，即 t − horizon ≥ binding_from（Prometheus 窗口与 lookback 都是左开区间）；
@@ -75,4 +75,37 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 
 ## 观测接入（B0-6）
 
-见 [数据模型](DATA-MODEL.md)“观测接入合同”。真实 SNMP 采集器与领域接入仍属正式 B 阶段。
+见 [数据模型](DATA-MODEL.md)“观测接入合同”。B1 的真实 SNMP 采集器只经此接入写入清单。
+
+## B1 采集运行时
+
+**开启与配置**：默认关闭（`collection_enabled=false`）。开启时必须给出绝对路径的 `collection_file`（JSON，未知字段拒绝，最大 4 MiB），只在 `serve` 模式运行；文件按 `collection_reload_interval`（默认 1 m）重读，解析失败保留当前计划。每个 Workspace 必须声明 `allowed_cidrs`，目标只能是其中的单播地址，单 Workspace 至多 2000 个目标，同一地址不得重复。凭据只能经 `community_env` 或 `community_file`（文件不得对组或其他用户可读）引用，配置文件、日志、错误与 API 从不包含 community；只接受 SNMP v2c，SNMPv3 为 UNVERIFIED。
+
+**采集周期分级**：清单（`inventory`：system、IF-MIB、LAG、ENTITY、StackWise、LLDP、CDP）与 FDB 各自独立任务，默认 300 s，下限 60 s，上限 24 h。指标类高频数据（ICMP 1–5 s、接口计数器 10–30 s）继续由 Prometheus 抓取，不由 V2 轮询；V2 不对任何目标做 5 s / 15 s 一刀切轮询。
+
+**调度器**：全局、每 Workspace、每来源、每目标（默认 1，即同一目标不重叠）四级预算；降级任务（上次失败，或上次成功但耗时超过其截止时间一半）合计最多占全局预算的 25%，不可达目标与“慢但仍应答”的目标都不能饿死健康目标。到期事件进入有界就绪队列（默认 4096），满则丢弃并计数；任务仍在运行或排队时到期记为 `skipped_overlap`。每次运行有截止时间（`min(周期/2, 2 m)`）；失败按 `周期×2^(n-1)` 退避（上限 30 m），成功即复位；首次运行按任务键散列错开。计划替换按任务版本比对，未变任务保持节奏，被移除或变更的运行中任务被取消。网络等待从不发生在 SQLite 事务内：采集完成后才以独立超时（默认 10 s）调用接入。
+
+**SNMP 边界**：每请求超时 2 s、重试 0、GETBULK 重复数 25（tooBig 时减半）、单 GET 至多 16 个 OID、单次 walk 至多 20000 行与 2000 步、单次运行至多 4000 个请求与 16 MiB 响应。OID 不递增、原地循环立即以协议错误终止；离开子树或 endOfMibView 正常结束。
+
+**分节语义与接入质量**：每节独立给出 complete / empty / unsupported（探针标量不存在）/ truncated / timeout / error / parse_error。只有 IF-MIB 完整、非空且行数等于 ifNumber 时才声明 `complete_interfaces`；`complete_components` 在 B1 从不声明。任一节非完整时整次接入质量为 partial（系统 GET 失败则不提交）；超时或部分 walk 从不表示端口或部件消失。
+
+**启动纪元**：sysUpTime 与上次观测比较：同一纪元、32 位回绕（497 天周期）、重启（推算启动时刻晚于上次所见减容差）或无法判断（纪元名带 `-u` 后缀）。进程重启后纪元从清单中该来源最近一次观测恢复，不会误报重启。
+
+**不写放大**：内容（除 `observed_at` 外的全部字段）与质量都未变的观测在 15 m 刷新间隔内不重复提交，计数为 `intake_unchanged_suppressed`；纪元、接口、身份、部件或质量任何变化在下一次运行即提交。邻居证据只在变化或保持时间过半时重交。
+
+**邻居与 FDB**：LLDP 本端端口按 ifIndex 与名称一致或唯一名称解析；远端只按设备自报且校验过的 MAC 型 chassis ID 解析，绝不按 IP 或名称合并身份；CDP 只作未验证证据。LLDP 与 CDP 同名去重，冲突显式标记。保持时间为 3 个清单周期，过期由 `ExpireLinks` 处理；迟到证据不回滚，单向邻居保持单向。FDB 只取 learned 条目，缓存按设备数、每设备条目与年龄有界；完整读取替换、部分读取只增、迟到读取忽略。不做 AP 定位。
+
+**Prometheus / Blackbox 模板（B1）**：模板按 job 绑定可信地址标签（由 relabel 从抓取目标写入的 `target_ip` 或 `instance`、SNMP 索引 `ifIndex`；`display_name`、file_sd 元数据从不作为身份）。
+
+| 模板 | job | 地址标签 | 表达式 |
+| --- | --- | --- | --- |
+| `icmp_core` / `icmp_dist` / `icmp_fw` / `icmp_fw_unit` / `icmp_srv` | `infra-{core,dist,fw,fw-unit,srv}-ping` | `target_ip` | `probe_success`（ICMP 回复）、`probe_duration_seconds`、`up`（Exporter 抓取） |
+| `switch_uptime_raw` | `infra-switch-snmp` | `target_ip` | 原始 `sysUpTime` |
+| `switch_port_traffic` | `infra-switch-ifmib` | `target_ip` + `ifIndex` | 2 m rate ×8 与原始计数器 |
+| `firewall_interface_traffic` | `firewall-snmp` | `instance` + `ifIndex` | 1 m rate ×8 |
+
+ICMP 模板只能绑定 Blackbox 模块为 icmp 的固定 job（静态校验），因此应用探测（http_2xx 等）失败永远不会读成 ICMP 丢包。Exporter 抓取失败时探测样本缺失，结果为 Unknown（no_data），从不补 0；`up=0` 说明原因。
+
+**计数器语义**（`internal/ingest/counter`）：正常、32 位回绕（同一纪元且速率在上限内）、64 位下降即 reset（Counter64 不可能在轮询间回绕）、纪元不同即重启、间隔超过上限即 gap、其余下降为无法判断；只有正常与回绕给出增量。原始值与其采样时刻保留，速率按原始采样时刻计算，不用查询求值时刻；Prometheus 以 float64 存储，超过 2^53 的计数器值视为失真。
+
+**自监控**：`GET /api/v2/system/collection`（`audit.read`；关闭时返回 `{"enabled":false}`）给出调度快照（队列、在途、峰值、按来源/类别的状态、错误类别、请求数、字节数、耗时与延迟直方图）、证据缺口、纪元判定、接入质量与处置、FDB 缓存统计；`GET /api/v2/workspaces/{ws}/collection/targets` 给出该 Workspace 每个任务的状态。统计只按固定的来源、类别、状态与错误类别聚合（错误类别至多 32 种），从不以目标地址或设备 ID 作标签；没有数据的任务显示为从未运行，不推断为健康。统计在内存中，不写 SQLite。

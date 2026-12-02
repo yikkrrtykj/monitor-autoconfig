@@ -7,9 +7,10 @@
 //
 //   - Budgets: global, per Workspace, per source and per target in-flight
 //     limits; a task waiting on a budget never blocks a task that fits.
-//   - Failing tasks (last run failed) may hold at most FailingShare of the
-//     global budget, so slow or unreachable targets cannot starve healthy
-//     ones.
+//   - Degraded tasks (last run failed, or succeeded but took more than
+//     half its deadline) may hold at most FailingShare of the global
+//     budget, so unreachable targets and slow-but-answering targets cannot
+//     starve healthy ones.
 //   - A task that is still queued or running when its next occurrence is
 //     due skips that occurrence (counted); occurrences never pile up.
 //   - The ready queue is bounded; a full queue drops the occurrence
@@ -133,6 +134,9 @@ type entry struct {
 	removed   bool
 	cancel    context.CancelFunc
 	failures  int
+	// slow: the last completed run succeeded but used more than half of
+	// its deadline (B1-8: slow targets must not starve healthy ones).
+	slow bool
 	// Last outcome (per task: bounded by MaxTasks).
 	lastStatus, lastCategory string
 	lastRun, lastSuccess     time.Time
@@ -385,7 +389,7 @@ func (s *Scheduler) fits(e *entry) bool {
 		s.perSource[k.Source] >= s.cfg.PerSource || s.perTarget[k.Workspace+"|"+k.Target] >= s.cfg.PerTarget {
 		return false
 	}
-	if e.failures > 0 {
+	if e.degraded() {
 		limit := max(1, int(float64(s.cfg.Global)*s.cfg.FailingShare))
 		if s.failingIn >= limit {
 			return false
@@ -423,7 +427,7 @@ func (s *Scheduler) dispatchLocked(now time.Time) {
 func (s *Scheduler) startLocked(e *entry, now time.Time) {
 	k := e.task.Key
 	e.queued, e.running = false, true
-	failing := e.failures > 0
+	failing := e.degraded()
 	s.inflight++
 	s.perWS[k.Workspace]++
 	s.perSource[k.Source]++
@@ -453,6 +457,9 @@ func (s *Scheduler) startLocked(e *entry, now time.Time) {
 		s.finish(e, failing, out, time.Since(started))
 	}()
 }
+
+// degraded reports whether the task counts against the failing share.
+func (e *entry) degraded() bool { return e.failures > 0 || e.slow }
 
 func safeRun(ctx context.Context, fn RunFunc, info RunInfo) (out Outcome) {
 	defer func() {
@@ -504,6 +511,7 @@ func (s *Scheduler) finish(e *entry, failing bool, out Outcome, dur time.Duratio
 		}
 	case out.Status == StatusOK || out.Status == StatusPartial:
 		e.failures = 0
+		e.slow = dur > e.task.Timeout/2
 	}
 	e.lastStatus, e.lastCategory, e.lastRun = out.Status, out.ErrorCategory, now
 	if out.Status == StatusOK || out.Status == StatusPartial {

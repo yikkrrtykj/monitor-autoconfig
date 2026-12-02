@@ -46,6 +46,11 @@ type Deps struct {
 	Epochs       *snmp.EpochTracker
 	// SubmitTimeout bounds the intake write after the network work.
 	SubmitTimeout time.Duration
+	// UnchangedRefresh is how long an observation whose content (all but
+	// observed_at) and quality are unchanged is not resubmitted (B1-7: no
+	// SQLite write amplification). Any change (boot epoch, interfaces,
+	// identity, components, quality) is submitted at once. Default 15m.
+	UnchangedRefresh time.Duration
 }
 
 // Engine runs the collection plan.
@@ -55,12 +60,19 @@ type Engine struct {
 	mu           sync.Mutex
 	active       map[string]Workspace // applied Workspaces
 	devices      map[string]string    // ws|address -> device ID from the last accepted observation
+	submitted    map[string]obsMemo   // ws|address -> last submitted observation content
 	linkMemo     map[string]linkMemo  // ws|device|local port -> last submitted neighbour
 	counters     map[string]int64     // fixed counter names
 	gaps         map[string]int64     // evidence gaps by fixed reason
 	verdicts     map[string]int64     // boot epoch verdicts
 	qualities    map[string]int64     // intake qualities submitted
 	dispositions map[string]int64
+}
+
+type obsMemo struct {
+	fingerprint string
+	sent        time.Time
+	device      string
 }
 
 type linkMemo struct {
@@ -76,7 +88,10 @@ func NewEngine(d Deps) *Engine {
 	if d.SubmitTimeout <= 0 {
 		d.SubmitTimeout = 10 * time.Second
 	}
-	return &Engine{d: d, active: map[string]Workspace{}, devices: map[string]string{}, linkMemo: map[string]linkMemo{},
+	if d.UnchangedRefresh <= 0 {
+		d.UnchangedRefresh = 15 * time.Minute
+	}
+	return &Engine{d: d, active: map[string]Workspace{}, devices: map[string]string{}, submitted: map[string]obsMemo{}, linkMemo: map[string]linkMemo{},
 		counters: map[string]int64{}, gaps: map[string]int64{}, verdicts: map[string]int64{}, qualities: map[string]int64{},
 		dispositions: map[string]int64{}}
 }
@@ -152,6 +167,7 @@ func (e *Engine) forgetWorkspace(ws string) {
 func (e *Engine) forgetTargetLocked(ws, address string) {
 	key := ws + "|" + address
 	delete(e.devices, key)
+	delete(e.submitted, key)
 	e.d.Epochs.Forget(key)
 	e.d.FDB.Forget(ws, address)
 }
@@ -277,6 +293,22 @@ func (e *Engine) runInventory(ctx context.Context, ws string, t Target, caps map
 		e.count(e.gaps, k, int64(n))
 	}
 	e.count(e.verdicts, conv.Verdict, 1)
+	key := ws + "|" + address
+	fp := contentFingerprint(conv.Envelope)
+	now := time.Now()
+	e.mu.Lock()
+	memo, seen := e.submitted[key]
+	refresh := e.d.UnchangedRefresh
+	e.mu.Unlock()
+	if seen && fp != "" && memo.fingerprint == fp && now.Sub(memo.sent) < refresh {
+		// Nothing changed since the last accepted submission: the scheduler
+		// status shows the run; SQLite is not written again.
+		e.count(e.counters, "intake_unchanged_suppressed", 1)
+		if memo.device != "" {
+			e.submitNeighbors(sub, ws, memo.device, t, r)
+		}
+		return out
+	}
 	res, err := e.d.Intake.Submit(sub, conv.Envelope)
 	if err != nil {
 		e.count(e.counters, "intake_errors", 1)
@@ -286,6 +318,11 @@ func (e *Engine) runInventory(ctx context.Context, ws string, t Target, caps map
 	e.count(e.qualities, conv.Envelope.Quality, 1)
 	e.count(e.dispositions, res.Ingest.Disposition, 1)
 	device := res.Ingest.Decision.DeviceID
+	if res.Ingest.Disposition != inventory.DispositionLate {
+		e.mu.Lock()
+		e.submitted[key] = obsMemo{fingerprint: fp, sent: now, device: device}
+		e.mu.Unlock()
+	}
 	if device == "" {
 		// Review or rejected: the device is not resolved, so neither are
 		// its neighbours.
@@ -297,6 +334,18 @@ func (e *Engine) runInventory(ctx context.Context, ws string, t Target, caps map
 	e.mu.Unlock()
 	e.submitNeighbors(sub, ws, device, t, r)
 	return out
+}
+
+// contentFingerprint identifies an envelope's content without its
+// observation time; empty when it cannot be computed (always submit).
+func contentFingerprint(env intake.Envelope) string {
+	obs := env.Observation
+	obs.ObservedAt = time.Time{}
+	fp, _, err := intake.Fingerprint(obs)
+	if err != nil {
+		return ""
+	}
+	return env.Quality + "|" + fp
 }
 
 // submitNeighbors hands resolvable LLDP neighbours to the B0 link intake,

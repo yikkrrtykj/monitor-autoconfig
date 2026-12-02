@@ -13,6 +13,7 @@ import (
 	"github.com/gosnmp/gosnmp"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect/sched"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/identity"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/intake"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/snmp"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/snmp/snmptest"
@@ -364,5 +365,65 @@ func TestParseFile(t *testing.T) {
 				t.Fatalf("%s: error leaks the community: %v", name, err)
 			}
 		}
+	}
+}
+
+// B1-7: an unchanged observation is not written again within the refresh
+// interval; a change (here the hostname) is submitted at the next poll,
+// and the refresh interval bounds how long an unchanged device goes
+// without an accepted observation.
+func TestUnchangedObservationsAreNotRewritten(t *testing.T) {
+	r := setup(t)
+	r.engine.d.UnchangedRefresh = time.Hour
+	if err := r.engine.Apply(context.Background(), r.plan(100*time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	obsRows := func() int {
+		return count(t, r.store, `SELECT count(*) FROM device_observations WHERE workspace_id='ws-a'`)
+	}
+	waitFor(t, "first observations", func() bool { return obsRows() == 2 })
+	waitFor(t, "suppressed polls", func() bool { return r.engine.Status().Counters["intake_unchanged_suppressed"] >= 6 })
+	if n := obsRows(); n != 2 {
+		t.Fatalf("unchanged observations rewritten: %d rows", n)
+	}
+	table := loadFixture(t, "synthetic-cisco-access.snmprec")
+	table["1.3.6.1.2.1.1.5.0"] = snmptest.Value{Type: gosnmp.OctetString, Value: []byte("synthetic-access-renamed")}
+	r.access.SetTable(table)
+	waitFor(t, "changed observation submitted", func() bool {
+		return count(t, r.store, `SELECT count(*) FROM device_observations WHERE workspace_id='ws-a' AND json_extract(evidence, '$.hostname')='synthetic-access-renamed'`) == 1
+	})
+	// Refresh: with a short interval unchanged observations are accepted
+	// again, at most once per interval per target.
+	before := obsRows()
+	r.engine.mu.Lock()
+	r.engine.d.UnchangedRefresh = 300 * time.Millisecond
+	r.engine.mu.Unlock()
+	time.Sleep(1300 * time.Millisecond)
+	got := obsRows() - before
+	if got < 2 || got > 2*6 {
+		t.Fatalf("refresh wrote %d observations in 1.3s for 2 targets (interval 300ms)", got)
+	}
+}
+
+// The suppression key covers content and quality but not the time: a
+// partial run followed by a complete one with the same content must be
+// submitted (it is what allows completeness to be claimed).
+func TestContentFingerprint(t *testing.T) {
+	env := intake.Envelope{Workspace: "ws-a", Collector: CollectorID, Quality: intake.QualityPartial,
+		Observation: identity.Observation{ObservedAt: time.Unix(100, 0), Source: "snmp", ManagementAddress: "192.0.2.1", BootEpoch: "sb-1", Kind: "switch", Role: "access"}}
+	later := env
+	later.Observation.ObservedAt = time.Unix(400, 0)
+	if contentFingerprint(env) != contentFingerprint(later) {
+		t.Fatal("observation time changes the content key")
+	}
+	complete := later
+	complete.Quality = intake.QualityComplete
+	if contentFingerprint(env) == contentFingerprint(complete) {
+		t.Fatal("quality is not part of the content key")
+	}
+	rebooted := later
+	rebooted.Observation.BootEpoch = "sb-2"
+	if contentFingerprint(env) == contentFingerprint(rebooted) {
+		t.Fatal("boot epoch is not part of the content key")
 	}
 }

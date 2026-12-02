@@ -16,20 +16,20 @@
 
 | job | 组件 / 模块 | 周期（默认） | 目标来源 | 地址标签 | 指标与类型 | V2 适配器 | 状态 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `infra-isp-ping` | Blackbox icmp | 1 s（`ISP_PING_SCRAPE_INTERVAL`） | `ISP_PING` + `isp_targets.json`（file_sd，ISP 发现） | `target_ip` | `probe_success` gauge 0/1，`probe_duration_seconds`，`probe_icmp_duration_seconds{phase}` | `infra_icmp`（job 由角色映射） | B1 实现（模板）；ISP 业务 B2 |
-| `infra-core-ping` | Blackbox icmp | 2 s（`INFRA_PING_SCRAPE_INTERVAL`） | `CORE_SWITCH_PING` | `target_ip` | 同上 | `infra_icmp` | B1 实现 |
-| `infra-dist-ping` | Blackbox icmp | 2 s | `DIST_SWITCH_PING` + `switch_targets.json` | `target_ip` | 同上 | `infra_icmp` | B1 实现 |
-| `infra-fw-ping` | Blackbox icmp | 2 s | `FIREWALL_PING`（VIP） | `target_ip` | 同上 | `infra_icmp` | B1 实现 |
-| `infra-fw-unit-ping` | Blackbox icmp | 2 s | `FIREWALL_UNIT_SNMP_TARGETS`（物理单元） | `target_ip` | 同上 | `infra_icmp`（HA 单元归属 B2） | B1 映射 |
-| `infra-srv-ping` | Blackbox icmp | 2 s | `SERVER_PING` | `target_ip` | 同上 | `infra_icmp` | B1 实现 |
+| `infra-isp-ping` | Blackbox icmp | 1 s（`ISP_PING_SCRAPE_INTERVAL`） | `ISP_PING` + `isp_targets.json`（file_sd，ISP 发现） | `target_ip` | `probe_success` gauge 0/1，`probe_duration_seconds`，`probe_icmp_duration_seconds{phase}` | ICMP 模板族（job 已列入 ICMP 白名单） | B1 映射；ISP 模板与业务 B2 |
+| `infra-core-ping` | Blackbox icmp | 2 s（`INFRA_PING_SCRAPE_INTERVAL`） | `CORE_SWITCH_PING` | `target_ip` | 同上 | `icmp_core` | B1 实现（隔离 Blackbox，`TestRealBlackbox`） |
+| `infra-dist-ping` | Blackbox icmp | 2 s | `DIST_SWITCH_PING` + `switch_targets.json` | `target_ip` | 同上 | `icmp_dist` | B1 实现（模板单测） |
+| `infra-fw-ping` | Blackbox icmp | 2 s | `FIREWALL_PING`（VIP） | `target_ip` | 同上 | `icmp_fw` | B1 实现（隔离 Blackbox；真实丢包仅 CI runner 可验证） |
+| `infra-fw-unit-ping` | Blackbox icmp | 2 s | `FIREWALL_UNIT_SNMP_TARGETS`（物理单元） | `target_ip` | 同上 | `icmp_fw_unit`（HA 单元归属 B2） | B1 实现（模板单测） |
+| `infra-srv-ping` | Blackbox icmp | 2 s | `SERVER_PING` | `target_ip` | 同上 | `icmp_srv` | B1 实现（隔离 Blackbox：Exporter 不可达 = Unknown） |
 | `infra-ap-ping` | Blackbox icmp | 5 s | `ap-ping-targets.json`（Collector 原子发布） | `target_ip` | 同上 | AP ICMP 独立任务（B2 无线） | B1 映射 |
-| `infra-switch-snmp` | SNMP Exporter `system_uptime`（GET sysUpTime、sysName） | 600 s | 核心 + 分布 + `switch_targets.json` | `target_ip` | `sysUpTime` gauge（百分之一秒，TimeTicks 32 位），`sysName` info | `device_uptime` | B1 实现 |
-| `infra-fw-snmp` / `infra-fw-unit-snmp` | `system_uptime` | 600 s | 防火墙 VIP / 单元 | `target_ip` | 同上 | `device_uptime` | B1 实现（VIP 与单元区分属 B2） |
-| `infra-fw-ha-snmp` | `hillstone_ha`（GET 1.3.6.1.4.1.28557.2.2.1.8.0） | 60 s | 防火墙物理单元 | `target_ip` | `sysHAStatus` gauge（0 none…4 master，6 AA） | `firewall_ha_state` | B1 实现（模板）；HA 判定 B2 |
-| `infra-switch-ifmib` | `if_mib, if_stack` | 30 s | `INTERCONNECT_SNMP_TARGETS`（默认核心） | `target_ip` | IF-MIB 计数器（`ifHCInOctets` 等 counter）、`ifOperStatus`、`ifStackStatus`、`pagpGroupIfIndex`、`dot3adAgg*` | `switch_port_traffic`、`interface_errors` | B1 实现（模板）；B/C 流量 B2 |
+| `infra-switch-snmp` | SNMP Exporter `system_uptime`（GET sysUpTime、sysName） | 600 s | 核心 + 分布 + `switch_targets.json` | `target_ip` | `sysUpTime` gauge（百分之一秒，TimeTicks 32 位），`sysName` info | `switch_uptime_raw`（原始值，不换算） | B1 实现（模板单测；真实标签待证） |
+| `infra-fw-snmp` / `infra-fw-unit-snmp` | `system_uptime` | 600 s | 防火墙 VIP / 单元 | `target_ip` | 同上 | 防火墙 uptime 模板（VIP 与单元区分） | B1 映射；模板 B2 |
+| `infra-fw-ha-snmp` | `hillstone_ha`（GET 1.3.6.1.4.1.28557.2.2.1.8.0） | 60 s | 防火墙物理单元 | `target_ip` | `sysHAStatus` gauge（0 none…4 master，6 AA） | HA 状态模板 | B1 映射；模板与 HA 判定 B2 |
+| `infra-switch-ifmib` | `if_mib, if_stack` | 30 s | `INTERCONNECT_SNMP_TARGETS`（默认核心） | `target_ip` | IF-MIB 计数器（`ifHCInOctets` 等 counter）、`ifOperStatus`、`ifStackStatus`、`pagpGroupIfIndex`、`dot3adAgg*` | `switch_port_traffic`（2 m rate + 原始计数器） | B1 实现（模板单测）；B/C 流量 B2 |
 | `infra-switch-stackwise` | `cisco_stackwise` | 60 s | 仅 `stackwise_targets.json`（成员数 > 1 的已确认堆叠） | `target_ip` | `cswSwitchNumCurrent`、`cswSwitchRole`、`cswSwitchState`（索引 entPhysicalIndex）、`cswRingRedundant` | 专项 SNMP `stackwise` 证据 | B1 实现（专项采集）；现场能力待证 |
 | `infra-switch-resources` | `cisco_resources` | 120 s | 核心 + 分布 + 发现 | `target_ip` | `cpmCPUTotal5min(Rev)`、`ciscoMemoryPool{Used,Free}` gauge | B2 资源模板 | B1 映射 |
-| `firewall-snmp` | `if_mib` | 全局 10 s | `FIREWALL_SNMP_TARGETS` | **`instance`（= 地址，无 `target_ip`）** | IF-MIB 计数器 | `wan_traffic`（target + ifIndex） | B1 实现（模板）；WAN 定容 B2 |
+| `firewall-snmp` | `if_mib` | 全局 10 s | `FIREWALL_SNMP_TARGETS` | **`instance`（= 地址，无 `target_ip`）** | IF-MIB 计数器 | `firewall_interface_traffic`（instance + ifIndex，1 m rate） | B1 实现（模板单测）；WAN 定容 B2 |
 | `player-ping` | Blackbox icmp | 5 s | `player_targets.json`（选手目标生成） | **`instance`（= 地址）**，另 `ip_last`、file_sd 标签 `team`/`seat`/`network`/`switch` | `probe_success` 等 | 选手模板 | B1 映射（B3） |
 | `custom-ping` | Blackbox icmp | 2 s，超时 2 s | `custom_targets.json`（Platform 原子发布） | **`target_ip`**；`instance` = `custom_id` | `up`、`probe_success`、`probe_icmp_duration_seconds` | Ping 模板 | B1 映射（B3） |
 | `unifi` | Unpoller `v2.15.3` | 5 s（`UNIFI_SCRAPE_INTERVAL`） | 控制器 | 控制器名、AP 名/MAC（非设备绑定） | `unifi_device_*` 等 | 无线适配 | 待证（真实标签需现场样本）；B2 |
@@ -61,7 +61,7 @@ V1 **没有**读取 ENTITY-MIB。Stack 只来自 CISCO-STACKWISE-MIB；成员序
 | V1 源码 | 来源 | 语义 | V2 处置 | 状态 |
 | --- | --- | --- | --- | --- |
 | `platform_api/custom_ping_dns.py` | dnspython A 记录（不用缓存，最多 64 个应答，私有网段策略，并发 8） | 解析结果按代次发布为 ICMP 目标；NXDOMAIN 与解析器错误分开 | B3 Ping/DNS | B1 映射 |
-| `platform_api/network_ha.py` | `sysHAStatus{job="infra-fw-ha-snmp",target_ip=~…}` | 单元 HA 角色 | B2 HA | B1 映射（模板已实现） |
+| `platform_api/network_ha.py` | `sysHAStatus{job="infra-fw-ha-snmp",target_ip=~…}` | 单元 HA 角色 | B2 HA | B1 映射 |
 | `platform_api/traffic_bc.py` | remote_ob：`firewall-snmp` + `instance`，最大陈旧 40 s；business_vlan：`infra-switch-ifmib` + `target_ip`，95 s | 原始计数器 query_range，**不使用 rate() 的 reset 自愈** | B2 B/C 流量，消费 `counter` 包的显式 reset/回绕/重启判定 | B1 实现（计数器语义）；业务 B2 |
 | `bigscreen/api.js` WAN | `rate(ifHC*{job="firewall-snmp",instance,ifIndex}[1m])*8` | WAN 速率按目标 + ifIndex | B2 WAN | B1 映射 |
 | `platform_api/network_ports.py` | `rate(…[5m])*8` | 端口面板 | `interface_traffic` | B0 已实现 |
@@ -85,3 +85,18 @@ V1 **没有**读取 ENTITY-MIB。Stack 只来自 CISCO-STACKWISE-MIB；成员序
 * SNMPv3：V1 无证据，B1 不启用。
 * Unpoller 指标与 AP 身份的真实标签。
 * Hillstone 固件的 HA 状态枚举实际取值。
+
+## 6. 设备 / MIB 能力矩阵
+
+B1 的 SNMP 采集按能力分节（`system`、`ifmib`、`lag`、`entity`、`stackwise`、`lldp`、`cdp`、`fdb`），每节独立给出 complete / empty / unsupported / truncated / timeout / error / parse_error。下表只记录**已有证据**；没有现场证据的一律 Unknown，不由型号名推断。
+
+| 设备 / 来源 | system | ifmib | lag | entity | stackwise | lldp | cdp | fdb | 证据 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 合成 Cisco 堆叠（`fixtures/v2/b1-snmp/synthetic-cisco-stack`） | 支持 | 支持 | 支持 | 支持 | 支持 | 支持 | 支持 | 支持 | snmpsim 1.1.7 与进程内代理逐项一致（`TestRealSNMPSim`） |
+| 合成 Cisco 接入（`synthetic-cisco-access`） | 支持 | 支持 | 支持 | 支持 | 无（unsupported） | 支持 | 支持 | 支持 | 同上 |
+| 合成 Hillstone（`synthetic-hillstone`） | 支持 | 支持 | — | — | 无 | 无 | 无 | — | 同上 |
+| net-snmp snmpd（Linux 主机 MIB） | 支持 | 支持 | — | — | unsupported | unsupported | unsupported | — | `TestRealSnmpd` |
+| V1 去标识 Cisco 2960X / 3850 / C1000 walk | 无样本 | 部分列 | 2960X：PAgP / LACP 父口可解析（ifType 为测试补充） | 无样本 | 无样本 | 仅 3850 有片段 | 仅 3850 有片段 | 仅 3850 有片段 | V1 `tests/fixtures/snmp` 文本 walk；只证明字段形状，不证明设备能力 |
+| 任何真实现场型号 | Unknown | Unknown | Unknown | Unknown | Unknown | Unknown | Unknown | Unknown | 待证（D1 现场证据） |
+
+SNMPv3：UNVERIFIED，B1 配置只接受 v2c。合成夹具使用 sysObjectID `.65535`、文档 MAC 块 `00:00:5e:00:53:xx` 与 TEST-NET 地址，不代表任何真实设备。

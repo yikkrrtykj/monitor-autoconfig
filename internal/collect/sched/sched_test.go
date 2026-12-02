@@ -186,6 +186,44 @@ func TestSlowTargetsDoNotStarveHealthy(t *testing.T) {
 	}
 }
 
+// Slow targets that still answer (each run uses most of its deadline) are
+// degraded: they share the failing budget and cannot hold every slot.
+func TestSlowButAnsweringTargetsDoNotStarveHealthy(t *testing.T) {
+	c := testConfig()
+	c.Global, c.FailingShare = 4, 0.5
+	s := newSched(t, c)
+	healthy := make([]atomic.Int64, 10)
+	var tasks []Task
+	for i := 0; i < 10; i++ {
+		tasks = append(tasks, task("ws", fmt.Sprintf("slow%d", i), "identity", 20*time.Millisecond, 100*time.Millisecond,
+			func(ctx context.Context, _ RunInfo) Outcome {
+				select {
+				case <-ctx.Done():
+				case <-time.After(80 * time.Millisecond):
+				}
+				return Outcome{Status: StatusOK}
+			}))
+		i := i
+		tasks = append(tasks, task("ws", fmt.Sprintf("ok%d", i), "inventory", 20*time.Millisecond, 100*time.Millisecond,
+			func(ctx context.Context, _ RunInfo) Outcome {
+				healthy[i].Add(1)
+				return Outcome{Status: StatusOK}
+			}))
+	}
+	if err := s.Replace("ws", tasks); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Second)
+	for i := range healthy {
+		if n := healthy[i].Load(); n < 30 {
+			t.Fatalf("healthy task %d starved by slow successful targets: %d runs", i, n)
+		}
+	}
+	if snap := s.Snapshot(); snap.FailingIn > 2 {
+		t.Fatalf("degraded in flight %d", snap.FailingIn)
+	}
+}
+
 func TestBackoffIsBoundedAndResets(t *testing.T) {
 	c := testConfig()
 	c.MaxBackoff = 80 * time.Millisecond
@@ -202,15 +240,19 @@ func TestBackoffIsBoundedAndResets(t *testing.T) {
 	})}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(600 * time.Millisecond)
+	time.Sleep(time.Second)
 	failing := runs.Load()
-	// Without backoff: ~120 runs; with 5,10,20,40,80,80,... ms: about 12.
-	if failing > 20 || failing < 4 {
+	// Without backoff: ~200 runs; with 5,10,20,40,80,80,... ms: about 16.
+	if failing > 25 || failing < 8 {
 		t.Fatalf("failing runs %d", failing)
 	}
 	st := s.Targets("ws")[0]
-	if st.Failures < 4 || st.ErrorCategory != "refused" || st.Status != StatusError {
+	if st.Failures < 8 || st.ErrorCategory != "refused" || st.Status != StatusError {
 		t.Fatalf("target status %+v", st)
+	}
+	// The backoff never exceeds MaxBackoff, however many failures.
+	if wait := time.Until(st.NextDue); wait > c.MaxBackoff+20*time.Millisecond {
+		t.Fatalf("next run in %s after %d failures (cap %s)", wait, st.Failures, c.MaxBackoff)
 	}
 	fail.Store(false)
 	time.Sleep(300 * time.Millisecond)
