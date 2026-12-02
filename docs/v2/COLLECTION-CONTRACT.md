@@ -38,11 +38,13 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 
 ## Prometheus 查询底座（B0-4）
 
-- 只有服务端模板：`interface_traffic`、`interface_errors`、`device_scrape_up`、`interface_traffic_recorded`（代表性模板；WAN、HA、Tunnel、SVI、Ping、DNS 与选手适配属正式 B 阶段）。请求只能指定模板、本 Workspace 的设备或端口、时间范围与步长；任何 PromQL、匹配器或额外参数一律拒绝。
+- 只有服务端模板：B0 代表性模板 `interface_traffic`、`interface_errors`、`device_scrape_up`、`interface_traffic_recorded`；B1 V1 合同模板见下文“B1 采集运行时”（WAN、HA、Tunnel、SVI、DNS 与选手业务属 B2/B3）。请求只能指定模板、本 Workspace 的设备或端口、时间范围与步长；任何 PromQL、匹配器或额外参数一律拒绝。
 - 指标允许名单固定在代码中；选择器只用精确匹配，标签名来自合同（`prometheus_target_label`，默认 `instance`；`prometheus_ifindex_label`，默认 `ifIndex`；模板固定标签，如 `job="snmp"`），值来自已校验的地址与 ifIndex，并按 PromQL 字符串规则转义。
 - 绑定：按查询时间范围读取该设备管理地址与该端口 ifIndex 的有效窗，形成若干段，每段单独查询。每段记录真实绑定起点 `binding_from`（不随查询范围裁剪），据此判定数据归属（B0-R01）：
   - 一个求值时刻 t 的点只有在其全部源样本都属于本绑定时才返回，即 t − horizon ≥ binding_from（Prometheus 窗口与 lookback 都是左开区间）；
-  - horizon 的取值：原始 rate 为 rate 窗口；原始瞬时选择器（gauge）为 lookback；Recording Rule 为 lookback 加规则窗口，无论规则在何时求值都成立；
+  - horizon 的取值：原始 rate 为 rate 窗口；原始瞬时选择器（gauge 或原始计数器）为 lookback；Recording Rule 为 lookback 加规则窗口，无论规则在何时求值都成立；
+  - 一个模板含多条表达式时，模板 horizon 取各表达式 horizon 的最大值（B1-R01）：归属起点、其他持有者拒绝、绑定读取范围与缓存键对同一模板的所有序列一致，混合 rate 与原始选择器的模板按较长的 lookback 判定；
+  - Prometheus 2.x 的窗口左闭（[t − W, t]），3.x 左开；持有窗口为 [valid_from, valid_to)，重叠判定对两种语义都保守，两版本最多在同一持有者内部多返回一个边界时刻；
   - lookback 取 `prometheus_lookback_delta`（默认 5 分钟），并随每个请求以 `lookback_delta` 参数发给 Prometheus（B0-R09）：Prometheus 实际使用的 lookback 就是归属规则假定的值，与其 `--query.lookback-delta` 配置无关，不依赖手工同步。已在 Prometheus 3.5.0 上验证该参数生效；
   - 已结束的窗口为左闭右开，结束时刻属于下一持有者；
   - 查询范围按步长向内对齐，从不扩大；查询时间按毫秒精度传给 Prometheus，返回的点再按同一区间复核；
@@ -75,4 +77,47 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 
 ## 观测接入（B0-6）
 
-见 [数据模型](DATA-MODEL.md)“观测接入合同”。真实 SNMP 采集器与领域接入仍属正式 B 阶段。
+见 [数据模型](DATA-MODEL.md)“观测接入合同”。B1 的真实 SNMP 采集器只经此接入写入清单。
+
+## B1 采集运行时
+
+**开启与配置**：默认关闭（`collection_enabled=false`）。开启时必须给出绝对路径的 `collection_file`（JSON，未知字段拒绝，最大 4 MiB），只在 `serve` 模式运行；文件按 `collection_reload_interval`（默认 1 m）重读，解析失败保留当前计划。每个 Workspace 必须声明 `allowed_cidrs`，目标只能是其中的单播地址，单 Workspace 至多 2000 个目标，同一地址不得重复；同一地址也不得出现在多个 Workspace（重复配置、不同凭据或角色、范围重叠一律整份拒绝，B1-R）：一个采集器只把一个地址当作一个网络端点，B1 不跨 Workspace 共享轮询，因此同一物理目标不会被倍增轮询。凭据只能经 `community_env` 或 `community_file`（文件不得对组或其他用户可读）引用，配置文件、日志、错误与 API 从不包含 community；只接受 SNMP v2c，SNMPv3 为 UNVERIFIED。
+
+**采集周期分级**：清单（`inventory`：system、IF-MIB、LAG、ENTITY、StackWise、LLDP、CDP）与 FDB 各自独立任务，默认 300 s，下限 60 s，上限 24 h。指标类高频数据（ICMP 1–5 s、接口计数器 10–30 s）继续由 Prometheus 抓取，不由 V2 轮询；V2 不对任何目标做 5 s / 15 s 一刀切轮询。
+
+**调度器**：两个池。正常池受全局、每 Workspace、每来源预算约束；降级任务（上次失败，或上次成功但耗时超过槽位保持时间）只在降级池启动，降级池为全局预算的 25%。正常池中的运行最多占用槽位 `min(10 s, 截止时间/2)`：到时若降级池有空位则转入降级池继续，否则被舍弃（取消，记为失败类别 `shed`，不提交），任务退避后只在降级池重试。因此从未运行过、尚不知其慢的目标也不能长期占满槽位；在途运行总数不超过全局预算加降级池；每目标预算（默认 1）计入所有运行，同一目标从不重叠。识别慢目标的代价为每个慢目标首轮占用一次槽位保持时间。到期事件进入有界就绪队列（默认 4096），满则丢弃并计数；任务仍在运行或排队时到期记为 `skipped_overlap`。每次运行有截止时间（`min(周期/2, 2 m)`）；失败按 `周期×2^(n-1)` 退避（上限 30 m），成功即复位；首次运行按任务键散列错开。计划替换按任务版本比对，未变任务保持节奏，被移除或变更的运行中任务被取消；任务版本含凭据内容的进程内随机密钥 HMAC，同名凭据轮换即替换任务，摘要从不出现在日志、API 或事件中。网络等待从不发生在 SQLite 事务内：采集完成后才以独立超时（默认 10 s）调用接入。
+
+**提交窗口与计划代际（B1-R04）**：运行在网络阶段结束后先打开提交窗口，之后的写入（观测、刷新、邻居、FDB 发布）都在窗口内。任务已被移除或替换、已被舍弃、调度器正在停止或运行已过期时，窗口被拒绝，运行不发布任何内容（`commit_refused`）；打开窗口的运行不会再被舍弃。`Apply` 先校验整份计划（含跨 Workspace 规则与 Workspace 状态），再一次性替换（`ReplaceAll`），并且只在所有被移除或变更任务的开放窗口结束后返回——这是线性化点：返回之后旧计划的任何内容（含邻居与 FDB 缓存）都不会再发布，随后才清理被移除目标的缓存。任何失败都保留整份旧计划，状态显示 `previous_kept`（`GET /api/v2/system/collection` 的 `plan`），不存在部分新、部分旧的计划。Workspace 在窗口打开后才被停用时，接入、刷新与链路写入在同一写事务内核对 Workspace 为 active 并拒绝。每目标预算按物理目标（来源 + 地址）跨 Workspace 计算。
+
+**SNMP 边界**：每请求超时 2 s、重试 0、GETBULK 重复数 25（tooBig 时减半）、单 GET 至多 16 个 OID、单次 walk 至多 20000 行与 2000 步、单次运行至多 4000 个请求与 16 MiB 响应。OID 不递增、原地循环立即以协议错误终止；离开子树或 endOfMibView 正常结束。
+
+**分节语义与接入质量**：每节独立给出 complete / empty / unsupported（探针标量不存在）/ truncated / timeout / error / parse_error。只有 IF-MIB 完整、非空且行数等于 ifNumber 时才声明 `complete_interfaces`；`complete_components` 在 B1 从不声明。任一节非完整时整次接入质量为 partial（系统 GET 失败则不提交）；超时或部分 walk 从不表示端口或部件消失。
+
+**启动纪元**：sysUpTime 与上次观测比较：同一纪元、32 位回绕（497 天周期）、重启（推算启动时刻晚于上次所见减容差）或无法判断（纪元名带 `-u` 后缀）。进程重启后纪元基线只取地址持有者的 live 观测（且是本来源对本地址的观测）；live view 只随已接受观测前进，迟到、隔离（待审）与冲突记录不会覆盖基线，没有这样的观测就没有基线（首次判定，不报重启）。
+
+**低写刷新（B1-R03）**：内容（除 `observed_at` 外的全部字段）与质量都未变的已识别设备观测，在 15 m 刷新间隔内走 `RefreshObservation`：同一写事务内重新核对 Workspace、基准观测、来源/地址/内容/质量/纪元、设备状态、基准之后无人工决定或冲突标记、地址持有与水位，然后只推进 `devices.last_seen_at` 与 live view 的 `last_success_at`、`refresh_count`（计数 `observations_refreshed`）；不写观测日志与证据，不推进状态 revision，迟到不回滚。任何一项无法证明即 `stale_base`，按原因计入 `refresh_stale` 并立即走完整接入。live view 分开四个时间：最近完整持久化观测、最近成功采集、内容最近变化、稳定身份最近确认。隔离（待审）观测不走刷新，只在刷新间隔内、且其依赖状态不变时抑制重复提交（`intake_unchanged_suppressed`），从不视为已确认：接入事务内记下状态令牌（审查状态与处理结果、地址持有者及每个候选设备的身份状态与生命周期），每次抑制前一次只读比对；人工决定、冲突标记、退役或持有者变化后令牌不同，立即完整提交（`isolation_changed`）。内存中的提交记录在进程重启后为空，重启后第一次运行做一次完整接入，数据库中的四个时间语义不变。纪元、接口、身份、部件或质量任何变化在下一次运行即完整提交。邻居证据只在变化或保持时间过半时重交。
+
+**邻居与 FDB**：LLDP 本端端口按 ifIndex 与名称一致或唯一名称解析；远端只按设备自报且校验过的 MAC 型 chassis ID 解析，绝不按 IP 或名称合并身份；CDP 只作未验证证据。LLDP 与 CDP 同名去重，冲突显式标记。保持时间为 3 个清单周期，过期由 `ExpireLinks` 处理；迟到证据不回滚，单向邻居保持单向。FDB（B1-R02）只取状态列明确为 learned(3) 的条目；状态缺失或不可读（`fdb_status_missing`）及其他状态（`fdb_not_learned`）从不当作已学习 MAC。每次读取在提交窗口内从数据库归属：地址持有者为 verified、未退役，其 live 观测是本来源对本地址的观测，且本次读取的 sysObjectID、sysName 相同并延续同一启动纪元时为 confirmed（条目带设备、纪元与当前纪元下 ifIndex 对应的稳定端口；映射已冻结或结束则不给端口）；否则为 unconfirmed 的独立观测（不给设备与端口，不合并，计 `fdb_unconfirmed_attribution`）。归属变化（设备替换、纪元变化、人工决定或冲突）时旧条目全部丢弃，不跨物理设备继承；部分读取只在同一 confirmed 设备与纪元内合并；不晚于上次读取的读取忽略。条目带读取时刻，并逐条绑定读取时其 ifIndex 对应的稳定端口：合并时绑定与新读取映射不一致的旧条目（模块更换、ifIndex 复用、映射冻结或恢复）被丢弃并计 `entries_dropped_port_remap`，旧条目从不因部分读取被归到另一个物理端口。
+
+**FDB 读取时核验（B1 收口）**：缓存只保存每次读取当时证明的内容；对外读取走 `Engine.LookupFDB`，在一个只读事务内重查 Workspace 是否 active，以及每条 confirmed 归属是否仍成立（同一持有者、verified、未退役、live 观测仍是本来源对本地址且同一纪元、ifIndex 仍映射到同一稳定端口）。身份变化（人工确认/拒绝/替换、冲突标记、退役、纪元变化）后以 unconfirmed 返回、不给设备与端口；仅端口映射变化时保留设备、不给端口；两者都把原归属放入 `historical`（`identity_changed` / `port_mapping_changed`），只作历史证据。Workspace 非 active 时不返回任何位置并清空该 Workspace 的条目，重新启用后只有新的读取才会再次提供。
+
+**FDB 发布与 Workspace 停用（B1 收口）**：FDB 只在内存，无法与 Workspace 状态同事务；发布前、发布后各读一次 Workspace 状态。线性化：发布前检查之前提交的停用 → 不发布（`fdb_publish_refused_inactive`）；两次检查之间提交的停用 → 撤回刚发布的条目（`fdb_publish_withdrawn_inactive`）；第二次检查之后提交的停用 → 排在本次发布之后，由 `LookupFDB` 在自己的只读事务里看到并不再提供。观测与邻居写入继续由事务内 `RequireActive` 拒绝；提交窗口栅栏不变。
+
+**FDB 归属的置信度**：confirmed 只表示“系统连续性”（`evidence: system_continuity`）：同一 sysName、sysObjectID，sysUpTime 延续该地址上 verified 设备已接受的启动纪元。FDB 读取不读序列号与 ENTITY，不构成新的物理强身份证据；名称、型号相同且 uptime 与纪元相容的设备更换，要到下一次清单运行才能发现（现场限制）。缓存按每设备（50000）、每 Workspace（250000，至多 2000 台设备；多个 Workspace 持有条目时降为全局上限的等分，超出份额的 Workspace 在下次完整读取时收缩，后到的 Workspace 不会被饿死）与全局（500000 条、4000 台，实测约 470 B/条，满载约 230 MB）有界，超限截断或拒绝并计数，按 MAC 建索引，查询的最长持锁时间可观测；理论上 2000×50000 不是资源目标，不使用外部缓存数据库。共享 FDB 保留；不做 AP 定位。
+
+**硬件端口证据（B1-R05）**：清单读取 ENTITY 后再读 `entAliasMappingIdentifier`（端口实体 → ifIndex）。只有 ENTITY 与别名映射都完整读取、且端口实体沿包含关系到根恰好经过一个 StackWise 成员实体时，接口才标记 `Interface.Component`（该成员）；从不按 ifName 或堆叠号推断。包含链断裂、成环、超过深度上限、成员嵌套，同一 ifIndex 的别名指向不同成员或部分无法证明，以及映射缺失或未完整读取，都不放置接口并计入证据缺口（`port_containment_unproven`、`entity_alias_conflict`、`entity_alias_unavailable`、`entity_alias_incomplete`、`interface_component_unmapped`）；之后按 B0 规则处理（已绑定序列号的端口缺硬件证据即冻结，成员更换则旧端口退役、新端口新建，不继承历史）。模块部件在 B1 仍不上报（部件能力 Unknown）；SNMPv3、CDP 与真实型号仍为 UNVERIFIED/Unknown。
+
+**Prometheus / Blackbox 模板（B1）**：模板按 job 绑定可信地址标签（由 relabel 从抓取目标写入的 `target_ip` 或 `instance`、SNMP 索引 `ifIndex`；`display_name`、file_sd 元数据从不作为身份）。
+
+| 模板 | job | 地址标签 | 表达式 |
+| --- | --- | --- | --- |
+| `icmp_core` / `icmp_dist` / `icmp_fw` / `icmp_fw_unit` / `icmp_srv` | `infra-{core,dist,fw,fw-unit,srv}-ping` | `target_ip` | `probe_success`（ICMP 回复）、`probe_duration_seconds`、`up`（Exporter 抓取） |
+| `switch_uptime_raw` | `infra-switch-snmp` | `target_ip` | 原始 `sysUpTime` |
+| `switch_port_traffic` | `infra-switch-ifmib` | `target_ip` + `ifIndex` | 2 m rate ×8、原始计数器及其源样本时刻（`timestamp()`）；horizon 为 lookback |
+| `firewall_interface_traffic` | `firewall-snmp` | `instance` + `ifIndex` | 1 m rate ×8 |
+
+ICMP 模板只能绑定 Blackbox 模块为 icmp 的固定 job（静态校验），因此应用探测（http_2xx 等）失败永远不会读成 ICMP 丢包。Exporter 抓取失败时探测样本缺失，结果为 Unknown（no_data），从不补 0；`up=0` 说明原因。
+
+**计数器语义**（`internal/ingest/counter`）：正常、32 位回绕（同一纪元且速率在上限内）、64 位下降即 reset（Counter64 不可能在轮询间回绕）、纪元不同即重启、间隔超过上限即 gap、其余下降为无法判断；只有正常与回绕给出增量。原始值与其采样时刻保留，速率按原始采样时刻计算，不用查询求值时刻；`prom.CounterSamples` 按 `timestamp()` 序列把原始值配对到源样本时刻，并去掉 lookback 重复的同一样本（否则缺样期间会伪造零增量）；Prometheus 以 float64 存储，超过 2^53 的计数器值视为失真。
+
+**自监控**：`GET /api/v2/system/collection`（`audit.read`；关闭时返回 `{"enabled":false}`）给出调度快照（队列、在途、峰值、按来源/类别的状态、错误类别、请求数、字节数、耗时与延迟直方图）、证据缺口、纪元判定、接入质量与处置、FDB 缓存统计；`GET /api/v2/workspaces/{ws}/collection/targets` 给出该 Workspace 每个任务的状态。统计只按固定的来源、类别、状态与错误类别聚合（错误类别至多 32 种），从不以目标地址或设备 ID 作标签；没有数据的任务显示为从未运行，不推断为健康。统计在内存中，不写 SQLite。

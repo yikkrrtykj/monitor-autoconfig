@@ -73,6 +73,10 @@ type Principal struct {
 	// AuthzVersion is the principal's authorisation version when it was
 	// loaded (B0-5); every grant, revoke or disable increments it.
 	AuthzVersion int64 `json:"authz_version"`
+	// svc is set only by NewServicePrincipal (B1-5): an in-process
+	// background identity. It cannot come from a session, a request or
+	// JSON, and it is not a role that can be granted.
+	svc *serviceScope
 }
 
 // IsAdmin reports an instance Admin binding.
@@ -90,6 +94,9 @@ func (p Principal) IsAdmin() bool {
 func (p Principal) Can(action Action, ws string) bool {
 	if p.ID == "" {
 		return false
+	}
+	if p.Kind == KindService {
+		return p.svc != nil && p.svc.workspace == ws && p.svc.actions[action]
 	}
 	if p.Kind == "user" && p.IsAdmin() {
 		return true

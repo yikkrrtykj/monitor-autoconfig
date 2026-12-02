@@ -8,6 +8,7 @@ import (
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/auth"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect/sched"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
@@ -57,6 +58,8 @@ func (s *Server) routeTable() []Route {
 		{Method: "GET", Path: "/api/v2/workspaces/{ws}/metrics/{template}", Scope: ScopeWorkspace, Action: auth.ActionMetricsRead, Handler: s.metrics},
 		{Method: "GET", Path: "/api/v2/system/audit", Scope: ScopeInstance, Action: auth.ActionAuditRead, Handler: s.audit},
 		{Method: "GET", Path: "/api/v2/system/storage", Scope: ScopeInstance, Action: auth.ActionAuditRead, Handler: s.storage},
+		{Method: "GET", Path: "/api/v2/system/collection", Scope: ScopeInstance, Action: auth.ActionAuditRead, Handler: s.collectionStatus},
+		{Method: "GET", Path: "/api/v2/workspaces/{ws}/collection/targets", Scope: ScopeWorkspace, Action: auth.ActionIdentityValuesRead, Handler: s.collectionTargets},
 	}
 }
 
@@ -412,6 +415,40 @@ func (s *Server) storage(w http.ResponseWriter, r *http.Request, rc *requestCont
 		LatestSchema int               `json:"latest_schema_version"`
 		WAL          storage.WALStatus `json:"wal_maintenance"`
 	}{stats, storage.LatestSchemaVersion(), wal}})
+	return nil
+}
+
+// collectionStatus is the collection runtime's self-monitoring view (B1-7):
+// aggregated by source and class, no per-target series. Disabled
+// collection reports enabled=false, never zeros that look like data.
+func (s *Server) collectionStatus(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
+	if s.deps.Collection == nil {
+		writeJSON(w, http.StatusOK, envelope{Data: struct {
+			Enabled bool `json:"enabled"`
+		}{false}})
+		return nil
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: s.deps.Collection.Status()})
+	return nil
+}
+
+// collectionTargets lists the per-target task state of one Workspace. The
+// targets are management addresses, so identity value rights are needed.
+func (s *Server) collectionTargets(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
+	if s.deps.Collection == nil {
+		writeJSON(w, http.StatusOK, envelope{Data: struct {
+			Enabled bool `json:"enabled"`
+		}{false}})
+		return nil
+	}
+	targets := s.deps.Collection.Targets(rc.ws)
+	if targets == nil {
+		targets = []sched.TargetStatus{}
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: struct {
+		Enabled bool                 `json:"enabled"`
+		Targets []sched.TargetStatus `json:"targets"`
+	}{true, targets}})
 	return nil
 }
 

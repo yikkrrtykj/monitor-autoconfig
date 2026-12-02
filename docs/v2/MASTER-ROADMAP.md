@@ -2,7 +2,7 @@
 
 * **文档路径**：`docs/v2/MASTER-ROADMAP.md`
 * **目标项目**：`monitor-autoconfig`
-* **文档状态**：`OWNER-CONFIRMED ARCHITECTURE / PHASE 0 EXIT APPROVED WITH DEFERRALS`（历史结果 PARTIAL_PASS，见 [#160 Owner 决定](https://github.com/yikkrrtykj/monitor-autoconfig/issues/160#issuecomment-7290640663)；V2.0-A 已合并（#163，审查记录 [#162](https://github.com/yikkrrtykj/monitor-autoconfig/issues/162)）；V2.0-B0 跟踪 [#164](https://github.com/yikkrrtykj/monitor-autoconfig/issues/164)）
+* **文档状态**：`OWNER-CONFIRMED ARCHITECTURE / PHASE 0 EXIT APPROVED WITH DEFERRALS`（历史结果 PARTIAL_PASS，见 [#160 Owner 决定](https://github.com/yikkrrtykj/monitor-autoconfig/issues/160#issuecomment-7290640663)；V2.0-A 已合并（#163，审查记录 [#162](https://github.com/yikkrrtykj/monitor-autoconfig/issues/162)）；V2.0-B0 已合并（#165，跟踪 [#164](https://github.com/yikkrrtykj/monitor-autoconfig/issues/164)，PASS WITH DEFERRALS）；V2.0-B1 跟踪 [#167](https://github.com/yikkrrtykj/monitor-autoconfig/issues/167)）
 * **架构基线**：Go 模块化单体 + React + TypeScript + SQLite（WAL）+ 现有 Prometheus 采集生态
 * **范围锁定**：固定 30 项总体需求，外加 Owner 于 2026-12 明确新增的第 31 项（中英文双语前端），不再新增产品功能；本文件作为后续 AI 分阶段开发、独立审查与生产验收的总合同
 
@@ -282,6 +282,7 @@ API 响应快不等于数据实时。系统必须在自监控面板（P0）中**
 * **V2.0 批次**（每批独立 Issue/PR、独立审查与 Owner 验收）：
   * V2.0-A：核心运行时、存储、身份与清单、快照发布、认证授权、备份、V1 导入映射。
   * V2.0-B：采集接入、ISP/WAN/HA、B/C 流量、Ping/DNS、选手。
+    * 实施批次（不新增需求、不改变冻结范围）：B1 采集接入与调度底座（运行时、真实协议适配、数据接入、设备专项采集）；B2 基础设施监控（WAN、HA、Tunnel、SVI、Gateway、无线）；B3 Ping/DNS、选手、骨干拓扑投影、快照、SSE、System Health。
   * V2.0-B 前置门禁（启用真实采集前完成）：最小身份确认与拒绝能力、冲突处理入口、设备替换确认、防止未经授权的历史合并；F-12 WAL 维护；Stack 与模块序列号证据、同名端口模块更换；Prometheus 查询隔离合同（Recording Rules、Singleflight 与缓存授权边界）；角色撤销；F-09 真实采集接入。
   * V2.0-C：Workspace 配置写入、**身份待确认的完整管理 API/UI**（React 管理页面、冲突证据可视化）、V1 导入切换；**首次引入 React 管理界面时建立 i18n 基础**（i18next 版本锁定、类型化 Key、术语表、硬编码文案检查）。V2.0 出口前必须完成，不得延后到 V2.1。
   * V2.0-D：Prototype Gate 六视图与大屏，**六个核心视图与大屏的中英文完整覆盖**（含大屏独立语言）。

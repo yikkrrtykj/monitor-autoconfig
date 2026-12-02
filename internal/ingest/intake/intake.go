@@ -89,7 +89,26 @@ func Fingerprint(obs identity.Observation) (string, int, error) {
 	return hex.EncodeToString(sum[:]), len(raw), nil
 }
 
-// Submit checks the envelope and applies the observation.
+// ContentFingerprint identifies an envelope's content without its
+// observation time (B1-R03): the quality and the observation as Submit
+// would apply it (completeness withdrawn for incomplete runs, UTC), with
+// observed_at cleared. Empty when it cannot be computed.
+func ContentFingerprint(env Envelope) string {
+	obs := env.Observation
+	if env.Quality != QualityComplete {
+		obs.CompleteInterfaces, obs.CompleteComponents = false, false
+	}
+	obs.ObservedAt = time.Time{}
+	fp, _, err := Fingerprint(obs)
+	if err != nil {
+		return ""
+	}
+	return env.Quality + "|" + fp
+}
+
+// Submit checks the envelope and applies the observation. Intake writes
+// require an active Workspace, checked inside the write transaction
+// (B1-R04).
 func (s *Service) Submit(ctx context.Context, env Envelope) (Result, error) {
 	obs := env.Observation
 	bad := func(msg string) (Result, error) { return Result{}, apperr.New(apperr.CodeBadRequest, msg) }
@@ -129,6 +148,7 @@ func (s *Service) Submit(ctx context.Context, env Envelope) (Result, error) {
 	if size > s.policy.MaxBytes {
 		return bad(fmt.Sprintf("observation is %d bytes (limit %d)", size, s.policy.MaxBytes))
 	}
-	res, err := s.repo.IngestWith(ctx, env.Workspace, obs, inventory.IngestMeta{Fingerprint: fp, Collector: env.Collector, Quality: env.Quality})
+	res, err := s.repo.IngestWith(ctx, env.Workspace, obs, inventory.IngestMeta{Fingerprint: fp, Collector: env.Collector, Quality: env.Quality,
+		ContentFingerprint: ContentFingerprint(env), RequireActive: true})
 	return Result{Fingerprint: fp, Ingest: res}, err
 }

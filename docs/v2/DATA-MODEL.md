@@ -96,6 +96,7 @@ Network Health 为 Normal、Degraded、Critical 或 Unknown；Coverage 另存必
 - `0005_time_order`：把所有存储时间改写为统一的定宽形式（见下），时刻不变。只追加、带哈希链的 `audit_log`、`audit_anchors` 保持原样，其按时长保留时用 `julianday()` 比较。
 - `0006_history_watermarks`：地址与链路历史水位的索引。
 - `0009_duplicate_ifindex`（B0-R11）：按 0007 的方式重建 `identity_reviews`，增加冲突类型 `duplicate_if_index`，逐行原样复制并保留 revision。`identity_decisions` 先复制保存、删除，再以相同定义与触发器重建并复制回来，任何时刻都没有缺父行的子行。
+- `0010_observation_refresh`（B1-R03）：`device_live_view` 追加 `last_success_at`、`content_fingerprint`、`content_changed_at`、`identity_confirmed_at`、`refresh_count`，并以既有 `observed_at` 回填前两个时间。四个时间分别表示：最近完整持久化观测（`observed_at` 与 `observation_seq`）、最近成功采集（完整观测或低写刷新）、内容最近变化、稳定身份最近确认。低写刷新只推进 `devices.last_seen_at` 与 `last_success_at`/`refresh_count`，不写观测日志、证据、地址、端口或身份状态，也不推进 Workspace 状态 revision；每次刷新在同一写事务内重新核对 Workspace 为 active、基准观测仍是该设备的 live 观测、来源/地址/内容/质量/epoch 一致、设备未退役未冲突、基准之后没有人工决定或冲突标记（`devices.updated_at`）、地址仍由该设备持有且晚于地址水位，任何一项不成立即返回 `stale_base` 由调用方走完整 intake；不晚于最近成功时间的刷新返回 `late`，不写入、不回滚。
 - `0008_binding_history`（B0-R05）：管理地址与 ifIndex 历史按时间的索引（有界读取），以及地址的时间索引（排他检查）。
 - `0007_b0_readiness`：
   - 重建 `identity_reviews`（逐行原样复制）：增加 `revision` 与 Stack/组件冲突类型，0003/0005 的索引和生命周期触发器原样重建；

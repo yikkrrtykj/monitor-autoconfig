@@ -98,6 +98,9 @@ type IngestResult struct {
 	PortsFrozen    int               `json:"ports_frozen,omitempty"`
 	Unmapped       int               `json:"unmapped_interfaces"`
 	AddressClosed  bool              `json:"address_closed"`
+	// IsolationState is the IsolationState token of an isolated
+	// observation, read in the ingest transaction (not part of the API).
+	IsolationState string `json:"-"`
 }
 
 // Ingest resolves and applies one observation for workspace ws. Every
@@ -115,6 +118,13 @@ type IngestMeta struct {
 	Fingerprint string
 	Collector   string
 	Quality     string
+	// ContentFingerprint identifies the content without the observation
+	// time (B1-R03): the live view keeps when the content last changed.
+	ContentFingerprint string
+	// RequireActive refuses the write unless the Workspace is active,
+	// checked inside the write transaction (B1-R04: a deactivated
+	// Workspace takes no collected observation once its status commits).
+	RequireActive bool
 }
 
 // DispositionDuplicate reports a repeated delivery (nothing applied).
@@ -134,6 +144,11 @@ func (r *Repository) IngestWith(ctx context.Context, ws string, obs identity.Obs
 		result = IngestResult{}
 		if err := requireWorkspace(ctx, tx, ws); err != nil {
 			return err
+		}
+		if meta.RequireActive {
+			if err := requireCollectable(ctx, tx, ws); err != nil {
+				return err
+			}
 		}
 		if meta.Fingerprint != "" {
 			var seq int64
@@ -203,6 +218,9 @@ func (r *Repository) IngestWith(ctx context.Context, ws string, obs identity.Obs
 			seq, err := logObservation(ctx, tx, ws, obs, received, "", id, DispositionIsolated, continuityNone)
 			result.ObservationSeq = seq
 			if err != nil {
+				return err
+			}
+			if result.IsolationState, err = isolationState(ctx, tx, ws, id, obs.ManagementAddress); err != nil {
 				return err
 			}
 			_, err = storage.BumpState(ctx, tx, ws, received)
@@ -310,7 +328,8 @@ func (r *Repository) IngestWith(ctx context.Context, ws string, obs identity.Obs
 		if err != nil {
 			return err
 		}
-		if err := updateLiveView(ctx, tx, ws, deviceID, obs, received, seq, continuity); err != nil {
+		confirmed := decision.Action == identity.ActionAttach || decision.Action == identity.ActionCreate
+		if err := updateLiveView(ctx, tx, ws, deviceID, obs, received, seq, continuity, meta.ContentFingerprint, confirmed); err != nil {
 			return err
 		}
 		_, err = storage.BumpState(ctx, tx, ws, received)
@@ -385,16 +404,31 @@ func interfacesJSON(itfs []identity.Interface) string {
 }
 
 // updateLiveView records the latest accepted observation of a device. Late
-// observations never reach this point (they are logged as late).
-func updateLiveView(ctx context.Context, tx *sql.Tx, ws, deviceID string, obs identity.Observation, received time.Time, seq int64, continuity string) error {
+// observations never reach this point (they are logged as late). The
+// content change time moves only when the content fingerprint changes (or
+// is unknown); the identity confirmation time only on a strong attach or a
+// creation (B1-R03).
+func updateLiveView(ctx context.Context, tx *sql.Tx, ws, deviceID string, obs identity.Observation, received time.Time, seq int64,
+	continuity, content string, confirmed bool) error {
+	var confirmedAt any
+	if confirmed {
+		confirmedAt = ts(obs.ObservedAt)
+	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO device_live_view (workspace_id, device_id, observation_seq, observed_at, received_at, source,
-		boot_epoch, continuity, complete_interfaces, interfaces) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		boot_epoch, continuity, complete_interfaces, interfaces, last_success_at, content_fingerprint, content_changed_at, identity_confirmed_at, refresh_count)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
 		ON CONFLICT (workspace_id, device_id) DO UPDATE SET observation_seq=excluded.observation_seq, observed_at=excluded.observed_at,
 		received_at=excluded.received_at, source=excluded.source, boot_epoch=excluded.boot_epoch, continuity=excluded.continuity,
-		complete_interfaces=excluded.complete_interfaces, interfaces=excluded.interfaces
+		complete_interfaces=excluded.complete_interfaces, interfaces=excluded.interfaces,
+		last_success_at=max(ifnull(device_live_view.last_success_at, ''), excluded.last_success_at),
+		content_changed_at=CASE WHEN excluded.content_fingerprint<>'' AND excluded.content_fingerprint=device_live_view.content_fingerprint
+			THEN device_live_view.content_changed_at ELSE excluded.content_changed_at END,
+		content_fingerprint=excluded.content_fingerprint,
+		identity_confirmed_at=ifnull(excluded.identity_confirmed_at, device_live_view.identity_confirmed_at),
+		refresh_count=0
 		WHERE excluded.observed_at >= device_live_view.observed_at`,
 		ws, deviceID, seq, ts(obs.ObservedAt), ts(received), obs.Source, obs.BootEpoch, continuity,
-		boolInt(obs.CompleteInterfaces), interfacesJSON(obs.Interfaces))
+		boolInt(obs.CompleteInterfaces), interfacesJSON(obs.Interfaces), ts(obs.ObservedAt), content, ts(obs.ObservedAt), confirmedAt)
 	return err
 }
 
@@ -431,6 +465,23 @@ func deviceLastSeen(ctx context.Context, tx *sql.Tx, ws, id string) (time.Time, 
 		return time.Time{}, err
 	}
 	return parseTS(seen.String), nil
+}
+
+// requireCollectable refuses collected writes for a Workspace that is not
+// active (B1-R04), inside the caller's write transaction.
+func requireCollectable(ctx context.Context, tx *sql.Tx, ws string) error {
+	var status string
+	err := tx.QueryRowContext(ctx, `SELECT status FROM workspaces WHERE id=?`, ws).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return apperr.New(apperr.CodeNotFound, "workspace not found")
+	}
+	if err != nil {
+		return err
+	}
+	if status != "active" {
+		return apperr.New(apperr.CodeConflict, "workspace is not active; collected data is not accepted")
+	}
+	return nil
 }
 
 func requireWorkspace(ctx context.Context, tx *sql.Tx, ws string) error {
@@ -1051,6 +1102,9 @@ type LinkObservation struct {
 	RemoteChassisID string        `json:"remote_chassis_id"`
 	RemotePort      string        `json:"remote_port"`
 	HoldTime        time.Duration `json:"hold_time"`
+	// RequireActive refuses the write unless the Workspace is active
+	// (collected links, B1-R04).
+	RequireActive bool `json:"-"`
 }
 
 // LinkResult reports the applied neighbour observation.
@@ -1075,6 +1129,11 @@ func (r *Repository) IngestLink(ctx context.Context, ws string, obs LinkObservat
 	var result LinkResult
 	err := r.store.Write(ctx, func(tx *sql.Tx) error {
 		result = LinkResult{}
+		if obs.RequireActive {
+			if err := requireCollectable(ctx, tx, ws); err != nil {
+				return err
+			}
+		}
 		now := ts(obs.ObservedAt)
 		review := func(conflictType, reason string, candidates ...string) error {
 			id, _, err := recordReview(ctx, tx, ws, "link", conflictType, reason, candidates,
