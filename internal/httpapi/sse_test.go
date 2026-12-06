@@ -69,6 +69,9 @@ func stream(t *testing.T, url string, c *client, headers ...string) (*http.Respo
 		cancel()
 		t.Fatal(err)
 	}
+	// A failing assertion must not leave the stream open: the server's
+	// cleanup would wait for it forever.
+	t.Cleanup(func() { cancel(); resp.Body.Close() })
 	ch := make(chan sseEvent, 64)
 	if resp.StatusCode != 200 {
 		close(ch)
@@ -120,7 +123,7 @@ func next(t *testing.T, ch <-chan sseEvent, want string) sseEvent {
 // per-reader domains and redaction, limits, revalidation and revocation.
 func TestB3LiveSnapshotAndSSE(t *testing.T) {
 	e := setup(t)
-	f := &sseDomains{v: map[string]int64{live.DomainPing: 1, live.DomainTournament: 1, live.DomainHealth: 1}}
+	f := &sseDomains{v: map[string]int64{live.DomainPing: 1, live.DomainTournament: 1, live.DomainHealth: 1, live.DomainPlayers: 1}}
 	comp := live.NewComposer(f.sources(), nil)
 	comp.SetWorkspaces([]string{"demo"})
 	comp.ComposeOne("demo")
@@ -203,8 +206,11 @@ func TestB3LiveSnapshotAndSSE(t *testing.T) {
 	tv.do("POST", "/api/v2/auth/kiosk", map[string]string{"token": cred["token"].(string)}, 200)
 	_, ch, done = stream(t, url, tv)
 	ks := next(t, ch, "snapshot")
-	if strings.Contains(ks.data, `"ping"`) || strings.Contains(ks.data, `"system_health"`) || !strings.Contains(ks.data, `"tournament"`) {
-		t.Fatalf("kiosk snapshot: %s", ks.data)
+	var kv struct {
+		Domains map[string]json.RawMessage `json:"domains"`
+	}
+	if err := json.Unmarshal([]byte(ks.data), &kv); err != nil || len(kv.Domains) != 1 || kv.Domains["tournament"] == nil || strings.Contains(ks.data, "192.0.2.7") {
+		t.Fatalf("kiosk snapshot (tournament only, no addresses): %s", ks.data)
 	}
 	f.bump(live.DomainPing)
 	f.bump(live.DomainTournament)
@@ -227,7 +233,9 @@ func TestB3LiveSnapshotAndSSE(t *testing.T) {
 	d2()
 	// Slow client: queue of 2 overflows -> resync + snapshot, never a
 	// blocked composer.
-	for i := 0; i < 10; i++ {
+	// The composer only enqueues, so a burst outpaces any writer (a
+	// burst of 10 was not always enough under the race detector).
+	for i := 0; i < 500; i++ {
 		f.bump(live.DomainPing)
 		comp.ComposeOne("demo")
 	}

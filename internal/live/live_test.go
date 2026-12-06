@@ -68,6 +68,18 @@ func TestComposeVersionsEventsAndReplay(t *testing.T) {
 	if !ok || len(evs) != 2 || evs[0].Domain != DomainInventory || evs[1].N != 6 {
 		t.Fatalf("replay %+v %v", evs, ok)
 	}
+	// Replay never repeats the last event the client saw.
+	for after := uint64(2); after <= 6; after++ {
+		evs, ok := c.Replay("w", after, 6)
+		if !ok {
+			t.Fatalf("replay after %d refused", after)
+		}
+		for _, e := range evs {
+			if e.N <= after {
+				t.Fatalf("replay after %d repeated event %d", after, e.N)
+			}
+		}
+	}
 	// Ring of 4: event 1 is gone -> not replayable.
 	if _, ok := c.Replay("w", 1, 6); ok {
 		t.Fatal("replayed outside the ring")
