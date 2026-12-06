@@ -6,6 +6,7 @@
 
 * **B1 实现**：本批次已有 V2 适配器，并有测试或隔离真实组件证据（见“证据”列）。
 * **B1 映射**：B1 已确定 V2 适配器的输入合同（job、标签、单位、语义），业务计算属 B2/B3。
+* **B2 实现**：WAN（`firewall-snmp`）、HA（`infra-fw-ha-snmp`）、Remote OB / 业务 VLAN（`traffic_bc.py` 同口径）、网关 ICMP、Cisco 资源与无线（`unifi` `unpoller_device_info`、`infra-ap-ping`）已由 `internal/infra` 只读实现，规则见 [采集合同 B2 节](COLLECTION-CONTRACT.md)。下表“状态”列保留 B1 时的映射记录；无线 Unpoller 标签仍只有合成 fixture（`fixture_only_unverified`），待现场样本。
 * **待证**：缺少现场配置、真实标签或设备能力证据。
 
 ## 1. Prometheus 抓取（`prometheus-gen-config.sh`，镜像 `prom/prometheus:v2.53.1`）

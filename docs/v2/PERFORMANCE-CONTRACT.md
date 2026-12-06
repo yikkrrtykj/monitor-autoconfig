@@ -92,3 +92,23 @@ Prometheus `up` 只代表抓取存活与抓取新鲜度，不能代替设备源�
 - 授权撤销、跨 Workspace 隔离、迟到数据与慢 Prometheus 的正确性由单元测试与真实 Prometheus 测试验证（见采集合同），本表只记录性能。
 - A 阶段机制未退化：快照读取只读内存（P99 < 1 µs），`TestSnapshotReadPathQueriesAndWritesByComponent` 与分页测试仍通过。
 - 本表不替代 D1 现场性能证据，也不用于证明现场对等。
+
+## B2 基础设施快照（合成数据，非现场证据）
+
+`MONITOR_V2_B2_PERF=1 go test ./internal/infra -run TestB2Performance`（结果写入 `MONITOR_V2_B2_PERF_OUT`）。来源为内存读取器（不含网络时延），SQLite 为真实文件库。目标：快照读取 P95 ≤ 100 ms。
+
+B2-R 起，刷新路径包含真实 SQLite 上的 B0 归属读取（`StoreAttributor`，每次刷新 3 次读事务：保存前、请求前、请求后）。时钟以 5 s 节拍推进，各域按自身节奏刷新。
+
+| 设备 | Workspace | 源序列 | 请求/刷新 | 归属读取 | 计算 P95 | 构建 P95 | 读取 P95 / P99 | CPU/刷新 | Heap | 响应体 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 50 | 1 | 1370 | 6.8 | 5.2 ms × 3 | 33.3 ms | 48.2 ms | 1.65 / 2.62 ms | 66.9 ms | 11.0 MiB | 133 KiB |
+| 200 | 1 | 5300 | 6.8 | 10.0 ms × 3 | 80.4 ms | 120.2 ms | 3.60 / 4.75 ms | 159.5 ms | 21.4 MiB | 326 KiB |
+| 1000 | 4 | 26440 | 7.8 | 11.3 ms × 3 | 100.2 ms | 205.6 ms | 3.96 / 4.18 ms | 206.7 ms | 92.9 MiB | 390 KiB |
+
+- 以上为 PR #173 收口（新增物理端口替换检测、Tunnel/SVI `sysUpTime` 查询、当前连续段校验、AP 候选归属检查及统一提交围栏）后的定向 B2 性能复测数据；B1 既有性能矩阵未重跑。
+- 读取（含 JSON 编码与脱敏）不增加任何来源请求或 SQLite 提交（读取 P95 保持 ≤ 4 ms，远低于 100 ms 上限）；读取时的总判定只按各域 `valid_until` 计算，不做 I/O。
+- SQLite 只在每个 Workspace 首次刷新时提交一次，其后清单未变化只走读事务。归属读取在一个读事务内对每个查询只预编译一次，不跨 Prometheus 请求持有事务。
+- 慢 ICMP 来源只让网关域变为 partial，WAN 等其他域正常；整次刷新约 350–455 ms 内结束（请求超时预算 5 s 内）。
+- 慢 Workspace 不阻塞其他 Workspace（`TestRuntimeSlowWorkspaceDoesNotBlockOthers`）；全局并发 8，保留样本同时受单 Workspace 上限 `1e6` 与进程级全局总预算 `2e6`（`MaxGlobalRetainedSamples`）约束。
+- 端到端年龄上界约为该域节奏（网关 5 s、WAN 10 s、其余 30 s）加构建时间。
+- 本表不替代 D1 现场性能证据。

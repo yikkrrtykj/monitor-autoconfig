@@ -98,6 +98,15 @@ jobs:
           grep -qx -- '--- PASS: TestRealPrometheus ([0-9.]*s)' "$RUNNER_TEMP/prom.log"
           grep -qx -- '--- PASS: TestRealPrometheusMixedTemplate ([0-9.]*s)' "$RUNNER_TEMP/prom.log"
           grep -q 'B1-R01 isolation violations: 0' "$RUNNER_TEMP/prom.log"
+      - name: B2 infrastructure refresher against a real loopback Prometheus
+        env:
+          PROM_VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          go test -mod=readonly -c -o "$RUNNER_TEMP/infra.test" ./internal/infra
+          tools/v2/infra_prometheus_isolated.sh "$RUNNER_TEMP/prometheus-${PROM_VERSION}.linux-amd64" "$RUNNER_TEMP/infra.test" | tee "$RUNNER_TEMP/infra.log"
+          grep -qx -- '--- PASS: TestRealPrometheusInfra ([0-9.]*s)' "$RUNNER_TEMP/infra.log"
+          grep -q 'B2 real Prometheus isolation violations: 0' "$RUNNER_TEMP/infra.log"
       - name: Download pinned Blackbox Exporter (checksum verified)
         if: matrix.version == '2.53.1'
         env:
@@ -206,7 +215,7 @@ jobs:
           bin="$RUNNER_TEMP/monitor"
           printf '{"data_dir":"%s/data","listen":"127.0.0.1:18391"}\n' "$work" > "$work/config.json"
           "$bin" version | grep -Fx "$GITHUB_SHA"
-          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=10'
+          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=11'
           printf 'ci-only-password-%s\n' "$RANDOM$RANDOM" > "$work/pw"
           "$bin" user-create -config "$work/config.json" -username admin < "$work/pw" > /dev/null
           "$bin" user-grant -config "$work/config.json" -username admin -role admin
@@ -291,6 +300,8 @@ jobs:
           cache-dependency-path: go.sum
       - run: python tools/phase0/check_contract.py
       - run: python tools/v2/v1_golden.py --check
+      - run: python tools/v2/gen_b2_isp_golden.py --check
+      - run: python tools/v2/gen_b2_prom_fixture.py --check
       - run: python tools/v2/check_action_pins.py .github/workflows/phase0.yml .github/workflows/v2.yml
       - name: Go dependency vulnerability scan
         run: |
