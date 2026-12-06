@@ -87,7 +87,8 @@ func TestVerdictFalseAllGoodMatrix(t *testing.T) {
 				func(at time.Time) bool { return at.Before(end) }, 3)...)
 		}, end, "", ""},
 		{"read_after_validity", func(c *Config, s []Series, a *autoAttributor) []Series { return s }, end.Add(5 * time.Minute), Unknown, ConfidenceNone},
-		{"one_domain_expired", func(c *Config, s []Series, a *autoAttributor) []Series { return s }, end.Add(time.Minute), Unknown, ConfidencePartial},
+		{"one_domain_expired", func(c *Config, s []Series, a *autoAttributor) []Series { return s }, end.Add(20 * time.Second), Unknown, ConfidencePartial},
+		{"all_domains_expired_at_1m", func(c *Config, s []Series, a *autoAttributor) []Series { return s }, end.Add(time.Minute), Unknown, ConfidenceNone},
 		{"wan_source_error", func(c *Config, s []Series, a *autoAttributor) []Series {
 			return without(s, job(WANJob, ""))
 		}, end, "", ""},

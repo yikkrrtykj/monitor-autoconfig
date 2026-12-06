@@ -210,9 +210,10 @@ type BuildInput struct {
 	// Bindings is the attribution of the device subjects, re-read after
 	// the requests (B2-R01); Scopes the target scope of non-device
 	// addresses ("ok" or the reason).
-	Bindings   Bindings
-	Scopes     map[string]string
-	Generation int64
+	Bindings         Bindings
+	Scopes           map[string]string
+	Generation       int64
+	WirelessConflict bool
 }
 
 // Domain cadences (B2-R06): each domain is requested at its own period
@@ -343,8 +344,15 @@ func Build(in BuildInput, now time.Time) *Snapshot {
 	if s.Discovery == nil {
 		s.Discovery = []TargetDiscovery{}
 	}
+	evalNow := func(d string) time.Time {
+		at := f.at(d)
+		if now.Before(at) {
+			return at
+		}
+		return now
+	}
 	b := in.Bindings
-	s.WAN = ComputeWAN(in.Inventory.Lines, f.Series["wan"], f.Errors["wan"], b, cfg.FirewallScrapeInterval, f.at("wan"), f.at("wan"))
+	s.WAN = ComputeWAN(in.Inventory.Lines, f.Series["wan"], f.Errors["wan"], b, cfg.FirewallScrapeInterval, f.at("wan"), evalNow("wan"))
 	gws := ScopeTargets(GatewayTargets(cfg.Gateways, in.Inventory.Lines), in.Scopes)
 	apTargets := ScopeTargets(APGatewayTargets(in.APTargets), in.Scopes)
 	all := gws
@@ -366,18 +374,35 @@ func Build(in BuildInput, now time.Time) *Snapshot {
 	}
 	s.Gateways = infraICMP
 	haSeries := f.Series["ha"]
+	haAt := f.at("ha")
+	var haCurOK []bool
 	if cfg.Firewall != nil {
+		haCurOK = make([]bool, len(cfg.Firewall.Units))
 		var kept []Series
-		for _, u := range cfg.Firewall.Units {
-			kept = append(kept, filterAttributed(pick(haSeries, map[string]string{"target_ip": u.Address}), b.Get(haKey(u.Address)))...)
+		if b.Active {
+			for i, u := range cfg.Firewall.Units {
+				k, _, ok := filterCurrentAttributed(pick(haSeries, map[string]string{"target_ip": u.Address}), b.Get(haKey(u.Address)), haAt)
+				haCurOK[i] = ok
+				kept = append(kept, k...)
+			}
+		} else {
+			for _, u := range cfg.Firewall.Units {
+				for _, x := range pick(haSeries, map[string]string{"target_ip": u.Address}) {
+					kept = append(kept, Series{Labels: x.Labels})
+				}
+			}
 		}
 		haSeries = kept
 	}
-	s.HA = ComputeHA(cfg.Firewall, haSeries, f.Errors["ha"], ReachabilityOf(infraICMP, "infra-fw-ping", "infra-fw-unit-ping"), in.PreviousActive, f.at("ha"))
+	s.HA = ComputeHA(cfg.Firewall, haSeries, f.Errors["ha"], ReachabilityOf(infraICMP, "infra-fw-ping", "infra-fw-unit-ping"), in.PreviousActive, evalNow("ha"))
 	if cfg.Firewall != nil {
 		for i, u := range s.HA.Units {
-			if bb := b.Get(haKey(u.Address)); bb.State != BindingBound && s.HA.Units[i].HAQuality == "missing" {
-				s.HA.Units[i].HAQuality = "no_device_binding"
+			if s.HA.Units[i].HAQuality == "missing" {
+				if !b.Active && f.Errors["ha"] == "" {
+					s.HA.Units[i].HAQuality = "workspace_inactive"
+				} else if bb := b.Get(haKey(u.Address)); bb.State != BindingBound || !haCurOK[i] {
+					s.HA.Units[i].HAQuality = "no_device_binding"
+				}
 			}
 		}
 	}
@@ -386,7 +411,7 @@ func Build(in BuildInput, now time.Time) *Snapshot {
 			s.HA.WANLines = append(s.HA.WANLines, l.ID)
 		}
 	}
-	s.RemoteOB = ComputeBC(DomainRemoteOB, tunnelItems(cfg.Tunnels), f.Series[DomainRemoteOB], f.Errors[DomainRemoteOB], b, cfg.FirewallScrapeInterval, f.at(DomainRemoteOB), f.at(DomainRemoteOB))
+	s.RemoteOB = ComputeBC(DomainRemoteOB, tunnelItems(cfg.Tunnels), f.Series[DomainRemoteOB], f.Errors[DomainRemoteOB], b, cfg.FirewallScrapeInterval, f.at(DomainRemoteOB), evalNow(DomainRemoteOB))
 	remote := ReachabilityOf(infraICMP, "custom-ping")
 	byName := map[string]string{}
 	for _, g := range cfg.Gateways {
@@ -397,28 +422,48 @@ func Build(in BuildInput, now time.Time) *Snapshot {
 			s.RemoteOB.Items[i].RemoteReachability = reachOf(remote, byName[it.RemoteTarget]).State
 		}
 	}
-	s.VLANs = ComputeBC(DomainBusinessVLAN, vlanItems(cfg.VLANs), f.Series[DomainBusinessVLAN], f.Errors[DomainBusinessVLAN], b, cfg.SwitchIfmibInterval, f.at(DomainBusinessVLAN), f.at(DomainBusinessVLAN))
+	s.VLANs = ComputeBC(DomainBusinessVLAN, vlanItems(cfg.VLANs), f.Series[DomainBusinessVLAN], f.Errors[DomainBusinessVLAN], b, cfg.SwitchIfmibInterval, f.at(DomainBusinessVLAN), evalNow(DomainBusinessVLAN))
 	var resSeries []Series
+	resAt := f.at("resource")
 	byTarget := map[string][]Series{}
 	for _, x := range f.Series["resource"] {
 		byTarget[x.Labels["target_ip"]] = append(byTarget[x.Labels["target_ip"]], x)
 	}
-	for _, r := range cfg.Resources {
-		resSeries = append(resSeries, filterAttributed(byTarget[r.Address], b.Get(r.ID))...)
+	resSegs := make([]Seg, len(cfg.Resources))
+	resCurOK := make([]bool, len(cfg.Resources))
+	for i, r := range cfg.Resources {
+		if b.Active {
+			kept, seg, ok := filterCurrentAttributed(byTarget[r.Address], b.Get(r.ID), resAt)
+			resSegs[i], resCurOK[i] = seg, ok
+			resSeries = append(resSeries, kept...)
+		} else {
+			for _, x := range byTarget[r.Address] {
+				resSeries = append(resSeries, Series{Labels: x.Labels})
+			}
+		}
 	}
-	s.Resources = ComputeResources(cfg.Resources, resSeries, f.ByJob, f.at("resource"))
+	s.Resources = ComputeResources(cfg.Resources, resSeries, f.ByJob, resAt)
 	for i, r := range cfg.Resources {
 		if i < len(s.Resources) {
-			if bb := b.Get(r.ID); bb.State == BindingBound {
-				if seg, ok := bb.SegmentAt(f.at("resource")); ok {
-					s.Resources[i].DeviceID = seg.DeviceID
-				}
-			} else {
+			if !b.Active {
+				s.Resources[i].Binding = BindingInactive
+				continue
+			}
+			bb := b.Get(r.ID)
+			switch {
+			case bb.State != BindingBound:
 				s.Resources[i].Binding = bb.State
+			case !resCurOK[i]:
+				s.Resources[i].Binding = "not_current"
+			default:
+				s.Resources[i].DeviceID = resSegs[i].DeviceID
 			}
 		}
 	}
 	s.Wireless = ComputeWireless(cfg.Wireless.Enabled, in.APTargets, f.Series["wireless"], f.Errors["wireless"], apICMP, f.at("wireless"))
+	if cfg.Wireless.Enabled && in.WirelessConflict {
+		s.Wireless.State = "scope_conflict"
+	}
 	newest := time.Time{}
 	for _, d := range Domains {
 		st := SourceStatus{State: "ok", LastSuccess: in.LastSuccess[d]}
@@ -441,7 +486,7 @@ func Build(in BuildInput, now time.Time) *Snapshot {
 	if !newest.IsZero() {
 		s.SourceAt = stamp(newest)
 	}
-	s.Summary = summarize(cfg, s, in.Inventory, f)
+	s.Summary = summarize(cfg, s, in.Inventory, f, b)
 	s.BuiltAt = stamp(now)
 	v := Evaluate(s.Summary.Domains, now)
 	s.Summary.State, s.Summary.AllGood, s.Summary.Confidence = v.State, v.AllGood, v.Confidence
@@ -454,12 +499,140 @@ func relevantLine(l WANLine) bool {
 	return l.State != LineHistorical && l.Observation == ObservationLogical && l.DuplicateOf == ""
 }
 
-func summarize(cfg Config, s *Snapshot, inv Inventory, f Fetched) Summary {
+func clampValid(cur, cand time.Time) time.Time {
+	if cand.IsZero() {
+		return cur
+	}
+	if cur.IsZero() || cand.Before(cur) {
+		return cand
+	}
+	return cur
+}
+
+func clampSampleAge(cur time.Time, s *string, maxAge time.Duration) time.Time {
+	if s == nil || *s == "" || maxAge <= 0 {
+		return cur
+	}
+	ts := parseStamp(*s)
+	if ts.IsZero() {
+		return cur
+	}
+	return clampValid(cur, ts.Add(maxAge))
+}
+
+func summarize(cfg Config, s *Snapshot, inv Inventory, f Fetched, b Bindings) Summary {
 	sum := Summary{Anomalies: []string{}}
+	gw := map[string]GatewayResult{}
+	for _, g := range s.Gateways {
+		if g.Kind == "isp_gateway" {
+			gw[g.Address] = g
+		}
+	}
+	domainValidUntil := func(dom string, t time.Time) time.Time {
+		if t.IsZero() {
+			return time.Time{}
+		}
+		vu := t.Add(3 * Cadence(dom))
+		if !b.Active {
+			return clampValid(vu, t)
+		}
+		switch dom {
+		case "wan":
+			wanMaxAge := wanRules(cfg.FirewallScrapeInterval).MaxAge
+			for _, l := range s.WAN.Lines {
+				if !relevantLine(l) {
+					continue
+				}
+				vu = clampSampleAge(vu, l.In.SampleAt, wanMaxAge)
+				vu = clampSampleAge(vu, l.Out.SampleAt, wanMaxAge)
+				vu = clampValid(vu, b.Get(l.ID).ValidUntil(t))
+				if l.Gateway != "" {
+					if g, has := gw[l.Gateway]; has {
+						if gt := f.DomainAt["gateway"]; !gt.IsZero() {
+							vu = clampValid(vu, gt.Add(3*Cadence("gateway")))
+						}
+						vu = clampSampleAge(vu, g.SampleAt, FreshAge(jobInterval(g.Job, cfg.ICMP.Intervals)))
+					}
+				}
+			}
+			if cfg.ISP.AutoDiscovery && cfg.ISP.DiscoveryMaxAge > 0 {
+				for _, td := range inv.Discovery {
+					if ls := parseStamp(td.LastSuccess); !ls.IsZero() {
+						vu = clampValid(vu, ls.Add(cfg.ISP.DiscoveryMaxAge))
+					}
+				}
+			}
+		case "ha":
+			for _, u := range s.HA.Units {
+				vu = clampSampleAge(vu, u.HASampleAt, HAFreshSeconds*time.Second)
+				vu = clampValid(vu, b.Get(haKey(u.Address)).ValidUntil(t))
+			}
+			if s.HA.VIP != "" {
+				if gt := f.DomainAt["gateway"]; !gt.IsZero() {
+					vu = clampValid(vu, gt.Add(3*Cadence("gateway")))
+				}
+				if s.HA.VIPReach.SampleAt != nil {
+					vipJob := "infra-fw-ping"
+					for _, g := range s.Gateways {
+						if g.Address == s.HA.VIP && (g.Job == "infra-fw-ping" || g.Job == "infra-fw-unit-ping") {
+							vipJob = g.Job
+							if g.Job == "infra-fw-ping" {
+								break
+							}
+						}
+					}
+					vu = clampSampleAge(vu, s.HA.VIPReach.SampleAt, FreshAge(jobInterval(vipJob, cfg.ICMP.Intervals)))
+				}
+			}
+		case DomainRemoteOB:
+			maxAge := bcJobs[DomainRemoteOB].maxAge
+			for _, it := range s.RemoteOB.Items {
+				vu = clampSampleAge(vu, it.RX.SampleAt, maxAge)
+				vu = clampSampleAge(vu, it.TX.SampleAt, maxAge)
+				vu = clampSampleAge(vu, it.InterfaceSampleAt, maxAge)
+				vu = clampValid(vu, b.Get(it.ID).ValidUntil(t))
+			}
+		case DomainBusinessVLAN:
+			maxAge := bcJobs[DomainBusinessVLAN].maxAge
+			for _, it := range s.VLANs.Items {
+				vu = clampSampleAge(vu, it.RX.SampleAt, maxAge)
+				vu = clampSampleAge(vu, it.TX.SampleAt, maxAge)
+				vu = clampSampleAge(vu, it.InterfaceSampleAt, maxAge)
+				vu = clampValid(vu, b.Get(it.ID).ValidUntil(t))
+			}
+		case "gateway":
+			for _, g := range s.Gateways {
+				if !g.Key {
+					continue
+				}
+				vu = clampSampleAge(vu, g.SampleAt, FreshAge(jobInterval(g.Job, cfg.ICMP.Intervals)))
+			}
+		case "resource":
+			for _, d := range s.Resources {
+				vu = clampSampleAge(vu, d.CPUPercent.SampleAt, resourceAge)
+				vu = clampSampleAge(vu, d.MemoryUsedFraction.SampleAt, resourceAge)
+				vu = clampSampleAge(vu, d.UptimeSeconds.SampleAt, uptimeAge)
+				vu = clampValid(vu, b.Get(d.ID).ValidUntil(t))
+			}
+		case "wireless":
+			if ups := pick(f.Series["wireless"], map[string]string{"__name__": "up", "job": WirelessJob}); len(ups) == 1 {
+				if u, ok := latest(ups[0].Samples); ok {
+					vu = clampValid(vu, u.At.Add(apInfoAge))
+				}
+			}
+			if ls := parseStamp(s.Wireless.Targets.LastSuccess); !ls.IsZero() {
+				vu = clampValid(vu, ls.Add(APTargetMaxStale))
+			}
+			if s.Wireless.State == "scope_conflict" {
+				vu = clampValid(vu, t)
+			}
+		}
+		return vu
+	}
 	add := func(d DomainHealth) {
 		if t := f.DomainAt[d.Domain]; !t.IsZero() && d.State != Unconfigured {
 			d.SourceAt = stamp(t)
-			d.ValidUntil = stamp(t.Add(3 * Cadence(d.Domain)))
+			d.ValidUntil = stamp(domainValidUntil(d.Domain, t))
 		}
 		sum.Domains = append(sum.Domains, d)
 	}
@@ -467,12 +640,6 @@ func summarize(cfg Config, s *Snapshot, inv Inventory, f Fetched) Summary {
 	// degraded). Confidence: every relevant line has a trusted, valid,
 	// continuity-confirmed rate (an unbound, ambiguous or unattributed
 	// configured line makes it partial: never All Good).
-	gw := map[string]GatewayResult{}
-	for _, g := range s.Gateways {
-		if g.Kind == "isp_gateway" {
-			gw[g.Address] = g
-		}
-	}
 	relevant, ok, okConfirmed, faults, downLines := 0, 0, 0, 0, 0
 	for _, l := range s.WAN.Lines {
 		if !relevantLine(l) {
@@ -711,8 +878,16 @@ func summarize(cfg Config, s *Snapshot, inv Inventory, f Fetched) Summary {
 	if !cfg.Wireless.Enabled {
 		add(DomainHealth{Domain: "wireless", State: Unconfigured, Confidence: ConfidenceNone})
 	} else {
-		w := DomainHealth{Domain: "wireless", State: Healthy, Confidence: ConfidenceComplete, Unverified: []string{"ap_controller_state"}}
+		unverified := []string{"ap_controller_state"}
+		conf := ConfidenceComplete
+		if !cfg.Wireless.LabelContractVerified {
+			unverified = append(unverified, "unpoller_label_contract")
+			conf = ConfidencePartial
+		}
+		w := DomainHealth{Domain: "wireless", State: Healthy, Confidence: conf, Unverified: unverified}
 		switch {
+		case s.Wireless.State == "scope_conflict":
+			w.State, w.Confidence, w.Reason = Unknown, ConfidenceNone, "scope_conflict"
 		case s.Wireless.State == "error" || s.Wireless.Controller.Scrape != "up":
 			w.State, w.Confidence = Unknown, ConfidenceNone
 		case s.Wireless.Targets.State != "current" && s.Wireless.Targets.State != "empty":

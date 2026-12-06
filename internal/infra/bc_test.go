@@ -214,11 +214,13 @@ func TestBCSourceErrorUnconfiguredAndQueries(t *testing.T) {
 		t.Fatalf("unconfigured: %+v", r)
 	}
 	qs := BCQueries(DomainBusinessVLAN, vItems)
-	if len(qs) != 3 || !strings.Contains(qs[0].PromQL, `job="infra-switch-ifmib"`) || !strings.Contains(qs[0].PromQL, `target_ip=~"192\\.0\\.2\\.5"`) ||
-		!strings.Contains(qs[1].PromQL, `ifName=""`) || !strings.Contains(qs[2].PromQL, `__name__=~"up"`) {
+	if len(qs) != 4 || !strings.Contains(qs[0].PromQL, `job="infra-switch-ifmib"`) || !strings.Contains(qs[0].PromQL, `target_ip=~"192\\.0\\.2\\.5"`) ||
+		!strings.Contains(qs[1].PromQL, `ifName=""`) || !strings.Contains(qs[2].PromQL, `__name__=~"up"`) ||
+		!strings.Contains(qs[3].PromQL, `job="infra-switch-snmp"`) || !strings.Contains(qs[3].PromQL, `sysUpTime`) {
 		t.Fatalf("queries %+v", qs)
 	}
-	if qs := BCQueries(DomainRemoteOB, obItems); !strings.Contains(qs[0].PromQL, `instance=~`) {
+	if qs := BCQueries(DomainRemoteOB, obItems); len(qs) != 4 || !strings.Contains(qs[0].PromQL, `instance=~`) ||
+		!strings.Contains(qs[3].PromQL, `job="infra-fw-snmp"`) || !strings.Contains(qs[3].PromQL, `sysUpTime`) {
 		t.Fatalf("ob queries %+v", qs)
 	}
 }

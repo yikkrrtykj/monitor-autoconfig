@@ -63,6 +63,15 @@ func (d TargetDir) Path(ws string) string {
 	return filepath.Join(d.dir, "ap-targets-"+hex.EncodeToString(h[:8])+".json")
 }
 
+// Exists reports whether the Workspace's target file exists in d.
+func (d TargetDir) Exists(ws string) bool {
+	if d.dir == "" || ws == "" {
+		return false
+	}
+	fi, err := os.Lstat(d.Path(ws))
+	return err == nil && fi.Mode().IsRegular()
+}
+
 // Publish results.
 const (
 	PublishDone        = "published"

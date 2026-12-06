@@ -92,26 +92,28 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 - 配置中不能给出 AP 目标路径。每个 Workspace 的文件固定为 `ap-targets-<sha256(ws) 前 8 字节>.json`。
 
 **归属（B2-R01）**：所有设备指标在使用前绑定到 B0 的 Device / Port。
-- `StoreAttributor` 在一个读事务中读取 `management_addresses` × `devices`（verified 且未 retired）、`port_index_map`（ifIndex 窗口，排除 conflict 端口）、`port_names`（隧道 / SVI 按名称）。
-- 每条样本只在它所在时刻的（设备，端口，ifIndex，boot epoch）窗口内归属。另一 Workspace 或另一设备持有该地址的时段一律不归属。
-- 结果状态：同名多端口为 `ambiguous`；provisional / retired 为 `untrusted`；无端口为 `no_port`；窗口超过 64 为 `fragmented`；非 active Workspace 为 `inactive_ws`。
-- 发起 Prometheus 请求前后各读一次绑定，指纹变化的主体标为 `changed`，不作为当前值发布，计入 `runtime.binding_changes`。不跨 Prometheus 请求持有 SQLite 事务。
-- 非设备目标（ICMP、AP）的 scope：同一 job+地址被多个 Workspace 声明时为 `target_scope_conflict`；地址由其他 Workspace 的设备持有时为 `held_by_other_workspace`。两种情况都不查询。
+- `StoreAttributor` 在一个读事务中读取 `management_addresses` × `devices`（verified 且未 retired）、`port_index_map`（ifIndex 窗口，排除 conflict 端口）、`port_names`（隧道 / SVI 按名称）以及物理端口替换状态。
+- 每条样本只在它所在时刻的（设备，端口，ifIndex，boot epoch）窗口内归属。另一 Workspace 或另一设备持有该地址的时段一律不归属；计算速率时检查完整样本区间 `[s0, s1]` 及 `[last, end]`，区间内存在任何其他持有者短时占用（即使该段无样本）也一律断开、不跨段计算。
+- WAN、Tunnel/SVI（含 `InterfaceStatus`）、HA 与资源的**当前值**只使用当前有效连续段内的样本；当当前段尚无足够样本时返回 unknown/pending（如 `current_segment_pending` / `not_current`），同时保留有效历史段趋势点。
+- 同名物理端口硬件替换（含 `#retired:` 旧端口）与单稳定端口的正常 ifIndex 变化分开处理：未完成 `port_bindings` 显式迁移前返回 `port_replaced`，绝不静默继承旧业务绑定。
+- 结果状态：同名多端口为 `ambiguous`；物理替换未迁移为 `port_replaced`；provisional / retired 为 `untrusted`；无端口为 `no_port`；窗口超过 64 为 `fragmented`；非 active Workspace 为 `inactive_ws`。
+- 发起 Prometheus 请求前后各读一次绑定与非设备目标 scope：指纹变化的主体标为 `changed`，不作为当前值发布，计入 `runtime.binding_changes`；期间 Workspace 失效或非设备目标 scope 变化同样在查询后拦截，不以旧态发布。不跨 Prometheus 请求持有 SQLite 事务。
+- 非设备目标（ICMP、AP）的 scope：同一 job+地址或与他 Workspace 声明目标碰撞为 `target_scope_conflict`；地址由其他 Workspace 的设备持有或溢出截断为 `held_by_other_workspace`；未查询持有者集合按 fail-closed 判为 `holder_unverified`（区分“已查询无他方持有”与“未查询”）；非 active 为 `workspace_inactive`。三种异常都不作为当前有效目标发布。
 
 **刷新与读取**：
 - 各 Workspace 并发刷新；同一 Workspace 正在运行时跳过本次，不排队。全局并发 8，每 Workspace 并发 4，每请求 5 s，整次 20 s。慢 Workspace 不阻塞其他 Workspace。
-- B2 使用独立的 Prometheus 客户端（`infra.ClientLimits()`：MaxSeries 20000、MaxSamples 1e6、64 MiB、5 s）。保留样本全局上限 2e6，超出报 `budget_exceeded`。WAN / B-C 只增量查询新样本，每 5 min 全量重取一次。
-- 配置代际围栏：配置内容变化使代际 +1；刷新期间配置被替换或移除，结果既不保存也不发布。
+- B2 使用独立的 Prometheus 客户端（`infra.ClientLimits()`：MaxSeries 20000、MaxSamples 1e6、64 MiB、5 s）。保留样本同时受单 Workspace 上限（默认 `1e6`）与进程级全局总预算（`MaxGlobalRetainedSamples`，默认 `2e6`）约束；Workspace 移除即释放占用，超出任一上限报 `budget_exceeded`。WAN / B-C 只增量查询新样本，每 5 min 全量重取一次。
+- 统一提交围栏：配置变更或 Workspace 移除通过 `Apply` 与每次 `Store.Save`、`AP Publish/Retire`、快照原子发布串行线性化，旧配置代次绝不越过提交边界；`Apply` 后 `Get` 立即拒绝返回旧代次快照。
 - WAN 报告在以下情况丢弃并按原因计入 `runtime.dropped_reports`：目标不再需要（`not_wanted` / `not_wanted_at_fold`）、不新于待处理报告（`older_than_pending`）、不新于最近一次尝试（`not_newer_than_last_attempt`）、队列已满（`queue_full`）。
 - 刷新完成后以原子指针发布不可变快照（完整版与脱敏版）。`GET /api/v2/workspaces/{ws}/infra`（`snapshot.read`）只读内存，不发起 I/O。
-- 读取时按各域的 `valid_until`（来源时刻 + 3 × 该域节奏）重新得出总判定 `state` / `all_good` / `monitoring_confidence`、`expired_domains` 和 `last_known_state`。快照正文只带各域判定，不带总判定，因此外层的过期判定不会与正文里的 all_good 矛盾。关闭或尚未发布返回 503。
+- 各域 `valid_until` 取适用最早失效时刻：数据源查询时刻 + `3 × 域节奏`、关键真实样本时刻 + `MaxAge`（含网关 / HA VIP ICMP `FreshAge`、WAN/BC/资源/无线最大年龄）、当前绑定有效终止边界、发现状态 `DiscoveryMaxAge` 及活跃态约束；成功构建新快照不会为旧样本重新续期。读取时按 `valid_until` 重新得出总判定 `state` / `all_good` / `monitoring_confidence`、`expired_domains` 和 `last_known_state`。关闭或尚未发布返回 503。
 - 没有 `inventory.identity_values` 的主体看到的地址一律替换为进程内 HMAC 令牌（`addr-…` / `mac-…`）。覆盖范围：IPv4（含前导零，归一后同令牌）、IPv6、MAC（冒号、连字符、点分、12 位十六进制；`*_id` 字段除外），map 键也替换。
 
 **原始样本与速率（B2-R02）**：
 - 所有速率由 range-vector 原始样本经 `counter` 包分类计算，不使用 Prometheus `rate()` 的 reset 修复，不补 0。
-- 大于 2^53 的值、同一时刻的重复样本（两者都丢弃，并在此处断开）、不可归属的样本都会使序列断开。计数器下降、`ifCounterDiscontinuityTime` 变化、`sysUpTime` 推出的启动时刻变化（含重启后计数器从更高值重新开始）、无效值，所在窗口都不给速率，而不是生成尖峰。真实的 0 保留为 0。
-- 当前值在刷新时刻计算，不落在 30 s 网格上，不会丢掉最新样本。趋势固定 15 min、30 s 步长。
-- WAN 当前值、趋势和总和使用同一归属与 epoch。`continuity`：样本处同时有 discontinuity time、`up==1` 和已知启动时刻才为 `confirmed`，否则为 `unverified`，并降低置信度。已知限制：重启在一个抓取间隔内完成、没有失败抓取、此后也没有 `sysUpTime` 样本时无法识别。
+- 大于 2^53 的值、同一时刻的重复样本（两者都丢弃，并在此处断开）、不可归属或区间存在其他持有者的样本都会使序列断开。计数器下降、`ifCounterDiscontinuityTime` 变化、`sysUpTime` 推出的启动时刻变化（含重启后计数器从更高值重新开始）、无效值，所在窗口都不给速率，而不是生成尖峰。真实的 0 保留为 0。
+- 当前值在刷新时刻计算，不落在 30 s 网格上，且要求完整样本对及中间步骤均属于当前连续段。趋势固定 15 min、30 s 步长。
+- WAN 与 Tunnel/SVI 当前值、趋势和总和使用同一归属、连续性与 `sysUpTime` 启动纪元证据。`continuity`：样本处同时有 discontinuity time、`up==1` 和已知启动时刻才为 `confirmed`，否则明确为 `unverified`，并降低置信度。保留 B0 已接受的抓取间隔内重启观测延迟与 ABA 边界。
 - 与 V1 `rate([1m])*8` 的差异见 [V1 兼容矩阵](V1-COMPATIBILITY-MATRIX.md)，两者并非处处相同。
 
 **WAN 发现顺序（B2-R03）**：
@@ -134,24 +136,25 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 - 未绑定的 key 线路不会得出 All Good；隧道 up 不等于 SA 建立（SA 固定 `unverified`）。
 - AP 与选手不计入基础设施分母。
 
-**无线（B2-R05）**：
+**无线（B2-7 / B2-R05）**：
 - `unpoller_device_info` 按控制器 `instance`、`site_name` 和 `type="uap"` 限定。
-- AP 目标只接受 AP 网段内、未被其他 Workspace 持有的地址；同 MAC / IP 去重。
-- 大量下降（≥10 个目标下降 ≥50%）需要两次读到同一集合摘要才确认。
-- 目标文件的写入顺序：临时文件 → fsync → rename → 目录 fsync。路径必须是普通文件（Lstat）。结果为 done / not_written / unconfirmed。
-- 重启后从文件恢复为 stale（`recovered_after_restart`），1 h 后过期；过期或撤销的列表绝不作为当前列表。
+- 发布前批量提取全部 AP 候选地址进入 B0 `Holders`、配置网关与自动发现 ISP 网关碰撞及跨 Workspace/多站点 scope 检查；任何新增候选或已发布目标在冲突（含非无线轮询周期、大量下降暂留、Workspace 移除、无线 `scope_conflict` 或重启恢复失效）时立即剔除并撤销目标文件，不残留在有效探测文件。同 MAC 多 IP 或多站点亦剔除。
+- `publish_targets` 与 `label_contract_verified` 默认关闭：未经显式标签验证前仅以 `unverified_candidate` 明确标注候选证据、`unverified` 包含 `unpoller_label_contract`、无线置信度不高于 partial 且绝不写出或保留 AP 探测文件（同时不修改 V1 抓取配置）。
+- 大量下降（≥10 个目标下降 ≥50%）需要两次读到同一集合摘要才确认（暂留集同步剔除新增冲突目标）。
+- 目标文件的写入顺序：临时文件 → fsync → rename → 目录 fsync。路径必须是受控目录内的普通文件（Lstat）。结果为 done / not_written / unconfirmed。
+- 重启后从文件恢复为 stale（`recovered_after_restart`），1 h 后或未获发布授权/冲突时立即清空失效；过期或撤销的列表绝不作为当前列表。
 
 **状态**：Healthy / Degraded / Down / Unknown / Stale / Pending / Unconfigured / Historical。缺样、查询失败与来源截断是 Unknown 或 Stale，不会显示为 0 或 Down。
 
 | 域 | 来源（job / 地址标签） | 指标与方向 | 单位 | 窗口 / 新鲜度 | 规则 |
 | --- | --- | --- | --- | --- | --- |
 | WAN（B2-1/B2-2） | `firewall-snmp` / `instance` + `ifIndex`；`infra-fw-snmp` / `target_ip`（`sysUpTime`） | `ifHCInOctets` = 下行，`ifHCOutOctets` = 上行；`ifCounterDiscontinuityTime`、`up`、`sysUpTime` 作连续性证据 | bit/s（×8） | 1 m 窗口（与 V1 `rate(...[1m])*8` 的取样区间相同，但不外推、按归属与连续性断开）；当前值 60 s 或 3 次抓取后过期 | 线路身份冻结为 metric_target + metric_ifindex，归属来自 B0；VIP / 单元视图需要证据才去重，仅 logical 计入总和；容量按方向，任一方向缺失即总利用率不显示，绝不默认 1 Gbps；不与 Tunnel / SVI 相加 |
-| HA（B2-3） | `infra-fw-ha-snmp` / `target_ip` | `sysHAStatus`（4 master、3 backup…） | 枚举 | 180 s | 角色只来自 sysHAStatus；VIP 不可达单独判 Down（`vip_unreachable`）；normal / standby_faulty / dual_active_suspected / no_active / mode_mismatch / single_unit / unknown |
-| Remote OB（B2-4） | `firewall-snmp` / `instance` | 隧道接口 In/Out、`ifOperStatus`、`ifCounterDiscontinuityTime`、`up` | bit/s | 步进模式，回看 35 s；40 s 过期 | 接口按名称经 B0 `port_names` 绑定；接口、运行状态、流量、SA、出口 ISP 五项事实分开；SA 固定 `unverified`，出口 ISP `unknown` |
-| 业务 VLAN SVI（B2-5） | `infra-switch-ifmib` / `target_ip` | SVI In/Out 等 | bit/s | 95 s 过期 | 只取 SVI 本身，不求 trunk 和；ifIndex 改变时样本按各自时刻的绑定合并；名称多义为 `binding_ambiguous` |
+| HA（B2-3） | `infra-fw-ha-snmp` / `target_ip` | `sysHAStatus`（4 master、3 backup…） | 枚举 | 180 s | 角色只来自 sysHAStatus 与当前有效设备绑定；VIP 不可达单独判 Down（`vip_unreachable`）；normal / standby_faulty / dual_active_suspected / no_active / mode_mismatch / single_unit / unknown |
+| Remote OB（B2-4） | `firewall-snmp` / `instance`；`infra-fw-snmp` / `target_ip`（`sysUpTime`） | 隧道接口 In/Out、`ifOperStatus`、`ifCounterDiscontinuityTime`、`up`、`sysUpTime` | bit/s | 步进模式，回看 35 s；40 s 过期 | 接口按名称经 B0 `port_names` 绑定；完整当前段与 `sysUpTime` 连续性核验与 WAN 对齐；接口、运行状态、流量、SA、出口 ISP 五项事实分开；SA 固定 `unverified`，出口 ISP `unknown` |
+| 业务 VLAN SVI（B2-5） | `infra-switch-ifmib` / `target_ip`；`infra-switch-snmp` / `target_ip`（`sysUpTime`） | SVI In/Out 等及 `sysUpTime` | bit/s | 95 s 过期 | 只取 SVI 本身，不求 trunk 和；ifIndex 改变时样本按各自时刻的绑定合并；当前值与 `InterfaceStatus` 限当前有效段；名称多义为 `binding_ambiguous`，物理替换未迁移为 `port_replaced` |
 | 网关 ICMP（B2-6） | Blackbox ICMP job / `target_ip` | `probe_success`、`probe_icmp_duration_seconds{phase="rtt"}`、`up` | 比率、ms | 60 s 窗口（AP 300 s）；新鲜度 max(10 s, 3 × 间隔) | 可达性与质量分开（见上）；超出 scope 的目标不查询 |
-| 资源（B2-6） | `infra-switch-resources`、`infra-switch-ifmib`、`infra-*-snmp` | Cisco `cpmCPUTotal5minRev`（取最大）、处理器内存池、`sysUpTime`÷100、错误/丢弃端口数 | %、字节、s、个 | 360 s / 1800 s / 5 m | 只用已归属样本；仅 V1 已有证据的厂商，其他为 Unsupported；堆叠为 `stack_capability_unproven` |
-| 无线（B2-7） | `unifi` / `instance` + `site_name` + `type="uap"`；AP ICMP `infra-ap-ping` | 控制器视角与 AP ICMP 分开 | — | 控制器信息 90 s | 合同为 `fixture_only_unverified`；规则见上 |
+| 资源（B2-6） | `infra-switch-resources`、`infra-switch-ifmib`、`infra-*-snmp` | Cisco `cpmCPUTotal5minRev`（取最大）、处理器内存池、`sysUpTime`÷100、错误/丢弃端口数 | %、字节、s、个 | 360 s / 1800 s / 5 m | 只用当前有效归属段样本；仅 V1 已有证据的厂商，其他为 Unsupported；堆叠为 `stack_capability_unproven` |
+| 无线（B2-7） | `unifi` / `instance` + `site_name` + `type="uap"`；AP ICMP `infra-ap-ping` | 控制器视角与 AP ICMP 分开 | — | 控制器信息 90 s | 合同为 `fixture_only_unverified`；需 `publish_targets` 与 `label_contract_verified` 双门禁才可写文件；规则见上 |
 
 **WAN 清单（B2-1，迁移 0011）**：
 - 线路来源：手工固定（target + ifIndex）；自动发现（判定与 V1 `discover-isp-targets.py` 一致，附 V2 证据 `route_ifindex_wan_filter` 等）；两者合并；仅有名称的 `manual_unbound`。

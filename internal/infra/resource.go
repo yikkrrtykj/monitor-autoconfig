@@ -187,7 +187,11 @@ func memory(addr string, series []Series, fetchErr string, now time.Time) Value 
 	u, su := freshValue(used[0].Samples, resourceAge, now)
 	f, sf := freshValue(free[0].Samples, resourceAge, now)
 	if su != "ok" || sf != "ok" {
-		return Value{State: "stale", Reason: "memory_not_fresh"}
+		state := "unknown"
+		if su == "stale" || sf == "stale" {
+			state = "stale"
+		}
+		return Value{State: state, Reason: "memory_not_fresh"}
 	}
 	if !u.At.Equal(f.At) || u.V < 0 || f.V < 0 || u.V+f.V <= 0 {
 		// Used and free must come from one scrape.

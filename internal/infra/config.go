@@ -182,20 +182,22 @@ type ICMPFile struct {
 // Workspace's own file in the application's controlled target directory
 // (infra_ap_target_dir): no path is configured here.
 type WirelessFile struct {
-	Enabled        bool     `json:"enabled"`
-	Controller     string   `json:"controller,omitempty"`
-	Sites          []string `json:"sites,omitempty"`
-	APRanges       []string `json:"ap_ranges,omitempty"`
-	PublishTargets bool     `json:"publish_targets,omitempty"`
+	Enabled               bool     `json:"enabled"`
+	Controller            string   `json:"controller,omitempty"`
+	Sites                 []string `json:"sites,omitempty"`
+	APRanges              []string `json:"ap_ranges,omitempty"`
+	PublishTargets        bool     `json:"publish_targets,omitempty"`
+	LabelContractVerified bool     `json:"label_contract_verified,omitempty"`
 }
 
 // Wireless is the validated wireless section.
 type Wireless struct {
-	Enabled        bool
-	Controller     string
-	Sites          []string
-	APRanges       []netip.Prefix
-	PublishTargets bool
+	Enabled               bool
+	Controller            string
+	Sites                 []string
+	APRanges              []netip.Prefix
+	PublishTargets        bool
+	LabelContractVerified bool
 }
 
 // ICMPConfig is the validated ICMP section.
@@ -484,7 +486,12 @@ func Validate(w WorkspaceFile) (Config, error) {
 		c.Resources = append(c.Resources, Resource{ID: "res:" + a, ResourceFile: r})
 	}
 	if w.Wireless != nil && w.Wireless.Enabled {
-		wl := Wireless{Enabled: true, Controller: strings.TrimSpace(w.Wireless.Controller), PublishTargets: w.Wireless.PublishTargets}
+		wl := Wireless{
+			Enabled:               true,
+			Controller:            strings.TrimSpace(w.Wireless.Controller),
+			PublishTargets:        w.Wireless.PublishTargets,
+			LabelContractVerified: w.Wireless.LabelContractVerified,
+		}
 		if !controllerPattern.MatchString(wl.Controller) {
 			return c, errors.New("wireless needs the controller exporter address (instance of the unifi job)")
 		}

@@ -210,12 +210,12 @@ func TestRealPrometheusInfra(t *testing.T) {
 	check(!a.WAN.Total.Complete && a.WAN.Total.InBPS == nil, "partial total shown: %+v", a.WAN.Total)
 	check(a.HA.Status == "normal" && a.HA.Active == "fw-a", "ha %+v", a.HA)
 	ob := a.RemoteOB.Items[0]
-	check(near(ob.RX.BPS, 8e6) && ob.RX.Steps["reboot"] == 1 && ob.InterfaceStatus == "up" && ob.SAStatus == "unverified", "ob %+v", ob)
+	check(near(ob.RX.BPS, 8e6) && ob.RX.Steps["reboot"] == 1 && ob.InterfaceStatus == "up" && ob.SAStatus == "unverified" && ob.RX.Continuity == "confirmed", "ob %+v", ob)
 	for _, p := range ob.RX.Points {
 		check(p.BPS == nil || near(p.BPS, 8e6), "ob spike %s", p.T)
 	}
 	svi := a.VLANs.Items[0]
-	check(near(svi.RX.BPS, 100e6) && near(svi.TX.BPS, 60e6) && svi.Kind == "svi_l3", "svi %+v", svi)
+	check(near(svi.RX.BPS, 100e6) && near(svi.TX.BPS, 60e6) && svi.Kind == "svi_l3" && svi.RX.Continuity == "unverified", "svi %+v", svi)
 	var core, isp GatewayResult
 	for _, g := range a.Gateways {
 		switch g.Address {

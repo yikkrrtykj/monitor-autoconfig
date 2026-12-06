@@ -73,9 +73,12 @@ type Options struct {
 	MaxConcurrent       int
 	MaxGlobalConcurrent int
 	// MaxRetainedSamples bounds the raw samples one Workspace keeps
-	// between refreshes (default 2,000,000); beyond it the due domains
-	// are a budget_exceeded source error and their cache is dropped.
-	MaxRetainedSamples int
+	// between refreshes (default 1,000,000); MaxGlobalRetainedSamples
+	// bounds total retained samples across the process (default 2,000,000).
+	// Beyond either limit the due domains become a budget_exceeded source
+	// error and their cache is dropped.
+	MaxRetainedSamples       int
+	MaxGlobalRetainedSamples int
 	// FullRefetch: a long-window domain is re-read in full at least this
 	// often (default 5 m); in between only the samples since the last
 	// read (plus an overlap) are requested.
@@ -97,8 +100,14 @@ const maxPendingReports = 64
 
 // Runtime refreshes and publishes the infra snapshot of every configured
 // Workspace. Get never performs I/O.
+//
+// Lock order (never invert):
+//
+//	st.run OR r.applyMu -> st.commit -> r.mu -> st.mu -> r.budgetMu
 type Runtime struct {
 	o Options
+
+	applyMu sync.Mutex // serialises Apply calls across config generations
 
 	mu  sync.Mutex
 	ws  map[string]*wsState
@@ -107,40 +116,54 @@ type Runtime struct {
 	// request it (configured and inventory targets): a key claimed by two
 	// Workspaces is outside both scopes.
 	claims map[string]map[string]bool
+	// addrClaims maps a bare target address across all jobs to the
+	// Workspaces claiming it (used to reject AP candidates colliding with
+	// another Workspace's gateway or ICMP target).
+	addrClaims map[string]map[string]bool
 	// wirelessClaims maps controller|site to its Workspaces.
 	wirelessClaims map[string]map[string]bool
+
+	budgetMu       sync.Mutex // leaf lock: acquires no other locks
+	wsRetained     map[*wsState]int
+	globalRetained int
 
 	sem chan struct{} // global request slots
 
 	refreshes, failures, skipped atomic.Int64
 	redactKey                    []byte
+
+	commitHook func(stage string) // optional test hook around commit boundaries
 }
 
 type wsState struct {
 	run sync.Mutex // serialises refreshes of one Workspace
-	mu  sync.Mutex // guards cfg, cfgGen, cfgDigest, removed, pending, dropped
+	mu  sync.Mutex // guards cfg, cfgGen, cfgDigest, wirelessConflicted, removed, pending, dropped
 	cfg Config
 	// cfgGen increases on every configuration change of the Workspace;
 	// nothing computed for an older generation is saved or published.
-	cfgGen    int64
-	cfgDigest string
-	removed   bool
-	pending   map[string]WANReport
-	dropped   map[string]int64
+	cfgGen             int64
+	cfgDigest          string
+	wirelessConflicted bool
+	removed            bool
+	removedFlag        atomic.Bool
+	pending            map[string]WANReport
+	dropped            map[string]int64
 
 	running atomic.Bool
 
 	// owned by the refresh (under run)
-	inv         Inventory
-	loaded      bool
-	aps         APTargetSet
-	apsLoaded   bool
-	prevActive  string
-	lastSuccess map[string]string
-	cache       map[string]*domainData
-	bindChanges atomic.Int64
+	inv          Inventory
+	loaded       bool
+	aps          APTargetSet
+	apsLoaded    bool
+	apCandidates []string
+	prevActive   string
+	lastGen      int64
+	lastSuccess  map[string]string
+	cache        map[string]*domainData
+	bindChanges  atomic.Int64
 
-	pub     sync.Mutex // orders publication with Apply's retirement
+	commit  sync.Mutex // linearises Store.Save, TargetDir.Publish/retire, and current.Store with Apply
 	current atomic.Pointer[published]
 	lastErr atomic.Pointer[string]
 }
@@ -181,8 +204,17 @@ func NewRuntime(o Options) *Runtime {
 	if o.MaxGlobalConcurrent <= 0 {
 		o.MaxGlobalConcurrent = 8
 	}
-	if o.MaxRetainedSamples <= 0 {
-		o.MaxRetainedSamples = 2_000_000
+	switch {
+	case o.MaxRetainedSamples <= 0 && o.MaxGlobalRetainedSamples <= 0:
+		o.MaxRetainedSamples = 1_000_000
+		o.MaxGlobalRetainedSamples = 2_000_000
+	case o.MaxRetainedSamples <= 0:
+		o.MaxRetainedSamples = o.MaxGlobalRetainedSamples
+	case o.MaxGlobalRetainedSamples <= 0:
+		o.MaxGlobalRetainedSamples = 2_000_000
+		if o.MaxRetainedSamples > o.MaxGlobalRetainedSamples {
+			o.MaxGlobalRetainedSamples = o.MaxRetainedSamples
+		}
 	}
 	if o.FullRefetch <= 0 {
 		o.FullRefetch = 5 * time.Minute
@@ -197,8 +229,16 @@ func NewRuntime(o Options) *Runtime {
 	if _, err := rand.Read(key); err != nil {
 		panic(err)
 	}
-	return &Runtime{o: o, ws: map[string]*wsState{}, redactKey: key, claims: map[string]map[string]bool{},
-		wirelessClaims: map[string]map[string]bool{}, sem: make(chan struct{}, o.MaxGlobalConcurrent)}
+	return &Runtime{
+		o:              o,
+		ws:             map[string]*wsState{},
+		redactKey:      key,
+		claims:         map[string]map[string]bool{},
+		addrClaims:     map[string]map[string]bool{},
+		wirelessClaims: map[string]map[string]bool{},
+		wsRetained:     map[*wsState]int{},
+		sem:            make(chan struct{}, o.MaxGlobalConcurrent),
+	}
 }
 
 func configDigest(c Config) string {
@@ -207,19 +247,116 @@ func configDigest(c Config) string {
 	return hex.EncodeToString(h[:])
 }
 
+// RetainedSamples returns the total raw samples currently retained across all Workspaces.
+func (r *Runtime) RetainedSamples() int {
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
+	return r.globalRetained
+}
+
+func (r *Runtime) setBudget(st *wsState, n int) {
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
+	prev := r.wsRetained[st]
+	r.globalRetained += n - prev
+	if n == 0 {
+		delete(r.wsRetained, st)
+	} else {
+		r.wsRetained[st] = n
+	}
+}
+
+func (r *Runtime) dropBudget(st *wsState) {
+	r.setBudget(st, 0)
+}
+
+func (r *Runtime) commitBudget(st *wsState, nextTotal int) bool {
+	if nextTotal > r.o.MaxRetainedSamples {
+		return false
+	}
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
+	if st.removedFlag.Load() {
+		if prev, ok := r.wsRetained[st]; ok {
+			r.globalRetained -= prev
+			delete(r.wsRetained, st)
+		}
+		return false
+	}
+	prev := r.wsRetained[st]
+	nextGlobal := r.globalRetained - prev + nextTotal
+	if nextGlobal > r.o.MaxGlobalRetainedSamples {
+		return false
+	}
+	r.globalRetained = nextGlobal
+	if nextTotal == 0 {
+		delete(r.wsRetained, st)
+	} else {
+		r.wsRetained[st] = nextTotal
+	}
+	return true
+}
+
 // Apply installs a validated plan: new Workspaces start empty, a changed
 // configuration starts a new generation (a refresh of the old one
-// publishes nothing), removed ones stop being served (their published
-// snapshot is dropped and their AP target file emptied).
+// commits nothing), removed ones stop being served immediately (their
+// published snapshot is cleared and their AP target file emptied).
 func (r *Runtime) Apply(p Plan) {
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
+
+	r.mu.Lock()
+	existingNames := make([]string, 0, len(r.ws))
+	for ws := range r.ws {
+		existingNames = append(existingNames, ws)
+	}
+	sort.Strings(existingNames)
+	locked := make(map[string]*wsState, len(existingNames))
+	for _, ws := range existingNames {
+		locked[ws] = r.ws[ws]
+	}
+	r.mu.Unlock()
+
+	for _, ws := range existingNames {
+		st := locked[ws]
+		st.commit.Lock()
+		defer st.commit.Unlock()
+	}
+
+	newWireless := map[string]map[string]bool{}
+	for _, c := range p.Workspaces {
+		if c.Wireless.Enabled {
+			for _, site := range c.Wireless.Sites {
+				k := c.Wireless.Controller + "|" + site
+				if newWireless[k] == nil {
+					newWireless[k] = map[string]bool{}
+				}
+				newWireless[k][c.WorkspaceID] = true
+			}
+		}
+	}
+	hasWirelessConflict := func(c Config) bool {
+		if !c.Wireless.Enabled {
+			return false
+		}
+		for _, site := range c.Wireless.Sites {
+			if len(newWireless[c.Wireless.Controller+"|"+site]) > 1 {
+				return true
+			}
+		}
+		return false
+	}
+
 	r.mu.Lock()
 	keep := map[string]bool{}
 	type retired struct {
-		ws string
-		st *wsState
+		ws     string
+		st     *wsState
+		state  string
+		locked bool
 	}
 	var retire []retired
-	r.wirelessClaims = map[string]map[string]bool{}
+	r.wirelessClaims = newWireless
 	for _, c := range p.Workspaces {
 		keep[c.WorkspaceID] = true
 		st := r.ws[c.WorkspaceID]
@@ -228,60 +365,78 @@ func (r *Runtime) Apply(p Plan) {
 			r.ws[c.WorkspaceID] = st
 		}
 		d := configDigest(c)
+		wlConflict := hasWirelessConflict(c)
 		st.mu.Lock()
-		wasPublishing := st.cfg.Wireless.Enabled && st.cfg.Wireless.PublishTargets
-		if d != st.cfgDigest {
-			st.cfg, st.cfgDigest = c, d
+		wasPublishing := st.cfg.Wireless.CanPublish()
+		configChanged := st.cfgDigest == "" || d != st.cfgDigest || wlConflict != st.wirelessConflicted
+		if configChanged {
+			st.cfg, st.cfgDigest, st.wirelessConflicted = c, d, wlConflict
 			st.cfgGen++
+			st.current.Store(nil)
 		}
 		st.mu.Unlock()
-		if c.Wireless.Enabled {
-			for _, site := range c.Wireless.Sites {
-				k := c.Wireless.Controller + "|" + site
-				if r.wirelessClaims[k] == nil {
-					r.wirelessClaims[k] = map[string]bool{}
-				}
-				r.wirelessClaims[k][c.WorkspaceID] = true
+		if configChanged {
+			keepKeys := map[string]bool{}
+			for _, g := range c.Gateways {
+				k := g.Job + "|" + g.Address
+				keepKeys[k] = true
+				r.claimLocked(c.WorkspaceID, k)
+			}
+			r.unclaimLocked(c.WorkspaceID, keepKeys)
+		} else {
+			for _, g := range c.Gateways {
+				r.claimLocked(c.WorkspaceID, g.Job+"|"+g.Address)
 			}
 		}
-		if wasPublishing && !(c.Wireless.Enabled && c.Wireless.PublishTargets) {
-			retire = append(retire, retired{c.WorkspaceID, st})
-		}
-		for _, g := range c.Gateways {
-			r.claimLocked(c.WorkspaceID, g.Job+"|"+g.Address)
+		if (!c.Wireless.CanPublish() || wlConflict) && (wasPublishing || wlConflict || (r.o.TargetDir != nil && r.o.TargetDir.Exists(c.WorkspaceID))) {
+			state := "retired"
+			if wlConflict {
+				state = "scope_conflict"
+			}
+			retire = append(retire, retired{ws: c.WorkspaceID, st: st, state: state, locked: locked[c.WorkspaceID] != nil})
 		}
 	}
 	for ws, st := range r.ws {
 		if !keep[ws] {
 			st.mu.Lock()
-			wasPublishing := st.cfg.Wireless.Enabled && st.cfg.Wireless.PublishTargets
+			wasPublishing := st.cfg.Wireless.CanPublish()
 			st.removed = true
+			st.removedFlag.Store(true)
 			st.cfgGen++
-			st.mu.Unlock()
 			st.current.Store(nil)
+			st.mu.Unlock()
 			delete(r.ws, ws)
 			r.unclaimLocked(ws, nil)
-			if wasPublishing {
-				retire = append(retire, retired{ws, st})
+			r.dropBudget(st)
+			if wasPublishing || (r.o.TargetDir != nil && r.o.TargetDir.Exists(ws)) {
+				retire = append(retire, retired{ws: ws, st: st, state: "retired", locked: true})
 			}
 		}
 	}
 	r.mu.Unlock()
+
 	for _, x := range retire {
-		r.retireTargets(x.ws, x.st)
+		if !x.locked {
+			x.st.commit.Lock()
+		}
+		r.retireTargetsLocked(x.ws, x.state)
+		if !x.locked {
+			x.st.commit.Unlock()
+		}
 	}
 }
 
-// retireTargets empties the AP target file of a Workspace that was
-// removed or deactivated, or whose wireless publication was removed: its
-// APs must not stay probed as if current.
-func (r *Runtime) retireTargets(ws string, st *wsState) {
+// retireTargetsLocked empties the AP target file of a Workspace that was
+// removed, deactivated, conflicted, or whose wireless publication is disabled.
+// Caller must hold st.commit.
+func (r *Runtime) retireTargetsLocked(ws, state string) {
 	if r.o.TargetDir == nil {
 		return
 	}
-	st.pub.Lock()
-	defer st.pub.Unlock()
-	empty := APTargetSet{State: "retired", Targets: []APTarget{}, Excluded: map[string]int{}}
+	if state == "" {
+		state = "retired"
+	}
+	empty := APTargetSet{State: state, Targets: []APTarget{}, Excluded: map[string]int{}}
 	if _, err := r.o.TargetDir.Publish(ws, empty); err != nil {
 		r.o.Logger.Warn("infra AP target retirement failed", "workspace", ws, "error", "publish_failed")
 	}
@@ -292,6 +447,13 @@ func (r *Runtime) claimLocked(ws, key string) {
 		r.claims[key] = map[string]bool{}
 	}
 	r.claims[key][ws] = true
+	_, addr := splitKey(key)
+	if addr != "" {
+		if r.addrClaims[addr] == nil {
+			r.addrClaims[addr] = map[string]bool{}
+		}
+		r.addrClaims[addr][ws] = true
+	}
 }
 
 // unclaimLocked removes ws's claims except keep.
@@ -304,31 +466,92 @@ func (r *Runtime) unclaimLocked(ws string, keep map[string]bool) {
 			}
 		}
 	}
+	keepAddrs := map[string]bool{}
+	for k := range keep {
+		if r.claims[k][ws] {
+			if _, addr := splitKey(k); addr != "" {
+				keepAddrs[addr] = true
+			}
+		}
+	}
+	for addr, set := range r.addrClaims {
+		if set[ws] && !keepAddrs[addr] {
+			delete(set, ws)
+			if len(set) == 0 {
+				delete(r.addrClaims, addr)
+			}
+		}
+	}
+}
+
+func (r *Runtime) otherWorkspaceClaimsAddrLocked(ws, addr string) bool {
+	for w := range r.addrClaims[addr] {
+		if w != ws {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Runtime) otherWorkspaceClaimsAddr(ws, addr string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.otherWorkspaceClaimsAddrLocked(ws, addr)
+}
+
+func (r *Runtime) anyTargetClaimedByOther(ws string, targets []APTarget) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, t := range targets {
+		if r.otherWorkspaceClaimsAddrLocked(ws, t.IP) {
+			return true
+		}
+	}
+	return false
 }
 
 // scopes records ws's current target keys and returns the scope verdict
-// of each: target_scope_conflict when another Workspace claims the same
-// job and address, held_by_other_workspace when a device of another
-// Workspace holds the address in the window.
-func (r *Runtime) scopes(ws string, keys []string, holders map[string][]string) map[string]string {
+// of each: workspace_inactive when inactive in B0, target_scope_conflict when
+// another Workspace claims the same job and address (or AP target address),
+// holder_unverified when HOLDERS was not queried for the address, and
+// held_by_other_workspace when a device of another Workspace holds the address.
+func (r *Runtime) scopes(ws string, keys []string, b Bindings) map[string]string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if !b.Active {
+		r.unclaimLocked(ws, nil)
+		out := make(map[string]string, len(keys))
+		for _, k := range keys {
+			out[k] = "workspace_inactive"
+		}
+		return out
+	}
 	keep := map[string]bool{}
 	for _, k := range keys {
 		keep[k] = true
 		r.claimLocked(ws, k)
 	}
 	r.unclaimLocked(ws, keep)
-	out := map[string]string{}
+	out := make(map[string]string, len(keys))
 	for _, k := range keys {
+		job, addr := splitKey(k)
 		v := "ok"
 		if len(r.claims[k]) > 1 {
 			v = "target_scope_conflict"
+		} else if job == APPingJob && r.otherWorkspaceClaimsAddrLocked(ws, addr) {
+			v = "target_scope_conflict"
 		}
-		_, addr := splitKey(k)
-		for _, w := range holders[addr] {
-			if w != ws {
-				v = "held_by_other_workspace"
+		holders, queried := b.HoldersOf(addr)
+		if !queried {
+			if v == "ok" {
+				v = "holder_unverified"
+			}
+		} else {
+			for _, w := range holders {
+				if w != ws {
+					v = "held_by_other_workspace"
+					break
+				}
 			}
 		}
 		out[k] = v
@@ -346,6 +569,9 @@ func splitKey(k string) (string, string) {
 }
 
 func (r *Runtime) wirelessConflict(w Wireless) bool {
+	if !w.Enabled {
+		return false
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, site := range w.Sites {
@@ -448,15 +674,24 @@ type Status struct {
 }
 
 // Get returns the published view of ws; ok is false when ws is not
-// configured or nothing was published yet. identityValues selects the
-// body with management and MAC addresses.
+// configured, was replaced/removed, or nothing was published for the current
+// configuration generation yet. identityValues selects full vs redacted body.
+// Get never performs I/O and never acquires refresh or commit locks.
 func (r *Runtime) Get(ws string, identityValues bool) (View, bool) {
 	st := r.state(ws)
 	if st == nil {
 		return View{}, false
 	}
+	st.mu.Lock()
+	removed := st.removed
+	gen := st.cfgGen
 	p := st.current.Load()
-	if p == nil {
+	dropped := map[string]int64{}
+	for k, n := range st.dropped {
+		dropped[k] = n
+	}
+	st.mu.Unlock()
+	if removed || p == nil || p.snap.ConfigGeneration != gen {
 		return View{}, false
 	}
 	s := p.snap
@@ -476,12 +711,7 @@ func (r *Runtime) Get(ws string, identityValues bool) (View, bool) {
 	if verdict.State != s.Summary.State {
 		v.LastKnownState = s.Summary.State
 	}
-	st.mu.Lock()
-	v.Status = Status{ConfigGeneration: st.cfgGen, DroppedReports: map[string]int64{}, BindingChanges: st.bindChanges.Load()}
-	for k, n := range st.dropped {
-		v.Status.DroppedReports[k] = n
-	}
-	st.mu.Unlock()
+	v.Status = Status{ConfigGeneration: gen, DroppedReports: dropped, BindingChanges: st.bindChanges.Load()}
 	return v, true
 }
 
@@ -495,12 +725,24 @@ func (r *Runtime) fail(st *wsState, msg string) {
 	r.failures.Add(1)
 }
 
+func (r *Runtime) callHook(stage string) {
+	if r.commitHook != nil {
+		r.commitHook(stage)
+	}
+}
+
 // currentGen reports whether generation gen of a configured Workspace is
 // still the current one.
 func (st *wsState) currentGen(gen int64) bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	return !st.removed && st.cfgGen == gen
+}
+
+func (st *wsState) isRemoved() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.removed
 }
 
 func (st *wsState) drop(reason string) {
@@ -530,14 +772,31 @@ func (r *Runtime) refresh(ctx context.Context, ws string, st *wsState) error {
 	defer cancel()
 	st.mu.Lock()
 	cfg, gen := st.cfg, st.cfgGen
+	removed := st.removed
 	pending := st.pending
 	st.pending = map[string]WANReport{}
 	st.mu.Unlock()
+	if removed {
+		r.dropBudget(st)
+		return nil
+	}
+	if st.lastGen != 0 && st.lastGen != gen {
+		st.prevActive = ""
+		st.apCandidates = nil
+		st.aps.PublishedAt = ""
+		delete(st.cache, "wireless")
+		if !cfg.Wireless.Enabled {
+			st.aps = APTargetSet{}
+		}
+	}
+	st.lastGen = gen
 	requeue := func() {
 		st.mu.Lock()
-		for k, v := range pending {
-			if old, ok := st.pending[k]; !ok || v.At.After(old.At) {
-				st.pending[k] = v
+		if !st.removed {
+			for k, v := range pending {
+				if old, ok := st.pending[k]; !ok || v.At.After(old.At) {
+					st.pending[k] = v
+				}
 			}
 		}
 		st.mu.Unlock()
@@ -554,22 +813,45 @@ func (r *Runtime) refresh(ctx context.Context, ws string, st *wsState) error {
 	}
 	if !st.apsLoaded {
 		st.apsLoaded = true
-		if r.o.TargetDir != nil && cfg.Wireless.Enabled && cfg.Wireless.PublishTargets {
-			if set, ok := r.o.TargetDir.Recover(ws, now); ok {
-				st.aps = set
+		if r.o.TargetDir != nil {
+			wlConf := cfg.Wireless.Enabled && r.wirelessConflict(cfg.Wireless)
+			if cfg.Wireless.CanPublish() && !wlConf {
+				if set, ok := r.o.TargetDir.Recover(ws, now); ok {
+					if set.State == "expired" && len(set.Targets) > 0 {
+						set.Targets = []APTarget{}
+						set.Generation++
+						st.commit.Lock()
+						if st.currentGen(gen) && r.state(ws) == st {
+							r.retireTargetsLocked(ws, "expired")
+						}
+						st.commit.Unlock()
+					}
+					st.aps = set
+				}
+			} else if r.o.TargetDir.Exists(ws) {
+				state := "retired"
+				if wlConf {
+					state = "scope_conflict"
+				}
+				st.commit.Lock()
+				if st.currentGen(gen) && r.state(ws) == st {
+					r.retireTargetsLocked(ws, state)
+				}
+				st.commit.Unlock()
 			}
 		}
 	}
 	from := now.Add(-TrendWindow - 2*time.Minute)
-	resolve := func(inv Inventory) (Bindings, error) {
+	resolveAddrs := func(inv Inventory, addrs []string) (Bindings, error) {
 		if r.o.Attributor == nil {
-			return Bindings{Active: true, By: map[string]Binding{}, Holders: map[string][]string{}}, nil
+			return Bindings{Active: true, By: map[string]Binding{}}, nil
 		}
-		return r.o.Attributor.Resolve(ctx, ws, Subjects(cfg, inv), TargetAddresses(cfg, inv, st.aps), from, now)
+		return r.o.Attributor.Resolve(ctx, ws, Subjects(cfg, inv), addrs, from, now)
 	}
 	// Inventory: fold reports, bind manual lines, reconcile, save.
 	inv := st.inv
-	pre, err := resolve(inv)
+	preAddrs := uniqueStrings(append(TargetAddresses(cfg, inv, st.aps), st.apCandidates...))
+	pre, err := resolveAddrs(inv, preAddrs)
 	if err != nil {
 		r.fail(st, "binding_read_failed")
 		requeue()
@@ -611,20 +893,22 @@ func (r *Runtime) refresh(ctx context.Context, ws string, st *wsState) error {
 		}
 	}
 	inv = ReconcileWith(cfg, inv, resolved, now)
-	if !st.currentGen(gen) {
+	r.callHook("before_save")
+	st.commit.Lock()
+	if !st.currentGen(gen) || r.state(ws) != st {
+		st.commit.Unlock()
+		if st.isRemoved() {
+			r.dropBudget(st)
+		}
 		requeue()
 		return nil // replaced while refreshing: nothing is saved
 	}
+	r.callHook("in_save_commit")
+	var saveErr error
 	if r.o.Store != nil {
 		g, _, err := r.o.Store.Save(ctx, ws, inv, now)
 		if err != nil {
-			// The stored inventory stays authoritative: keep computing
-			// from the previous one, reload and fold the reports again
-			// next time.
-			r.fail(st, "inventory_save_failed")
-			requeue()
-			st.loaded = false
-			inv = st.inv
+			saveErr = err
 		} else {
 			inv.Generation = g
 			st.inv = inv
@@ -632,28 +916,72 @@ func (r *Runtime) refresh(ctx context.Context, ws string, st *wsState) error {
 	} else {
 		st.inv = inv
 	}
+	st.commit.Unlock()
+	if saveErr != nil {
+		// The stored inventory stays authoritative: keep computing
+		// from the previous one, reload and fold the reports again
+		// next time.
+		r.fail(st, "inventory_save_failed")
+		requeue()
+		st.loaded = false
+		inv = st.inv
+	}
 	// Bindings of the subjects of this inventory, then target scopes.
-	if pre, err = resolve(inv); err != nil {
+	preAddrs = uniqueStrings(append(TargetAddresses(cfg, inv, st.aps), st.apCandidates...))
+	if pre, err = resolveAddrs(inv, preAddrs); err != nil {
 		r.fail(st, "binding_read_failed")
 		return err
 	}
-	var keys []string
-	gwt := GatewayTargets(cfg.Gateways, inv.Lines)
-	if cfg.Wireless.Enabled {
-		gwt = append(gwt, APGatewayTargets(st.aps)...)
+	wlConflict := cfg.Wireless.Enabled && r.wirelessConflict(cfg.Wireless)
+	buildKeys := func(aps APTargetSet, cands []string, conflict bool) []string {
+		var keys []string
+		for _, t := range GatewayTargets(cfg.Gateways, inv.Lines) {
+			keys = append(keys, t.Job+"|"+t.Address)
+		}
+		if cfg.Wireless.Enabled && !conflict {
+			for _, t := range aps.Targets {
+				keys = append(keys, APPingJob+"|"+t.IP)
+			}
+			for _, ip := range cands {
+				keys = append(keys, APPingJob+"|"+ip)
+			}
+		}
+		return keys
 	}
-	for _, t := range gwt {
-		keys = append(keys, t.Job+"|"+t.Address)
+	preKeys := buildKeys(st.aps, st.apCandidates, wlConflict)
+	preScopes := r.scopes(ws, preKeys, pre)
+	queryAPs := st.aps
+	if wlConflict {
+		queryAPs = APTargetSet{State: "scope_conflict", Targets: []APTarget{}, Excluded: map[string]int{}}
 	}
-	scopes := r.scopes(ws, keys, pre.Holders)
 	// Requests of the due domains (no transaction is held meanwhile).
-	qs := DomainQueries(cfg, inv, st.aps, scopes)
+	qs := DomainQueries(cfg, inv, queryAPs, preScopes)
+	if wlConflict {
+		delete(qs, "wireless")
+	}
 	fetchStart := time.Now()
 	due, requests := r.fetchDue(ctx, st, qs, now)
 	fetchDur := time.Since(fetchStart)
-	// Re-validate the bindings after the requests: a subject whose
-	// binding changed meanwhile is not published as current.
-	post, err := resolve(inv)
+	f := r.fetched(st, qs, requests)
+	wlConflict = cfg.Wireless.Enabled && r.wirelessConflict(cfg.Wireless)
+	if cfg.Wireless.Enabled && !wlConflict {
+		if due["wireless"] && f.Errors["wireless"] == "" {
+			ups := pick(f.Series["wireless"], map[string]string{"__name__": "up", "job": WirelessJob, "instance": cfg.Wireless.Controller})
+			if len(ups) == 1 {
+				if u, ok := latest(ups[0].Samples); ok && u.V == 1 && f.at("wireless").Sub(u.At) <= apInfoAge {
+					st.apCandidates = CandidateAPAddresses(f.Series["wireless"], cfg.Wireless, f.at("wireless"))
+				}
+			}
+		}
+	} else {
+		st.apCandidates = nil
+	}
+	// Re-validate bindings AND target scopes after Prometheus requests:
+	// a subject or non-device target whose binding/scope/active-status
+	// changed meanwhile is not published as current, and newly seen AP
+	// candidates are checked against B0 holders before publication.
+	postAddrs := uniqueStrings(append(TargetAddresses(cfg, inv, st.aps), st.apCandidates...))
+	post, err := resolveAddrs(inv, postAddrs)
 	if err != nil {
 		r.fail(st, "binding_read_failed")
 		return err
@@ -666,9 +994,15 @@ func (r *Runtime) refresh(ctx context.Context, ws string, st *wsState) error {
 		}
 	}
 	post.Active = post.Active && pre.Active
-	f := r.fetched(st, qs, requests)
-	if cfg.Wireless.Enabled && due["wireless"] {
-		r.updateAPs(ws, st, cfg, gen, f, post, scopes, now)
+	postKeys := buildKeys(st.aps, st.apCandidates, wlConflict)
+	postScopes := r.scopes(ws, postKeys, post)
+	for k, v := range postScopes {
+		if old, existed := preScopes[k]; existed && old != "ok" && v == "ok" {
+			postScopes[k] = "scope_changed"
+		}
+	}
+	if cfg.Wireless.Enabled {
+		r.updateAPs(ws, st, cfg, gen, inv, f, post, postScopes, due["wireless"], wlConflict, now)
 	}
 	for d, dd := range st.cache {
 		if due[d] && dd.err == "" {
@@ -676,10 +1010,7 @@ func (r *Runtime) refresh(ctx context.Context, ws string, st *wsState) error {
 		}
 	}
 	snap := Build(BuildInput{Config: cfg, Inventory: inv, Fetched: f, APTargets: st.aps, PreviousActive: st.prevActive,
-		LastSuccess: copyMap(st.lastSuccess), Sequence: r.seq.Add(1), Bindings: post, Scopes: scopes, Generation: gen}, r.o.Now())
-	if cfg.Wireless.Enabled && r.wirelessConflict(cfg.Wireless) {
-		snap.Wireless.State = "scope_conflict"
-	}
+		LastSuccess: copyMap(st.lastSuccess), Sequence: r.seq.Add(1), Bindings: post, Scopes: postScopes, Generation: gen, WirelessConflict: wlConflict}, r.o.Now())
 	snap.FetchMillis = float64(fetchDur.Microseconds()) / 1000
 	if snap.HA.Active != "" {
 		st.prevActive = snap.HA.Active
@@ -694,11 +1025,16 @@ func (r *Runtime) refresh(ctx context.Context, ws string, st *wsState) error {
 	if err != nil {
 		return err
 	}
-	st.pub.Lock()
-	defer st.pub.Unlock()
-	if !st.currentGen(gen) {
+	r.callHook("before_snapshot_store")
+	st.commit.Lock()
+	defer st.commit.Unlock()
+	if !st.currentGen(gen) || r.state(ws) != st {
+		if st.isRemoved() {
+			r.dropBudget(st)
+		}
 		return nil // replaced or removed while refreshing: never publish
 	}
+	r.callHook("in_snapshot_store")
 	st.current.Store(&published{snap: snap, full: full, redacted: red})
 	if st.loaded {
 		st.lastErr.Store(nil)
@@ -707,42 +1043,163 @@ func (r *Runtime) refresh(ctx context.Context, ws string, st *wsState) error {
 	return nil
 }
 
-// updateAPs derives and (when configured) publishes the AP targets.
-func (r *Runtime) updateAPs(ws string, st *wsState, cfg Config, gen int64, f Fetched, b Bindings, scopes map[string]string, now time.Time) {
-	if r.wirelessConflict(cfg.Wireless) {
-		st.aps.State, st.aps.SourceError, st.aps.PendingDrop = "stale", "scope_conflict", ""
+// updateAPs derives, validates, and (when configured and contract-verified)
+// publishes or revokes the AP targets.
+func (r *Runtime) updateAPs(ws string, st *wsState, cfg Config, gen int64, inv Inventory, f Fetched, b Bindings, scopes map[string]string, wirelessDue, wlConflict bool, now time.Time) {
+	if wlConflict || !b.Active {
+		state := "workspace_inactive"
+		if wlConflict {
+			state = "scope_conflict"
+		}
+		needRetire := len(st.aps.Targets) > 0 || (r.o.TargetDir != nil && r.o.TargetDir.Exists(ws))
+		next := APTargetSet{
+			Generation:  st.aps.Generation,
+			Targets:     []APTarget{},
+			LastSuccess: st.aps.LastSuccess,
+			State:       state,
+			Excluded:    map[string]int{},
+			SourceError: state,
+		}
+		if len(st.aps.Targets) > 0 {
+			next.Generation = st.aps.Generation + 1
+		}
+		if needRetire && r.o.TargetDir != nil {
+			r.callHook("before_ap_publish")
+			st.commit.Lock()
+			if !st.currentGen(gen) || r.state(ws) != st {
+				st.commit.Unlock()
+				return
+			}
+			r.callHook("in_ap_publish")
+			r.retireTargetsLocked(ws, state)
+			st.commit.Unlock()
+		}
+		st.aps = next
 		return
 	}
+	localGateways := map[string]bool{}
+	for _, g := range cfg.Gateways {
+		if g.Address != "" {
+			localGateways[g.Address] = true
+		}
+	}
+	for _, l := range inv.Lines {
+		if l.State != LineHistorical && l.Gateway != "" {
+			localGateways[l.Gateway] = true
+		}
+	}
 	exclude := func(ip string) string {
-		for _, w := range b.Holders[ip] {
+		if !b.Active {
+			return "workspace_inactive"
+		}
+		holders, queried := b.HoldersOf(ip)
+		if !queried {
+			return "holder_unverified"
+		}
+		for _, w := range holders {
 			if w != ws {
 				return "held_by_other_workspace"
 			}
 		}
-		if v, ok := scopes[APPingJob+"|"+ip]; ok && v != "ok" {
+		v, ok := scopes[APPingJob+"|"+ip]
+		if !ok {
+			return "scope_unverified"
+		}
+		if v != "ok" {
 			return v
 		}
-		for _, g := range cfg.Gateways {
-			if g.Address == ip {
-				return "is_gateway_target"
-			}
+		if r.otherWorkspaceClaimsAddr(ws, ip) {
+			return "target_scope_conflict"
+		}
+		if localGateways[ip] {
+			return "is_gateway_target"
 		}
 		return ""
 	}
-	next := BuildAPTargets(st.aps, f.Series["wireless"], f.Errors["wireless"], cfg.Wireless, exclude, now)
+	var next APTargetSet
+	if wirelessDue {
+		next = BuildAPTargets(st.aps, f.Series["wireless"], f.Errors["wireless"], cfg.Wireless, exclude, now)
+	} else {
+		var changed bool
+		next, changed = FilterAPTargets(st.aps, cfg.Wireless, exclude)
+		if next.Targets == nil {
+			next.Targets = []APTarget{}
+		}
+		if next.Excluded == nil {
+			next.Excluded = map[string]int{}
+		}
+		if next.State == "unverified_candidate" && cfg.Wireless.LabelContractVerified {
+			next.State = "current"
+			if len(next.Targets) == 0 {
+				next.State = "empty"
+			}
+			if next.SourceError == "label_contract_unverified" {
+				next.SourceError = ""
+			}
+		}
+		if last := parseStamp(next.LastSuccess); !last.IsZero() && now.Sub(last) > APTargetMaxStale &&
+			(len(next.Targets) > 0 || next.State == "stale" || next.State == "held_mass_drop" || next.State == "current") {
+			next.State = "expired"
+			if !changed && len(next.Targets) > 0 {
+				next.Generation = st.aps.Generation + 1
+			}
+		}
+	}
 	if next.State == "expired" && len(next.Targets) > 0 {
 		// Expired: the published list is emptied (never current state).
 		next.Targets = []APTarget{}
-		next.Generation = st.aps.Generation + 1
+		if next.Generation == st.aps.Generation {
+			next.Generation = st.aps.Generation + 1
+		}
 	}
-	if r.o.TargetDir != nil && cfg.Wireless.PublishTargets && next.Generation != st.aps.Generation {
-		st.pub.Lock()
-		if !st.currentGen(gen) {
-			st.pub.Unlock()
+	if !cfg.Wireless.LabelContractVerified {
+		if next.State == "current" {
+			next.State = "unverified_candidate"
+		}
+		if cfg.Wireless.PublishTargets && next.SourceError == "" {
+			next.SourceError = "label_contract_unverified"
+		}
+		next.PublishedAt = ""
+		if r.o.TargetDir != nil && r.o.TargetDir.Exists(ws) {
+			r.callHook("before_ap_publish")
+			st.commit.Lock()
+			if !st.currentGen(gen) || r.state(ws) != st {
+				st.commit.Unlock()
+				return
+			}
+			r.callHook("in_ap_publish")
+			r.retireTargetsLocked(ws, "retired")
+			st.commit.Unlock()
+		}
+		st.aps = next
+		return
+	}
+	if !cfg.Wireless.PublishTargets {
+		next.PublishedAt = ""
+		if r.o.TargetDir != nil && r.o.TargetDir.Exists(ws) {
+			r.callHook("before_ap_publish")
+			st.commit.Lock()
+			if !st.currentGen(gen) || r.state(ws) != st {
+				st.commit.Unlock()
+				return
+			}
+			r.callHook("in_ap_publish")
+			r.retireTargetsLocked(ws, "retired")
+			st.commit.Unlock()
+		}
+		st.aps = next
+		return
+	}
+	if r.o.TargetDir != nil && (next.Generation != st.aps.Generation || st.aps.PublishedAt == "" || !r.o.TargetDir.Exists(ws)) {
+		r.callHook("before_ap_publish")
+		st.commit.Lock()
+		if !st.currentGen(gen) || r.state(ws) != st || r.wirelessConflict(cfg.Wireless) || !cfg.Wireless.CanPublish() || r.anyTargetClaimedByOther(ws, next.Targets) {
+			st.commit.Unlock()
 			return
 		}
+		r.callHook("in_ap_publish")
 		res, _ := r.o.TargetDir.Publish(ws, next)
-		st.pub.Unlock()
+		st.commit.Unlock()
 		switch res {
 		case PublishDone:
 			next.PublishedAt = stamp(now)
@@ -812,7 +1269,7 @@ func (r *Runtime) fetchDue(ctx context.Context, st *wsState, qs map[string][]Que
 		}
 		dd := st.cache[d]
 		key := queriesKey(list)
-		if dd != nil && dd.key == key && now.Sub(dd.at) < Cadence(d) && !dd.at.After(now) {
+		if dd != nil && dd.key == key && dd.err != "budget_exceeded" && now.Sub(dd.at) < Cadence(d) && !dd.at.After(now) {
 			continue
 		}
 		due[d] = true
@@ -889,7 +1346,12 @@ func (r *Runtime) fetchDue(ctx context.Context, st *wsState, qs map[string][]Que
 			c.Samples = mergeSamples(c.Samples, s.Samples)
 		}
 	}
-	// Trim to each domain's window and enforce the retained budget.
+	if st.isRemoved() {
+		st.cache = map[string]*domainData{}
+		r.dropBudget(st)
+		return due, len(jobs)
+	}
+	// Trim to each domain's window and enforce per-Workspace and process-wide budgets.
 	total := 0
 	for d, dd := range st.cache {
 		var w time.Duration
@@ -911,11 +1373,20 @@ func (r *Runtime) fetchDue(ctx context.Context, st *wsState, qs map[string][]Que
 		dd.samples = n
 		total += n
 	}
-	if total > r.o.MaxRetainedSamples {
+	if !r.commitBudget(st, total) {
+		rem := 0
 		for d, dd := range st.cache {
 			if due[d] {
 				dd.series, dd.err, dd.samples = map[string]*Series{}, "budget_exceeded", 0
+			} else {
+				rem += dd.samples
 			}
+		}
+		if !r.commitBudget(st, rem) {
+			for _, dd := range st.cache {
+				dd.series, dd.err, dd.samples = map[string]*Series{}, "budget_exceeded", 0
+			}
+			r.setBudget(st, 0)
 		}
 	}
 	return due, len(jobs)

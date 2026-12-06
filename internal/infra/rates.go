@@ -105,6 +105,13 @@ type Evidence struct {
 	// are not all confirmed is stated with Continuity "unverified". nil:
 	// unverified.
 	Confirmed func(at time.Time) bool
+	// CurrentSegment reports whether at belongs to the subject's currently
+	// valid continuity segment (checked for the current value; historical
+	// segments remain visible in Points).
+	CurrentSegment func(at time.Time) bool
+	// IntervalBlocked reports whether another holder occupied the subject at
+	// any instant in [from, to], even when no sample landed in that gap.
+	IntervalBlocked func(from, to time.Time) bool
 }
 
 // counterSamples converts raw samples: values beyond exact float64
@@ -167,6 +174,7 @@ func ComputeDirection(raw []Sample, ev Evidence, rules RateRules, end, now time.
 	// broken[i] is true when the step from i-1 to i is not a normal
 	// increment (or either sample is unusable).
 	broken := make([]bool, len(samples))
+	intervalBroken := make([]bool, len(samples))
 	cr := counter.Rules{Bits: 64, MaxGap: rules.MaxGap, MaxRate: maxBps / 8}
 	for i := 1; i < len(samples); i++ {
 		switch {
@@ -175,6 +183,10 @@ func ComputeDirection(raw []Sample, ev Evidence, rules RateRules, end, now time.
 		case !attr[i] || !attr[i-1]:
 			broken[i] = true
 			d.Steps["unattributed"]++
+		case ev.IntervalBlocked != nil && ev.IntervalBlocked(samples[i-1].At, samples[i].At):
+			broken[i] = true
+			intervalBroken[i] = true
+			d.Steps["other_holder"]++
 		case !valid[i] || !valid[i-1]:
 			broken[i] = true
 			d.Steps["invalid"]++
@@ -228,22 +240,66 @@ func ComputeDirection(raw []Sample, ev Evidence, rules RateRules, end, now time.
 		}
 		return &bps, i0, i1
 	}
+	anyIntervalBlocked := func(a, b int) bool {
+		if a < 0 {
+			a = 0
+		}
+		for k := a + 1; k <= b; k++ {
+			if intervalBroken[k] {
+				return true
+			}
+		}
+		return false
+	}
 	gridEnd := end.Truncate(TrendStep)
 	for t := gridEnd.Add(-TrendWindow); !t.After(gridEnd); t = t.Add(TrendStep) {
 		bps, _, _ := rateAt(t)
 		d.Points = append(d.Points, Point{T: stamp(t), BPS: bps})
 	}
 	lastRate, i0, lastIdx := rateAt(end)
+	prevBoundary := end.Add(-TrendStep)
+	if rules.Mode == ModeWindow {
+		prevBoundary = end.Add(-rules.Window)
+	}
 	switch {
 	case len(samples) == 0:
 		d.Validity, d.Reason = "unknown", "no_samples"
 	case lastIdx < 0:
-		d.Validity, d.Reason = "stale", "no_recent_sample"
-	case now.Sub(samples[lastIdx].At) > rules.MaxAge || samples[lastIdx].At.After(now):
+		if ev.CurrentSegment != nil && !ev.CurrentSegment(samples[len(samples)-1].At) {
+			d.Validity, d.Reason = "unknown", "current_segment_pending"
+		} else {
+			d.Validity, d.Reason = "stale", "no_recent_sample"
+		}
+	case samples[lastIdx].At.After(now):
 		d.Validity, d.Reason = "stale", "sample_too_old"
+	case ev.CurrentSegment != nil && !ev.CurrentSegment(samples[lastIdx].At):
+		d.Validity, d.Reason = "unknown", "current_segment_pending"
+	case now.Sub(samples[lastIdx].At) > rules.MaxAge:
+		d.Validity, d.Reason = "stale", "sample_too_old"
+	case ev.CurrentSegment != nil && ((i0 >= 0 && !ev.CurrentSegment(samples[i0].At)) || (i0 < 0 && !ev.CurrentSegment(prevBoundary))):
+		d.Validity, d.Reason = "unknown", "current_segment_pending"
+	case ev.IntervalBlocked != nil && ev.IntervalBlocked(samples[lastIdx].At, end):
+		d.Validity, d.Reason = "unknown", "other_holder_since_sample"
+	case ev.IntervalBlocked != nil && i0 >= 0 && ev.IntervalBlocked(samples[i0].At, end):
+		d.Validity, d.Reason = "unknown", "other_holder_in_interval"
 	case lastRate == nil:
-		d.Validity, d.Reason = "unknown", breakReason(broken, valid, attr, samples, ev.Active, lastIdx)
+		if anyIntervalBlocked(i0, lastIdx) {
+			d.Validity, d.Reason = "unknown", "other_holder_in_interval"
+		} else {
+			d.Validity, d.Reason = "unknown", breakReason(broken, valid, attr, samples, ev.Active, lastIdx)
+		}
 	default:
+		if ev.CurrentSegment != nil {
+			for k := i0; k <= lastIdx; k++ {
+				if !ev.CurrentSegment(samples[k].At) {
+					d.Validity, d.Reason = "unknown", "current_segment_pending"
+					if len(d.Steps) == 0 {
+						d.Steps = nil
+					}
+					return d
+				}
+			}
+		}
 		d.Validity, d.BPS = "valid", lastRate
 		s := stamp(samples[lastIdx].At)
 		d.SampleAt = &s

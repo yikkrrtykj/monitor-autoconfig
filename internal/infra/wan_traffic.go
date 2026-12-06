@@ -164,7 +164,7 @@ func ComputeWAN(lines []Line, series []Series, fetchErr string, bind Bindings, i
 				wl.Quality = "binding_mismatch"
 			default:
 				wl.DeviceID, wl.PortID = seg.DeviceID, seg.PortID
-				wl.Quality = wanDirections(&wl, b, idx, uptime, rules, end, now)
+				wl.Quality = wanDirections(&wl, b, seg, idx, uptime, rules, end, now)
 			}
 		}
 		if wl.Quality != "ok" && wl.Quality != "ok_inventory_stale" {
@@ -177,7 +177,7 @@ func ComputeWAN(lines []Line, series []Series, fetchErr string, bind Bindings, i
 	return res
 }
 
-func wanDirections(wl *WANLine, b Binding, idx, uptime map[string][]Series, rules RateRules, end, now time.Time) string {
+func wanDirections(wl *WANLine, b Binding, curSeg Seg, idx, uptime map[string][]Series, rules RateRules, end, now time.Time) string {
 	l := wl.Line
 	mine := idx[WANJob+"|"+l.MetricTarget]
 	want := map[string]string{"job": WANJob, WANTargetLabel: l.MetricTarget, WANIfIndexLabel: strconv.Itoa(l.MetricIfIndex)}
@@ -190,7 +190,13 @@ func wanDirections(wl *WANLine, b Binding, idx, uptime map[string][]Series, rule
 		// Duplicate series of one interface are never chosen or summed.
 		return "duplicate_series"
 	}
-	ev := wanEvidence(b, samplesOf(disc), samplesOf(up), boots(samplesOf(upt)))
+	var uptAttr []Sample
+	for _, s := range samplesOf(upt) {
+		if _, ok := b.SegmentAt(s.At); ok {
+			uptAttr = append(uptAttr, s)
+		}
+	}
+	ev := wanEvidence(b, curSeg, samplesOf(disc), samplesOf(up), boots(uptAttr), end)
 	wl.In = ComputeDirection(samplesOf(in), ev, rules, end, now)
 	wl.Out = ComputeDirection(samplesOf(out), ev, rules, end, now)
 	q := directionQuality(wl.In, wl.Out)
@@ -204,9 +210,39 @@ func wanDirections(wl *WANLine, b Binding, idx, uptime map[string][]Series, rule
 // attribution segment, the discontinuity value (required at every sample
 // when the series exists), the boot instant from sysUpTime, and the
 // scrape up at the same timestamp (V1 requires up at the sample time).
-func wanEvidence(b Binding, disc, up []Sample, bootAt []time.Time) Evidence {
+func wanEvidence(b Binding, curSeg Seg, disc, up []Sample, bootAt []time.Time, end time.Time) Evidence {
 	haveDisc, haveUp := len(disc) > 0, len(up) > 0
-	ev := Evidence{}
+	curKey := curSeg.Key()
+	curBoot := bootBefore(bootAt, end)
+	var latestDiscVal float64
+	haveLatestDisc := false
+	if haveDisc {
+		for _, s := range disc {
+			if sg, ok := b.SegmentAt(s.At); ok && sg.Key() == curKey && !s.At.After(end) {
+				latestDiscVal = s.V
+				haveLatestDisc = true
+			}
+		}
+	}
+	ev := Evidence{
+		IntervalBlocked: b.OverlapsOther,
+		CurrentSegment: func(at time.Time) bool {
+			sg, ok := b.SegmentAt(at)
+			if !ok || sg.Key() != curKey {
+				return false
+			}
+			if !curBoot.IsZero() && !bootBefore(bootAt, at).Equal(curBoot) {
+				return false
+			}
+			if haveLatestDisc {
+				v, ok := valueAt(disc, at)
+				if !ok || v != latestDiscVal {
+					return false
+				}
+			}
+			return true
+		},
+	}
 	if haveUp {
 		ev.Active = func(at time.Time) bool { v, ok := valueAt(up, at); return ok && v == 1 }
 	}
@@ -313,10 +349,10 @@ func emptyDirection(d Direction, reason string, end time.Time) Direction {
 	if len(d.Points) == 0 {
 		d.Points = grid(end)
 	}
-	if d.Validity == "" {
+	if d.Validity == "" || d.Validity == "valid" {
 		d.Validity = "unknown"
 	}
-	d.BPS, d.SampleAt = nil, nil
+	d.BPS, d.SampleAt, d.Continuity = nil, nil, ""
 	if d.Reason == "" {
 		d.Reason = reason
 	}

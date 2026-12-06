@@ -45,7 +45,14 @@ func TestConfigICMPAndWirelessValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w := p.Workspaces[0].Wireless; w.Sites[0] != "a" || len(w.APRanges) != 1 || !w.PublishTargets {
+	if w := p.Workspaces[0].Wireless; w.Sites[0] != "a" || len(w.APRanges) != 1 || !w.PublishTargets || w.LabelContractVerified || w.CanPublish() {
 		t.Fatalf("wireless %+v", w)
+	}
+	p, err = parseWS(t, `"wireless":{"enabled":true,"controller":"unpoller:9130","sites":["a"],"ap_ranges":["10.20.0.0/16"],"publish_targets":true,"label_contract_verified":true}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := p.Workspaces[0].Wireless; !w.LabelContractVerified || !w.CanPublish() {
+		t.Fatalf("verified wireless %+v", w)
 	}
 }

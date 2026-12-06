@@ -16,13 +16,13 @@ const (
 )
 
 type bcJob struct {
-	job, label string
-	maxAge     time.Duration
+	job, label, uptimeJob string
+	maxAge                time.Duration
 }
 
 var bcJobs = map[string]bcJob{
-	DomainRemoteOB:     {"firewall-snmp", "instance", 40 * time.Second},
-	DomainBusinessVLAN: {"infra-switch-ifmib", "target_ip", 95 * time.Second},
+	DomainRemoteOB:     {"firewall-snmp", "instance", WANUptimeJob, 40 * time.Second},
+	DomainBusinessVLAN: {"infra-switch-ifmib", "target_ip", UptimeJob, 95 * time.Second},
 }
 
 var bcMetrics = []string{"ifHCInOctets", "ifHCOutOctets", "ifOperStatus", "ifCounterDiscontinuityTime"}
@@ -58,7 +58,8 @@ func vlanItems(vs []VLAN) []bcItem {
 
 // BCQueries returns the bounded requests of one domain: counters and
 // status matched by ifName, the same matched by ifDescr where ifName is
-// empty (V1), and the scrape up of the targets.
+// empty (V1), the scrape up of the targets, and sysUpTime for boot-epoch
+// continuity evidence.
 func BCQueries(domain string, items []bcItem) []Query {
 	if len(items) == 0 {
 		return nil
@@ -81,6 +82,9 @@ func BCQueries(domain string, items []bcItem) []Query {
 		}
 	}
 	if sel, err := selector([]string{"up"}, j.job, [][3]string{inSet(j.label, targets, false)}, window); err == nil {
+		out = append(out, Query{Domain: domain, PromQL: sel})
+	}
+	if sel, err := selector([]string{"sysUpTime"}, j.uptimeJob, [][3]string{inSet("target_ip", targets, false)}, wanUptimeWindow); err == nil {
 		out = append(out, Query{Domain: domain, PromQL: sel})
 	}
 	return out
@@ -206,9 +210,13 @@ func ComputeBC(domain string, items []bcItem, series []Series, fetchErr string, 
 			continue
 		}
 		card.DeviceID, card.PortID, card.IfIndex = seg.DeviceID, seg.PortID, seg.IfIndex
-		var up []Series
+		var up, upt []Series
 		ports := map[string][]Series{} // metric|ifIndex -> series
 		for _, s := range series {
+			if s.Labels["__name__"] == "sysUpTime" && s.Labels["job"] == j.uptimeJob && s.Labels["target_ip"] == it.Target {
+				upt = append(upt, s)
+				continue
+			}
 			if s.Labels["job"] != j.job || s.Labels[j.label] != it.Target {
 				continue
 			}
@@ -221,6 +229,10 @@ func ComputeBC(domain string, items []bcItem, series []Series, fetchErr string, 
 		}
 		if len(up) != 1 {
 			fail("scrape_status_missing_or_duplicate")
+			continue
+		}
+		if len(upt) > 1 {
+			fail("duplicate_series")
 			continue
 		}
 		indexes := map[int]bool{}
@@ -258,20 +270,66 @@ func ComputeBC(domain string, items []bcItem, series []Series, fetchErr string, 
 			u, ok2 := valueAt(upS, at)
 			return ok && ok2 && o == 1 && u == 1
 		}
+		curKey := seg.Key()
+		var uptAttr []Sample
+		for _, s := range samplesOf(upt) {
+			if _, ok := b.SegmentAt(s.At); ok {
+				uptAttr = append(uptAttr, s)
+			}
+		}
+		bootAt := boots(uptAttr)
+		curBoot := bootBefore(bootAt, end)
+		var latestDiscVal float64
+		haveLatestDisc := false
+		for _, s := range disc {
+			if sg, ok := b.SegmentAt(s.At); ok && sg.Key() == curKey && !s.At.After(end) {
+				latestDiscVal = s.V
+				haveLatestDisc = true
+			}
+		}
 		requireDisc := domain == DomainBusinessVLAN || len(disc) > 0
-		ev := Evidence{Active: active}
+		ev := Evidence{
+			Active:          active,
+			IntervalBlocked: b.OverlapsOther,
+			CurrentSegment: func(at time.Time) bool {
+				sg, ok := b.SegmentAt(at)
+				if !ok || sg.Key() != curKey {
+					return false
+				}
+				if !curBoot.IsZero() && !bootBefore(bootAt, at).Equal(curBoot) {
+					return false
+				}
+				if haveLatestDisc {
+					v, ok := valueAt(disc, at)
+					if !ok || v != latestDiscVal {
+						return false
+					}
+				}
+				return true
+			},
+		}
 		ev.Segment = func(at time.Time) (string, bool) {
 			sg, ok := b.SegmentAt(at)
 			if !ok {
 				return "", false
 			}
-			if !requireDisc {
-				return sg.Key(), true
+			key := sg.Key()
+			if requireDisc {
+				v, ok := valueAt(disc, at)
+				if !ok {
+					return "", false
+				}
+				key += "|d" + strconv.FormatFloat(v, 'f', -1, 64)
 			}
-			v, ok := valueAt(disc, at)
-			return sg.Key() + "|d" + strconv.FormatFloat(v, 'f', -1, 64), ok
+			if bt := bootBefore(bootAt, at); !bt.IsZero() {
+				key += "|b" + strconv.FormatInt(bt.Unix(), 10)
+			}
+			return key, true
 		}
 		ev.Confirmed = func(at time.Time) bool {
+			if bootBefore(bootAt, at).IsZero() {
+				return false
+			}
 			_, ok := valueAt(disc, at)
 			u, ok2 := valueAt(upS, at)
 			return ok && ok2 && u == 1
@@ -289,9 +347,21 @@ func ComputeBC(domain string, items []bcItem, series []Series, fetchErr string, 
 		case card.RX.Validity == "stale" || card.TX.Validity == "stale":
 			card.TrafficValidity = "stale"
 		}
-		// Interface status: the newest attributed oper sample whose scrape
-		// was up, within the max age.
-		if last, ok := latest(oper); ok {
+		// Interface status: the newest attributed oper sample in the
+		// current segment with no intervening holder and matching boot
+		// whose scrape was up, within the max age.
+		var curOper []Sample
+		for _, x := range oper {
+			sg, ok := b.SegmentAt(x.At)
+			if !ok || sg.Key() != curKey || b.OverlapsOther(x.At, end) {
+				continue
+			}
+			if !curBoot.IsZero() && !bootBefore(bootAt, x.At).Equal(curBoot) {
+				continue
+			}
+			curOper = append(curOper, x)
+		}
+		if last, ok := latest(curOper); ok {
 			u, okU := valueAt(upS, last.At)
 			if okU && u == 1 && now.Sub(last.At) <= j.maxAge && !last.At.After(now) {
 				switch last.V {
