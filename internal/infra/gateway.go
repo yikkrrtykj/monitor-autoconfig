@@ -57,14 +57,27 @@ func jobInterval(job string, configured map[string]time.Duration) time.Duration 
 	switch job {
 	case "infra-isp-ping":
 		return time.Second
-	case APPingJob:
+	case APPingJob, PlayerPingJob:
 		return 5 * time.Second
 	}
 	return 2 * time.Second
 }
 
+// PlayerPingJob is the V1 player ICMP job (instance is the address).
+const PlayerPingJob = "player-ping"
+
+// JobInterval is the V1 scrape interval of an ICMP job (exported for the
+// B3 ping domain, which must use the same rule).
+func JobInterval(job string, configured map[string]time.Duration) time.Duration {
+	return jobInterval(job, configured)
+}
+
+// LossWindow is the V1 loss window of an ICMP job: 300 s for AP and
+// player targets (V1 ping/model.js), 60 s otherwise.
+func LossWindow(job string) time.Duration { return lossWindow(job) }
+
 func lossWindow(job string) time.Duration {
-	if job == APPingJob {
+	if job == APPingJob || job == PlayerPingJob {
 		return APWindow
 	}
 	return GatewayWindow
@@ -94,6 +107,17 @@ type GatewayTarget struct {
 	// Scope: the target scope check of the address (B2-R01): ok, or
 	// target_scope_conflict / held_by_other_workspace.
 	Scope string `json:"scope,omitempty"`
+	// AddrLabel is the label carrying Address ("" = target_ip). V1 jobs do
+	// not share one address label: player-ping keeps the address in
+	// instance (B3-1).
+	AddrLabel string `json:"-"`
+	// Match are further labels a series must carry (custom-ping: the
+	// stable custom_id), so two targets on one address never share data.
+	Match map[string]string `json:"-"`
+	// NotBefore ignores every sample at or before it (B3-2: a DNS
+	// resolution generation never inherits the samples of an earlier
+	// address or generation).
+	NotBefore time.Time `json:"-"`
 }
 
 // GatewayTargets returns the configured targets plus the gateways of the
@@ -182,8 +206,17 @@ type GatewayResult struct {
 // error of its request(s); intervals are the configured job intervals.
 func ComputeGateways(ts []GatewayTarget, series []Series, fetchErr map[string]string, q ICMPQuality, intervals map[string]time.Duration, now time.Time) []GatewayResult {
 	out := make([]GatewayResult, 0, len(ts))
-	idx := byTarget(series, "target_ip")
+	idxs := map[string]map[string][]Series{}
 	for _, t := range ts {
+		label := t.AddrLabel
+		if label == "" {
+			label = "target_ip"
+		}
+		idx := idxs[label]
+		if idx == nil {
+			idx = byTarget(series, label)
+			idxs[label] = idx
+		}
 		interval, window := jobInterval(t.Job, intervals), lossWindow(t.Job)
 		r := GatewayResult{GatewayTarget: t, State: Unknown, Reachability: Unknown, Quality: Unknown,
 			WindowSeconds: int(window / time.Second), IntervalSeconds: interval.Seconds(), Source: "blackbox_icmp:" + t.Job}
@@ -206,7 +239,10 @@ func ComputeGateways(ts []GatewayTarget, series []Series, fetchErr map[string]st
 			continue
 		}
 		mine := idx[t.Job+"|"+t.Address]
-		base := map[string]string{"job": t.Job, "target_ip": t.Address}
+		base := map[string]string{"job": t.Job, label: t.Address}
+		for k, v := range t.Match {
+			base[k] = v
+		}
 		succ := pick(mine, with(base, "__name__", "probe_success"))
 		upS := pick(mine, with(base, "__name__", "up"))
 		rtt := pick(mine, with(with(base, "__name__", "probe_icmp_duration_seconds"), "phase", "rtt"))
@@ -215,6 +251,9 @@ func ComputeGateways(ts []GatewayTarget, series []Series, fetchErr map[string]st
 			continue
 		}
 		from := now.Add(-window)
+		if t.NotBefore.After(from) {
+			from = t.NotBefore
+		}
 		var ups []Sample
 		for _, s := range samplesOf(upS) {
 			if s.At.After(from) && !s.At.After(now) {
@@ -365,4 +404,28 @@ func inStrings(xs []string, x string) bool {
 		}
 	}
 	return false
+}
+
+// ICMPQueries returns the bounded raw requests of one ICMP job for the
+// given addresses (B3-1): the same metrics, phase filter and loss window
+// as the gateway domain, the address matched on the job's own address
+// label, chunked so one request stays bounded. Addresses must be
+// validated IPv4 text.
+func ICMPQueries(domain, job, addrLabel string, addrs []string) []Query {
+	if addrLabel == "" {
+		addrLabel = "target_ip"
+	}
+	addrs = uniqueStrings(addrs)
+	var out []Query
+	for i := 0; i < len(addrs); i += gatewayChunkSize {
+		k := i + gatewayChunkSize
+		if k > len(addrs) {
+			k = len(addrs)
+		}
+		sel, err := selector(gatewayMetrics, job, [][3]string{inSet(addrLabel, addrs[i:k], false), inSet("phase", []string{"", "rtt"}, false)}, lossWindow(job))
+		if err == nil {
+			out = append(out, Query{Domain: domain, PromQL: sel})
+		}
+	}
+	return out
 }
