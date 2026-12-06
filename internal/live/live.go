@@ -120,6 +120,7 @@ type wsLive struct {
 	ring  []Event
 	subs  map[*Subscriber]struct{}
 	first uint64 // oldest event number kept in the ring
+	bytes int    // payload bytes held by the ring
 }
 
 // Composer composes unified snapshots.
@@ -128,13 +129,17 @@ type Composer struct {
 	Now     func() time.Time
 	// RingSize bounds the replayable events per Workspace (default 1024).
 	RingSize int
+	// RingBytes bounds the payload bytes (full + redacted) the ring of a
+	// Workspace holds (default 32 MiB). The oldest events are dropped first;
+	// the newest is always kept. A Last-Event-ID older than the ring resyncs.
+	RingBytes int
 
 	epoch string
 	mu    sync.Mutex
 	ws    map[string]*wsLive
 	wsGen map[string]uint64
 	stats struct {
-		composed, events, overflows atomic.Int64
+		composed, events, overflows, dropped atomic.Int64
 	}
 	closed bool
 }
@@ -147,7 +152,7 @@ func NewComposer(sources map[string]Source, now func() time.Time) *Composer {
 	if now == nil {
 		now = time.Now
 	}
-	return &Composer{Sources: sources, Now: now, RingSize: 1024, epoch: hex.EncodeToString(b),
+	return &Composer{Sources: sources, Now: now, RingSize: 1024, RingBytes: 32 << 20, epoch: hex.EncodeToString(b),
 		ws: map[string]*wsLive{}, wsGen: map[string]uint64{}}
 }
 
@@ -278,7 +283,18 @@ type serializedDomainState struct {
 	Body    json.RawMessage `json:"body,omitempty"`
 }
 
-func marshalDomainEventPayload(domain string, seq int64, ref DomainRef, st State, avail bool, now time.Time) (fullJSON, redJSON json.RawMessage) {
+func domainRef(st State, avail bool) DomainRef {
+	if !avail {
+		return DomainRef{}
+	}
+	return DomainRef{Available: true, Version: st.Version, ConfigGeneration: st.ConfigGeneration, ComputedAt: st.ComputedAt, ValidUntil: timefmt.Format(st.ValidUntil)}
+}
+
+// encodeDomainState encodes a domain's event state (full and redacted). It
+// depends only on the state and now, so it runs before the composer lock is
+// taken: large bodies never hold up subscribers, replay or snapshot readers.
+func encodeDomainState(st State, avail bool, now time.Time) (full, red []byte) {
+	ref := domainRef(st, avail)
 	fullState := serializedDomainState{DomainRef: ref}
 	redState := serializedDomainState{DomainRef: ref}
 	if avail {
@@ -286,9 +302,23 @@ func marshalDomainEventPayload(domain string, seq int64, ref DomainRef, st State
 		fullState.Expired, redState.Expired = exp, exp
 		fullState.Body, redState.Body = st.Full, st.Redacted
 	}
-	fullJSON, _ = json.Marshal(map[string]any{"domain": domain, "seq": seq, "state": fullState})
-	redJSON, _ = json.Marshal(map[string]any{"domain": domain, "seq": seq, "state": redState})
-	return fullJSON, redJSON
+	full, _ = json.Marshal(fullState)
+	red, _ = json.Marshal(redState)
+	return full, red
+}
+
+// wrapDomainEvent renders {"domain":..,"seq":..,"state":..} around an
+// encoded state (the key order json.Marshal gives a map).
+func wrapDomainEvent(domain string, seq int64, state []byte) json.RawMessage {
+	d, _ := json.Marshal(domain)
+	b := make([]byte, 0, len(state)+len(d)+40)
+	b = append(b, `{"domain":`...)
+	b = append(b, d...)
+	b = append(b, `,"seq":`...)
+	b = strconv.AppendInt(b, seq, 10)
+	b = append(b, `,"state":`...)
+	b = append(b, state...)
+	return append(b, '}')
 }
 
 // ComposeOne composes ws; true when a new snapshot was published.
@@ -304,6 +334,13 @@ func (c *Composer) ComposeOne(ws string) bool {
 		}
 	}
 	now := c.Now()
+	type encoded struct{ full, red []byte }
+	enc := make(map[string]encoded, len(AllDomains))
+	for _, d := range AllDomains {
+		st, ok := states[d]
+		f, r := encodeDomainState(st, ok, now)
+		enc[d] = encoded{f, r}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	w := c.ws[ws]
@@ -331,16 +368,13 @@ func (c *Composer) ComposeOne(ws string) bool {
 	}
 	u.Seq++
 	for _, d := range AllDomains {
-		ref := DomainRef{}
-		if st, ok := states[d]; ok {
-			ref = DomainRef{Available: true, Version: st.Version, ConfigGeneration: st.ConfigGeneration, ComputedAt: st.ComputedAt, ValidUntil: timefmt.Format(st.ValidUntil)}
-		}
-		u.Domains[d] = ref
+		st, ok := states[d]
+		u.Domains[d] = domainRef(st, ok)
 	}
 	for _, d := range changed {
 		w.n++
 		st, avail := states[d]
-		fullJSON, redJSON := marshalDomainEventPayload(d, u.Seq, u.Domains[d], st, avail, now)
+		fullJSON, redJSON := wrapDomainEvent(d, u.Seq, enc[d].full), wrapDomainEvent(d, u.Seq, enc[d].red)
 		ev := Event{
 			N: w.n, Domain: d, Version: st.Version, Available: avail, Seq: u.Seq,
 			WorkspaceGen: w.gen, ValidUntil: st.ValidUntil, FullData: fullJSON, RedactedData: redJSON, At: now,
@@ -349,9 +383,16 @@ func (c *Composer) ComposeOne(ws string) bool {
 			w.first = ev.N
 		}
 		w.ring = append(w.ring, ev)
-		if len(w.ring) > c.RingSize {
-			w.ring = append(w.ring[:0:0], w.ring[len(w.ring)-c.RingSize:]...)
+		w.bytes += eventBytes(ev)
+		drop := 0
+		for len(w.ring)-drop > 1 && (c.RingSize > 0 && len(w.ring)-drop > c.RingSize || c.RingBytes > 0 && w.bytes > c.RingBytes) {
+			w.bytes -= eventBytes(w.ring[drop])
+			drop++
+		}
+		if drop > 0 {
+			w.ring = append(w.ring[:0:0], w.ring[drop:]...)
 			w.first = w.ring[0].N
+			c.stats.dropped.Add(int64(drop))
 		}
 		c.stats.events.Add(1)
 		for s := range w.subs {
@@ -477,15 +518,23 @@ type Stats struct {
 	Events      int64 `json:"events"`
 	Overflows   int64 `json:"subscriber_overflows"`
 	Subscribers int   `json:"subscribers"`
+	RingEvents  int   `json:"ring_events"`
+	RingBytes   int   `json:"ring_bytes"`
+	RingDropped int64 `json:"ring_dropped"`
 }
+
+func eventBytes(e Event) int { return len(e.FullData) + len(e.RedactedData) }
 
 // Stats returns the counters.
 func (c *Composer) Stats() Stats {
 	c.mu.Lock()
-	n := 0
+	n, re, rb := 0, 0, 0
 	for _, w := range c.ws {
 		n += len(w.subs)
+		re += len(w.ring)
+		rb += w.bytes
 	}
 	c.mu.Unlock()
-	return Stats{Composed: c.stats.composed.Load(), Events: c.stats.events.Load(), Overflows: c.stats.overflows.Load(), Subscribers: n}
+	return Stats{Composed: c.stats.composed.Load(), Events: c.stats.events.Load(), Overflows: c.stats.overflows.Load(), Subscribers: n,
+		RingEvents: re, RingBytes: rb, RingDropped: c.stats.dropped.Load()}
 }

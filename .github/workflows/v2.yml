@@ -116,6 +116,10 @@ jobs:
             go test -mod=readonly -count=1 -v -run '^TestRealPrometheusPing$' ./internal/ping | tee "$RUNNER_TEMP/ping.log"
           grep -qx -- '--- PASS: TestRealPrometheusPing ([0-9.]*s)' "$RUNNER_TEMP/ping.log"
           grep -q 'B3 real Prometheus ping violations: 0' "$RUNNER_TEMP/ping.log"
+          MONITOR_V2_PROM_RELEASE="$RUNNER_TEMP/prometheus-${PROM_VERSION}.linux-amd64" \
+            go test -mod=readonly -count=1 -v -run '^TestRealPrometheusB3R01$' ./internal/ping | tee "$RUNNER_TEMP/ping-r01.log"
+          grep -qx -- '--- PASS: TestRealPrometheusB3R01 ([0-9.]*s)' "$RUNNER_TEMP/ping-r01.log"
+          grep -q 'B3-R01 real Prometheus isolation violations: 0' "$RUNNER_TEMP/ping-r01.log"
       - name: Download pinned Blackbox Exporter (checksum verified)
         if: matrix.version == '2.53.1'
         env:
