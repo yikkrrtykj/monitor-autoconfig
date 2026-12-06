@@ -189,6 +189,7 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 
 **发布与读取**：
 - 每个域（inventory、infra、ping、players、tournament、topology、system_health）发布不可变视图，带 `version`、`config_generation`、`computed_at` 与发布时固定的 `valid_until`；GET 不做任何 Prometheus / DNS / SQLite 业务读取，也不续期。
+- Ping 有效期（B3-R2-4）：每个结果带 `valid_until` = 最新样本时刻 + 该目标 `FreshAge`、B0 绑定有效终止、自定义 DNS TTL 与视图上限中的最早者；视图 `valid_until` 取仍有效结果的最早限期。没有新样本的重建不续期旧样本；配置代次变化时视图被撤下。Players 消费过期视图或过期结果时座位条目降为 `stale`（`ping_expired`）；拓扑节点状态忽略过期 Ping 并给出 `status_valid_until`，过此时刻拓扑视图整体 `expired`；统一快照在域跨过 `valid_until` 时发出一条 `expired=true` 的域事件。
 - 无身份值权限的读者拿到按视图密钥脱敏的地址/MAC 令牌；历史读取复用同一令牌。
 - `GET /workspaces/{ws}/live` 为统一快照；`GET /workspaces/{ws}/stream` 为 SSE：事件 ID `<epoch>-<wsDigest8>-<wsGen>-<seq>`（进程纪元、Workspace 摘要、Workspace 生命周期代次与单调序号）；`Last-Event-ID` 仅在纪元、Workspace 与代次一致且仍在环内时按域合并重放，否则 `resync`。环按条数（1024）与负载字节（每 Workspace 32 MiB，完整 + 脱敏）双重限界，最旧事件先淘汰、最新事件始终保留。每连接有界队列（64），溢出即 resync 并以实际发送的快照序号作为 `lastSent`；每次发送前重新校验会话与权限（失败发 `revoked` 并断开）；单事件超过 `sse_max_event_bytes` 只发 `resync`（`event_too_large`）；Workspace 移出合成集合（停用或删除）或服务停止时发 `close`。拒绝任何查询参数（不接受 URL 令牌）；Kiosk 只收 `tournament`。域事件携带该域当前状态，客户端按 `version` 幂等处理；域消失以 `available=false` 事件告知。
 - 拓扑：变更日志单条 ≤ 4 KiB、检查点 ≤ 8 MiB 且带 sha256；每 500 条变更或 1 h 一个检查点；保留 7 d（保留最新检查点及其覆盖的变更）；回放校验摘要与序号缺口。
@@ -198,9 +199,16 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 - 基础设施目标只归属到已验证、活动、地址窗口覆盖样本时刻的 B0 设备；未验证设备、被其他 Workspace 持有（含 AP / ISP / 动态声明）的地址返回 `unknown` 且不带趋势。
 - 刷新在 Prometheus 读取后重新校验 B0 绑定与 Workspace 活动状态；期间绑定变化记为 `binding_changed`，Workspace 停用则撤下视图。
 - 历史键：`<job>|<addr>`（当前目标）、`custom:<id>`（全部端点修订）、`custom:<id>:r<N>`（单一修订）、`device:<id>:<job>`（含已退役设备）。每个窗口扣除其他 Workspace 持有同一地址的时段；DNS 每代次带 `sample_not_before`，晚到的旧代次样本不计入。目标删除后的时段返回 404；超过保留期不报告历史目标。
+- 提交栅栏（B3-R2-2）：刷新的最终发布与快照提交在同一临界区内核对配置代次、自定义目标修订（`Custom.Load` 后的增删改由每 Workspace 修订门禁串行化）、Workspace 活动状态与查询后归属；修订不一致则本次不发布，由下次刷新发布当前状态。查询后归属读取失败时全部结果降级（`attribution_unavailable`），不发布任何未确认的自定义目标；其他 Workspace 的动态声明在提交前重查。DNS 新解析候选地址先查 B0 持有者，被其他 Workspace 持有的答案不提交。ABA（删除后以相同内容重建）与 Prometheus 消费延迟仍为已声明边界，不消除；发布、消费与采样分别报告。
+- 非设备目标历史（B3-R2-3，迁移 0015）：选手、非设备服务器、ISP 网关与 AP 目标只在可信窗口内返回历史：选手按 `player_seat_bindings` 的地址绑定窗口，配置目标按 `ping_target_windows`（配置应用时同步，关闭的窗口保留）；再扣除其他 Workspace 同一地址的选手绑定与配置窗口。无法证明归属的时段在 JSON 与 CSV 中以 `unattributed` 区间报告，不返回数据。读取前后各计算一次实际窗口摘要，不一致则拒绝（singleflight 等待者同样校验）。普通与设备路径的请求终点均为开区间。
 - 原始与聚合使用同一有效性定义（`up=1` 且 `probe_success∈{0,1}`；RTT 0 ms 有效）；聚合按 ≤ 15000 个探测分块读取原始样本，块边界样本只计一次；P95 需 ≥ 20 个 RTT 样本、P99 需 ≥ 100 个，否则为 N/A。相同（Workspace、配置代次、自定义修订、请求）的并发历史读取合并为一次（singleflight，等待者有上限）。
 
 **动态选手发现（B3-R04）**：仅当 B1 采集运行时开启时运行。有线：网关 IP-MIB ARP（已确认、完整、非未来、不超过 `arp_max_age_seconds`）→ MAC → FDB 证据（确认 / 疑似，按观测时刻判定身份与端口角色）→ ifAlias `team X-Y` 座位端口；同一 MAC 多个有线 IP、同一 IP 多个 MAC、多个确认座位均告警且不发现；已知非 up 的座位端口跳过。无线：`wireless_cidrs` 内的 ARP 只与已确认座位（静态或有线确认）的 MAC 配对，位置为 `declared`，从不做 AP 定位。静态条目优先；座位端口与静态配置冲突只告警不覆盖。座位绑定写入 `player_seat_bindings`（变化时关闭旧窗口）。视图有效期取 ARP / FDB 证据最早过期时刻。
+
+**选手发布与座位绑定栅栏（B3-R2-1）**：
+- 目标文件与绑定写入在同一提交锁内核对配置代次；旧刷新不重生成文件、不写绑定。发布前校验 Workspace 活动状态与跨域占用：同 Workspace 配置 / 自定义目标、其他 Workspace 的选手目标与动态声明、B0 设备持有者（原因 `occupied_by_configured_target` / `occupied_by_custom_target` / `held_by_other_workspace` / `occupied_by_device` / `holder_unverified`）；被占用地址不发布，条目显示 `player_target_<原因>`；校验失败则不写新文件。
+- 撤销失败（含目标集为空、Workspace 移除、孤儿文件）保留待重试并在 System Health `player_pending_revokes` 报告。
+- 座位匹配使用稳定的 DeviceID / PortID；同名端口被替换（同一座位、新 PortID）不静默改绑，旧绑定保留并告警 `seat_port_replaced`；ifAlias 推断的座位端口与已确认配置分开标注（`origin`）。ARP 与 FDB 观测时刻相差超过 2 min、或存在指向其他座位端口的冲突证据时不提升为已确认。静态与自动座位端口同样适用 link-down 规则。
 
 **目标文件发布状态（B3-R02）**：自定义 Ping 与选手 Ping 目标文件各自报告 `publication`：
 
@@ -236,5 +244,7 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 | SQLite | 文件大小、WAL 字节 / 峰值 / 级别与风险说明、最近检查点与截断、提交 / 失败写入计数 | WAL 超阈值时 `sqlite=degraded` |
 | 缓存 / 预算 | Prometheus 查询计数、Ping 历史（singleflight 合并、等待者）、SNMP 调度、FDB / ARP 缓存、composer（事件、溢出、环条数 / 字节 / 淘汰）、SSE（打开、拒绝、撤销、resync、超大、慢客户端） | 组件未启用时不出现 |
 | 发布 | 自定义 Ping 与选手目标文件 `publication`（见上表） | `disabled` |
+
+**迁移 0015（B3-R2）**：`ping_target_windows`（配置 Ping 目标地址的有效窗口）及 `player_seat_bindings` 地址索引。回滚使用迁移前一致性备份；旧版本不读取该表。
 
 **迁移 0014（B3-R）**：`custom_ping_endpoint_windows`（自定义目标端点修订窗口，按现有目标回填一条窗口）与 `player_seat_bindings`（选手座位绑定，按 Workspace、座位与端口索引）。回滚使用迁移前一致性备份；旧版本不读取这两张表。
