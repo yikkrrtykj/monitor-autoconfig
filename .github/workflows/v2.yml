@@ -284,7 +284,7 @@ jobs:
           bin="$RUNNER_TEMP/monitor"
           printf '{"data_dir":"%s/data","listen":"127.0.0.1:18391"}\n' "$work" > "$work/config.json"
           "$bin" version | grep -Fx "$GITHUB_SHA"
-          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=15'
+          "$bin" migrate -config "$work/config.json" | grep -Fx "schema_version=$(find internal/storage/migrations -name '[0-9][0-9][0-9][0-9]_*.sql' | wc -l)"
           printf 'ci-only-password-%s\n' "$RANDOM$RANDOM" > "$work/pw"
           "$bin" user-create -config "$work/config.json" -username admin < "$work/pw" > /dev/null
           "$bin" user-grant -config "$work/config.json" -username admin -role admin
@@ -347,7 +347,7 @@ jobs:
            "topology":{"enabled":true,"refresh_seconds":5}}}}
           JSON
           printf '{"data_dir":"%s/data","listen":"127.0.0.1:18392","monitor_enabled":true,"monitor_file":"%s/monitor.json","prometheus_url":"http://127.0.0.1:9"}\n' "$work" "$work" > "$work/config.json"
-          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=15'
+          "$bin" migrate -config "$work/config.json" | grep -Fx "schema_version=$(find internal/storage/migrations -name '[0-9][0-9][0-9][0-9]_*.sql' | wc -l)"
           printf 'ci-only-password-%s\n' "$RANDOM$RANDOM" > "$work/pw"
           "$bin" user-create -config "$work/config.json" -username admin < "$work/pw" > /dev/null
           "$bin" user-grant -config "$work/config.json" -username admin -role admin
