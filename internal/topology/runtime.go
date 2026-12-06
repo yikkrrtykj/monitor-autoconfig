@@ -466,7 +466,7 @@ func (r *Runtime) RefreshOne(ctx context.Context, ws string) error {
 		if r.Infra != nil {
 			snap, _ = r.Infra(ws)
 		}
-		applyInfra(meta, snap)
+		applyInfra(ws, meta, snap)
 	}
 	if err == nil && r.ARP != nil && r.FDB != nil && len(serverAddrs) > 0 {
 		if aerr := AttachServers(ctx, ws, g, serverAddrs, swPorts, r.ARP, r.FDB, now); aerr != nil && r.Logger != nil {

@@ -116,8 +116,20 @@ func TestB3R06InspectorDetail(t *testing.T) {
 			t.Fatalf("non-svi port must stay unknown: %+v", p.Operational)
 		}
 	}
-	if in2, _ := inspect("sw2", true); len(in2.Infra.Tunnels) != 1 || in2.Infra.Resources == nil || len(in2.Infra.SVIs) != 0 {
-		t.Fatalf("sw2 excerpt: %+v", in2.Infra)
+	if in2, _ := inspect("sw2", true); len(in2.Infra.Tunnels) != 1 || in2.Infra.Resources == nil || len(in2.Infra.SVIs) != 0 || len(in2.Infra.History) != 0 {
+		t.Fatalf("sw2 excerpt (tunnel without a port has no history link): %+v", in2.Infra)
+	}
+	// B2 items with a port link to their interface history.
+	hist := map[string]ItemHistory{}
+	for _, h := range x.History {
+		hist[h.Kind+"/"+h.ID] = h
+	}
+	wan, svi := hist["wan_line/isp-a"], hist["svi/svi-10"]
+	if len(x.History) != 2 || wan.Port != "sw1-p1" || len(wan.Links) != 2 || wan.Links[0].Template != "firewall_interface_traffic" ||
+		!strings.Contains(wan.Links[0].Path, "/metrics/firewall_interface_traffic?device=sw1&port=sw1-p1") ||
+		svi.Port != "sw1-p2" || len(svi.Links) != 2 || svi.Links[1].Template != "switch_port_health" ||
+		!strings.Contains(svi.Links[1].Path, "/metrics/switch_port_health?device=sw1&port=sw1-p2") {
+		t.Fatalf("B2 item history links: %+v", x.History)
 	}
 
 	// Without identity values: no serials anywhere in the body.

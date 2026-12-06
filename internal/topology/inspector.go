@@ -99,6 +99,23 @@ type InfraExcerpt struct {
 	WANLines         []infra.WANLine        `json:"wan_lines"`
 	Tunnels          []infra.BCItem         `json:"tunnels"`
 	SVIs             []infra.BCItem         `json:"svis"`
+	// History links each WAN line, Tunnel and SVI with a known port to its
+	// interface history (B3-R01; the metrics API enforces attribution).
+	History []ItemHistory `json:"history"`
+}
+
+// ItemHistory is the history of one B2 item.
+type ItemHistory struct {
+	Kind  string        `json:"kind"` // wan_line, tunnel, svi
+	ID    string        `json:"id"`
+	Port  string        `json:"port_id"`
+	Links []HistoryLink `json:"links"`
+}
+
+var itemTemplates = map[string][]string{
+	"wan_line": {"firewall_interface_traffic", "firewall_interface_raw"},
+	"tunnel":   {"firewall_interface_traffic", "firewall_interface_raw"},
+	"svi":      {"switch_port_traffic", "switch_port_health"},
 }
 
 func metricPath(template, ws, device, port string) string {
@@ -237,9 +254,19 @@ func loadInspectorDetail(ctx context.Context, tx *sql.Tx, ws string, g Graph, me
 
 // applyInfra copies each device's part of the B2 snapshot and overlays the
 // B2 interface state on the SVI / Tunnel ports it names.
-func applyInfra(meta map[string]nodeMeta, s *infra.Snapshot) {
+func applyInfra(ws string, meta map[string]nodeMeta, s *infra.Snapshot) {
 	for dev, m := range meta {
-		x := &InfraExcerpt{WANLines: []infra.WANLine{}, Tunnels: []infra.BCItem{}, SVIs: []infra.BCItem{}}
+		x := &InfraExcerpt{WANLines: []infra.WANLine{}, Tunnels: []infra.BCItem{}, SVIs: []infra.BCItem{}, History: []ItemHistory{}}
+		link := func(kind, id, port string) {
+			if port == "" {
+				return
+			}
+			h := ItemHistory{Kind: kind, ID: id, Port: port}
+			for _, tpl := range itemTemplates[kind] {
+				h.Links = append(h.Links, HistoryLink{Template: tpl, Path: metricPath(tpl, ws, dev, port)})
+			}
+			x.History = append(x.History, h)
+		}
 		m.Infra = x
 		meta[dev] = m
 		if s == nil {
@@ -256,6 +283,7 @@ func applyInfra(meta map[string]nodeMeta, s *infra.Snapshot) {
 		for _, l := range s.WAN.Lines {
 			if l.DeviceID == dev {
 				x.WANLines = append(x.WANLines, l)
+				link("wan_line", l.ID, l.PortID)
 			}
 		}
 		overlay := func(it infra.BCItem) {
@@ -270,12 +298,14 @@ func applyInfra(meta map[string]nodeMeta, s *infra.Snapshot) {
 		for _, it := range s.RemoteOB.Items {
 			if it.DeviceID == dev {
 				x.Tunnels = append(x.Tunnels, it)
+				link("tunnel", it.ID, it.PortID)
 				overlay(it)
 			}
 		}
 		for _, it := range s.VLANs.Items {
 			if it.DeviceID == dev {
 				x.SVIs = append(x.SVIs, it)
+				link("svi", it.ID, it.PortID)
 				overlay(it)
 			}
 		}
