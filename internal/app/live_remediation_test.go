@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -126,6 +127,10 @@ func TestB3R06ZeroIOHealthSourceAndAsyncRefreshHealth(t *testing.T) {
 		t.Fatal("healthState.source must stay empty until async RefreshHealth runs")
 	}
 
+	for i := 0; i < 20; i++ {
+		rr := httptest.NewRecorder()
+		a.API.Handler().ServeHTTP(rr, httptest.NewRequest("GET", "/healthz", nil))
+	}
 	a.RefreshHealth(ctx)
 	hs, ok := src("demo")
 	if !ok {
@@ -137,6 +142,26 @@ func TestB3R06ZeroIOHealthSourceAndAsyncRefreshHealth(t *testing.T) {
 	}
 	if hb.Components["http_api"] == nil || hb.Components["sqlite"] == nil || hb.Components["player_publication"] == nil {
 		t.Fatalf("missing expected components in healthBody: %+v", hb.Components)
+	}
+	// Enabled is not healthy: players enabled but never published is
+	// unknown, Ping off is disabled; SQLite follows the WAL level.
+	if cs := hb.ComponentStates; cs[live.DomainPlayers].State != "unknown" || cs[live.DomainPing].State != "disabled" || cs["sqlite"].State != "ok" {
+		t.Fatalf("component states: %+v", cs)
+	}
+	sq, _ := hb.Components["sqlite"].(map[string]any)
+	if sq["wal"] == nil || sq["writes"] == nil || sq["file"] == nil {
+		t.Fatalf("sqlite health: %+v", sq)
+	}
+	if hb.Process.HeapAllocBytes == 0 || hb.Process.Goroutines == 0 || hb.Process.CPUUserSec == nil || hb.Process.CPUPercent != nil {
+		t.Fatalf("process (no CPU percent on the first sample): %+v", hb.Process)
+	}
+	api, _ := hb.Components["http_api"].(map[string]any)
+	hz, _ := api["routes"].(map[string]any)["GET /healthz"].(map[string]any)
+	if hz["requests"] != float64(20) || hz["p50_ms"] == nil || hz["p95_ms"] == nil || hz["p99_ms"] == nil {
+		t.Fatalf("route percentiles: %+v", hz)
+	}
+	if ro, _ := api["routes"].(map[string]any)["GET /readyz"].(map[string]any); ro["p95_ms"] != nil {
+		t.Fatalf("a route without requests must have null percentiles: %+v", ro)
 	}
 	if hb.Capabilities["ap_target_publication_v2"] != false {
 		t.Fatalf("ap_target_publication_v2 must remain false, got %v", hb.Capabilities["ap_target_publication_v2"])
@@ -159,6 +184,9 @@ func TestB3R06ZeroIOHealthSourceAndAsyncRefreshHealth(t *testing.T) {
 	var hb2 healthBody
 	if err := json.Unmarshal(hs2.Full, &hb2); err != nil {
 		t.Fatal(err)
+	}
+	if hb2.Process.CPUPercent == nil {
+		t.Fatalf("second sample must give CPU percent: %+v", hb2.Process)
 	}
 	sc, _ := hb2.Components["snmp_collection"].(map[string]any)
 	if sc == nil || sc["arp_cache"] == nil {

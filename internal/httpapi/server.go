@@ -125,6 +125,63 @@ type HTTPRouteStats struct {
 	Status5xx int64   `json:"status_5xx"`
 	LastMs    float64 `json:"last_ms"`
 	MaxMs     float64 `json:"max_ms"`
+	// P50/P95/P99 are the upper bounds of fixed latency buckets
+	// (latencyBounds; streams excluded), null before any request.
+	P50Ms *float64 `json:"p50_ms"`
+	P95Ms *float64 `json:"p95_ms"`
+	P99Ms *float64 `json:"p99_ms"`
+}
+
+// latencyBounds are the bucket upper bounds of route latencies (ms); the
+// last bucket is open. A percentile is the bound of the bucket holding it,
+// so it never understates the latency by more than one bucket.
+var latencyBounds = []float64{0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 30000}
+
+type latencyHist struct {
+	buckets [16]atomic.Int64
+	count   atomic.Int64
+}
+
+func (h *latencyHist) add(ms float64) {
+	i := len(latencyBounds)
+	for j, b := range latencyBounds {
+		if ms <= b {
+			i = j
+			break
+		}
+	}
+	h.buckets[i].Add(1)
+	h.count.Add(1)
+}
+
+// percentiles returns the bucket bounds of p50/p95/p99 (the open bucket
+// reports the observed maximum).
+func (h *latencyHist) percentiles(maxMs float64) (p50, p95, p99 *float64) {
+	n := h.count.Load()
+	if n == 0 {
+		return nil, nil, nil
+	}
+	var counts [16]int64
+	for i := range counts {
+		counts[i] = h.buckets[i].Load()
+	}
+	at := func(q float64) *float64 {
+		rank := int64(q*float64(n) + 0.999999)
+		var acc int64
+		for i, c := range counts {
+			acc += c
+			if acc >= rank {
+				v := maxMs
+				if i < len(latencyBounds) && latencyBounds[i] < maxMs {
+					v = latencyBounds[i]
+				}
+				return &v
+			}
+		}
+		v := maxMs
+		return &v
+	}
+	return at(0.5), at(0.95), at(0.99)
 }
 
 // HTTPStats are the process-wide HTTP counters bounded strictly to registered routes.
@@ -139,6 +196,7 @@ type HTTPStats struct {
 
 type routeMetric struct {
 	requests, s2xx, s4xx, s5xx, lastNs, maxNs atomic.Int64
+	hist                                      latencyHist
 }
 
 type httpMetrics struct {
@@ -165,6 +223,7 @@ func (m *httpMetrics) record(key string, status int, dur time.Duration, stream b
 	}
 	ns := dur.Nanoseconds()
 	rm.lastNs.Store(ns)
+	rm.hist.add(float64(ns) / 1e6)
 	for {
 		cur := rm.maxNs.Load()
 		if ns <= cur || rm.maxNs.CompareAndSwap(cur, ns) {
@@ -228,6 +287,7 @@ func (s *Server) HTTPStats() HTTPStats {
 			LastMs:    float64(rm.lastNs.Load()) / 1e6,
 			MaxMs:     float64(rm.maxNs.Load()) / 1e6,
 		}
+		rs.P50Ms, rs.P95Ms, rs.P99Ms = rm.hist.percentiles(rs.MaxMs)
 		out.Requests += rs.Requests
 		out.Status2xx += rs.Status2xx
 		out.Status4xx += rs.Status4xx

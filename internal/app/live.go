@@ -175,6 +175,8 @@ func (a *App) liveSources() map[string]live.Source {
 // healthState holds cached System Health publications refreshed asynchronously
 // by RefreshHealth so Composer.Compose() never performs DB/disk I/O.
 type healthState struct {
+	cpuMu      sync.Mutex
+	cpu        cpuSample // previous CPU sample (guarded by cpuMu)
 	mu         sync.Mutex
 	ver        int64
 	workspaces []string
@@ -201,7 +203,24 @@ type healthBody struct {
 	Delivery     *httpapi.SSEStats  `json:"delivery"`
 	Components   map[string]any     `json:"components"`
 	Capabilities map[string]any     `json:"capabilities"`
-	Notes        []string           `json:"notes"`
+	// ComponentStates says per component whether it is ok, stale,
+	// unknown (enabled without a health signal yet) or disabled: an
+	// enabled component is never reported healthy for being enabled.
+	ComponentStates map[string]componentState `json:"component_states"`
+	Process         processStats              `json:"process"`
+	Notes           []string                  `json:"notes"`
+}
+
+type componentState struct {
+	State  string `json:"state"` // ok, degraded, stale, unknown, disabled
+	Reason string `json:"reason,omitempty"`
+}
+
+// sharedHealth is sampled once per refresh for every Workspace.
+type sharedHealth struct {
+	sqlite  map[string]any
+	walOK   string // WAL level: ok, blocked, failing, critical, or "" unknown
+	process processStats
 }
 
 func f(v float64) *float64 { return &v }
@@ -278,14 +297,27 @@ func (a *App) RefreshHealth(ctx context.Context) {
 	if len(ids) == 0 {
 		return
 	}
-	var sqliteStats any = map[string]string{"error": "stats_unavailable"}
+	now0 := time.Now().UTC()
+	a.health.cpuMu.Lock()
+	proc := readProcess(&a.health.cpu, now0)
+	a.health.cpuMu.Unlock()
+	sh := sharedHealth{sqlite: map[string]any{}, process: proc}
 	if a.Store != nil {
 		qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		st, err := a.Store.Stats(qctx)
-		cancel()
-		if err == nil {
-			sqliteStats = st
+		if st, err := a.Store.Stats(qctx); err == nil {
+			sh.sqlite["file"] = st
+		} else {
+			sh.sqlite["file"] = map[string]string{"error": "stats_unavailable"}
 		}
+		if w, err := a.Store.WALStatus(qctx); err == nil {
+			sh.sqlite["wal"] = w
+			sh.walOK = w.Level
+		} else {
+			sh.sqlite["wal"] = map[string]string{"error": "wal_status_unavailable"}
+		}
+		cancel()
+		committed, failed := a.Store.WriteCounts()
+		sh.sqlite["writes"] = map[string]int64{"committed": committed, "failed": failed}
 	}
 	if ctx.Err() != nil {
 		return
@@ -293,7 +325,7 @@ func (a *App) RefreshHealth(ctx context.Context) {
 	now := time.Now().UTC()
 	next := make(map[string]live.State, len(ids))
 	for _, ws := range ids {
-		body := a.computeHealth(ws, now, sqliteStats)
+		body := a.computeHealth(ws, now, sh)
 		b, err := json.Marshal(body)
 		if err != nil {
 			continue
@@ -319,8 +351,9 @@ func (a *App) RefreshHealth(ctx context.Context) {
 	a.health.mu.Unlock()
 }
 
-func (a *App) computeHealth(ws string, now time.Time, sqliteStats any) healthBody {
+func (a *App) computeHealth(ws string, now time.Time, sh sharedHealth) healthBody {
 	hb := healthBody{ComputedAt: timefmt.Format(now), Domains: map[string]latency{}, Components: map[string]any{}, Capabilities: map[string]any{},
+		ComponentStates: map[string]componentState{}, Process: sh.process,
 		Notes: []string{"latencies are separate measurements and are never added together", "null means not measured or not applicable, never zero"}}
 	age := func(computed string) *float64 {
 		if t := parseStamp(computed); !t.IsZero() {
@@ -401,7 +434,20 @@ func (a *App) computeHealth(ws string, now time.Time, sqliteStats any) healthBod
 		hb.Delivery = &st
 		hb.Components["http_api"] = a.API.HTTPStats()
 	}
-	hb.Components["sqlite"] = sqliteStats
+	hb.Components["sqlite"] = sh.sqlite
+	if a.Metrics != nil {
+		hb.Components["prometheus_query"] = a.Metrics.Counters()
+	}
+	if a.History != nil {
+		hb.Components["ping_history"] = a.History.Stats()
+	}
+	hb.ComponentStates = componentStates(hb.Domains, map[string]bool{
+		live.DomainInventory: a.Snapshots != nil, live.DomainInfra: a.Infra != nil, live.DomainPing: a.Ping != nil,
+		live.DomainPlayers: a.Players != nil, live.DomainTopology: a.Topology != nil,
+	}, a.Store != nil, sh.walOK)
+	if a.Topology != nil && a.Topology.LastError(ws) != "" {
+		hb.ComponentStates[live.DomainTopology] = componentState{State: "degraded", Reason: "last_refresh_failed"}
+	}
 
 	// Capabilities: what this process actually runs, nothing aspirational.
 	playerDiscovery := "static_only"
@@ -420,4 +466,35 @@ func (a *App) computeHealth(ws string, now time.Time, sqliteStats any) healthBod
 	hb.Capabilities["ap_target_publication_v2"] = false
 	hb.Capabilities["sse"] = a.Live != nil
 	return hb
+}
+
+// componentStates derives each component's state from its own signal: a
+// published, unexpired domain is ok; expired is stale; enabled without a
+// publication is unknown; off is disabled. SQLite follows the WAL level.
+func componentStates(domains map[string]latency, enabled map[string]bool, store bool, wal string) map[string]componentState {
+	out := map[string]componentState{}
+	for d, on := range enabled {
+		l, has := domains[d]
+		switch {
+		case !on:
+			out[d] = componentState{State: "disabled"}
+		case !has || !l.Available:
+			out[d] = componentState{State: "unknown", Reason: "not_yet_published"}
+		case l.Expired:
+			out[d] = componentState{State: "stale", Reason: "publication_expired"}
+		default:
+			out[d] = componentState{State: "ok"}
+		}
+	}
+	switch {
+	case !store:
+		out["sqlite"] = componentState{State: "disabled"}
+	case wal == "":
+		out["sqlite"] = componentState{State: "unknown", Reason: "wal_status_unavailable"}
+	case wal == "ok":
+		out["sqlite"] = componentState{State: "ok"}
+	default:
+		out["sqlite"] = componentState{State: "degraded", Reason: "wal_" + wal}
+	}
+	return out
 }
