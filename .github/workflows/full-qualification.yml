@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: full-qualification-${{ github.ref }}
+  group: full-qualification-${{ github.ref }}-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
@@ -48,6 +48,7 @@ jobs:
       - name: Evaluate full qualification suites
         env:
           GATE_NAME: Full Compatibility Qualification Gate
+          QUALIFICATION_REASON: ${{ inputs.reason }}
           NEEDS_JSON: ${{ toJSON(needs) }}
           SPEC_JSON: '[{"job":"v1","label":"V1 CI Suite"},{"job":"v2","label":"Monitor V2 Suite"},{"job":"phase0","label":"Monitor V2 Phase 0 Suite"}]'
         run: python3 tools/ci/ci_gate.py --mode suites

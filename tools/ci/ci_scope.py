@@ -293,6 +293,20 @@ def _git_diff_names(args: list[str], cwd: Path | None = None) -> list[str]:
     return [normalize_path(item) for item in raw.split("\0") if item]
 
 
+def _git_rev_parse(ref: str, cwd: Path | None = None) -> str:
+    proc = subprocess.run(
+        ["git", "rev-parse", "--verify", ref],
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git rev-parse {ref} failed ({proc.returncode}): {stderr}")
+    return proc.stdout.decode("utf-8", errors="replace").strip()
+
+
 def resolve_from_env(env: dict[str, str] | None = None, cwd: Path | None = None) -> dict[str, object]:
     env_map = env if env is not None else os.environ
     if env_map.get("CALL_FORCE_ALL", "").strip().lower() == "true":
@@ -304,8 +318,13 @@ def resolve_from_env(env: dict[str, str] | None = None, cwd: Path | None = None)
         if mode != "auto":
             return _all_true_result(f"workflow_dispatch(mode={mode})")
         try:
-            changed = _git_diff_names(["origin/main...HEAD"], cwd=cwd)
-            return classify_paths(changed, reason="workflow_dispatch(mode=auto:origin/main...HEAD)")
+            head_sha = _git_rev_parse("HEAD", cwd=cwd)
+            main_sha = _git_rev_parse("origin/main", cwd=cwd)
+            if head_sha != main_sha:
+                changed = _git_diff_names(["origin/main...HEAD"], cwd=cwd)
+                return classify_paths(changed, reason="workflow_dispatch(mode=auto:origin/main...HEAD)")
+            changed = _git_diff_names(["HEAD~1", "HEAD"], cwd=cwd)
+            return classify_paths(changed, reason="workflow_dispatch(mode=auto:HEAD~1..HEAD)")
         except RuntimeError:
             try:
                 changed = _git_diff_names(["HEAD~1", "HEAD"], cwd=cwd)

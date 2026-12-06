@@ -266,6 +266,20 @@ class TestFailClosedAndGitResolution(unittest.TestCase):
             )
             self.assertEqual(active_flags(push_res), flags)
 
+    def test_workflow_dispatch_auto_on_main_uses_head_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            _, _, rename_sha = self._init_repo(tmp)
+            subprocess.check_call(["git", "update-ref", "refs/remotes/origin/main", rename_sha], cwd=tmp)
+            res = ci_scope.resolve_from_env(
+                {"GITHUB_EVENT_NAME": "workflow_dispatch", "DISPATCH_MODE": "auto"},
+                cwd=tmp,
+            )
+            self.assertEqual(res["scope_reason"], "workflow_dispatch(mode=auto:HEAD~1..HEAD)")
+            flags = active_flags(res)
+            self.assertIn("v1_pytest", flags)
+            self.assertIn("v2_go", flags)
+
     def test_fail_closed_cases(self) -> None:
         all_set = set(ci_scope.ALL_FLAGS)
         cases = [
@@ -334,8 +348,14 @@ class TestGateEvaluator(unittest.TestCase):
 
     def test_suites_mode(self) -> None:
         spec = [{"job": "v1", "label": "V1"}, {"job": "v2", "label": "V2"}]
-        code_ok, _ = ci_gate.evaluate_suites("Full Gate", {"v1": {"result": "success"}, "v2": {"result": "success"}}, spec)
+        code_ok, summary_ok = ci_gate.evaluate_suites(
+            "Full Gate",
+            {"v1": {"result": "success"}, "v2": {"result": "success"}},
+            spec,
+            reason="milestone V2.0-C exit",
+        )
         self.assertEqual(code_ok, 0)
+        self.assertIn("- Reason: `milestone V2.0-C exit`", summary_ok)
         code_bad, _ = ci_gate.evaluate_suites("Full Gate", {"v1": {"result": "success"}, "v2": {"result": "skipped"}}, spec)
         self.assertEqual(code_bad, 1)
 
@@ -391,6 +411,8 @@ class TestWorkflowStructure(unittest.TestCase):
             wf_path = ROOT / ".github/workflows" / wf_name
             group, cancel, jobs, full_text = self._parse_workflow_jobs(wf_path)
             self.assertNotIn("github.workflow", group, wf_name)
+            self.assertNotIn("workflow_call", group, wf_name)
+            self.assertIn("github.run_id", group, wf_name)
             prefix = group.split("${{", 1)[0]
             self.assertTrue(prefix, wf_name)
             self.assertNotIn(prefix, seen_prefixes, f"duplicate concurrency prefix {prefix}")
@@ -400,6 +422,7 @@ class TestWorkflowStructure(unittest.TestCase):
             self.assertIn("scope", jobs, wf_name)
             self.assertIn(gate_job, jobs, wf_name)
             scope_text = str(jobs["scope"]["text"])
+            self.assertIn("PUSH_AFTER_SHA: ${{ github.event.after || github.sha }}", scope_text, wf_name)
             scope_outputs = set(re.findall(r"^      ([a-z0-9_]+):", scope_text, re.M))
             for flag in re.findall(r"needs\.scope\.outputs\.([a-z0-9_]+)", full_text):
                 self.assertIn(flag, ci_scope.ALL_FLAGS, (wf_name, flag))
@@ -432,8 +455,10 @@ class TestWorkflowStructure(unittest.TestCase):
         fq_path = ROOT / ".github/workflows/full-qualification.yml"
         group, cancel, jobs, _ = self._parse_workflow_jobs(fq_path)
         self.assertTrue(group.startswith("full-qualification-"))
+        self.assertIn("github.run_id", group)
         self.assertEqual(cancel, "false")
         self.assertIn("qualification-gate", jobs)
+        self.assertIn("QUALIFICATION_REASON: ${{ inputs.reason }}", str(jobs["qualification-gate"]["text"]))
         for job_id, expected_wf in (("v1", "ci.yml"), ("v2", "v2.yml"), ("phase0", "phase0.yml")):
             jtext = str(jobs[job_id]["text"])
             self.assertIn(f"uses: ./.github/workflows/{expected_wf}", jtext)

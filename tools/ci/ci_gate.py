@@ -103,6 +103,8 @@ def evaluate_suites(
     gate_name: str,
     needs: dict[str, Any],
     spec: list[dict[str, str]],
+    *,
+    reason: str = "",
 ) -> tuple[int, str]:
     rows: list[tuple[str, str, str]] = []
     failed = False
@@ -130,11 +132,15 @@ def evaluate_suites(
     lines = [
         f"### {gate_name}: {overall}",
         "",
+    ]
+    if reason:
+        lines.append(f"- Reason: `{reason}`")
+    lines.extend([
         f"- Breakdown: `{passed_count} passed`, `{failed_count} failed`",
         "",
         "| Suite | Result | Verdict |",
         "| --- | --- | --- |",
-    ]
+    ])
     for label, actual, status in rows:
         lines.append(f"| {label} | `{actual}` | **{status}** |")
     lines.append("")
@@ -161,7 +167,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "scoped":
         code, summary = evaluate_scoped(gate_name, needs, spec)
     else:
-        code, summary = evaluate_suites(gate_name, needs, spec)
+        qual_reason = os.environ.get("QUALIFICATION_REASON", "").strip()
+        code, summary = evaluate_suites(gate_name, needs, spec, reason=qual_reason)
 
     print(summary, end="")
     summary_file = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()

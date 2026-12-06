@@ -27,7 +27,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: monitor-v2-${{ github.event_name == 'workflow_call' && format('call-{0}', github.run_id) || github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  group: monitor-v2-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.ref, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -56,7 +56,7 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
-          PUSH_AFTER_SHA: ${{ github.event.after }}
+          PUSH_AFTER_SHA: ${{ github.event.after || github.sha }}
         run: >-
           python3 tools/ci/ci_scope.py
           --github-output "$GITHUB_OUTPUT"
