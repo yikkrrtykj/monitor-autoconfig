@@ -20,6 +20,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/config"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/httpapi"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
@@ -43,6 +44,10 @@ type App struct {
 	Collection *collect.Engine
 	// Infra is the B2 infrastructure runtime (nil unless enabled).
 	Infra           *infra.Runtime
+	// Ping is the B3 Ping runtime and Custom its target store (nil unless
+	// monitor_enabled).
+	Ping    *ping.Runtime
+	Custom  *ping.CustomStore
 	collectionSched *sched.Scheduler
 	draining        atomic.Bool
 	mode            Mode
@@ -144,6 +149,12 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 				Attributor: infra.StoreAttributor{Store: store}, TargetDir: targetDir,
 				Interval: cfg.InfraRefreshInterval.D(), Logger: logger})
 		}
+		if cfg.MonitorEnabled && mode == ModeServe {
+			if err := a.newMonitor(); err != nil {
+				closeAll()
+				return nil, err
+			}
+		}
 	}
 	if cfg.CollectionEnabled && mode == ModeServe {
 		if a.Collection, a.collectionSched, err = a.newCollection(); err != nil {
@@ -155,6 +166,10 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 	if a.Infra != nil {
 		infraView = a.Infra
 	}
+	var pingView httpapi.PingView
+	if a.Ping != nil {
+		pingView = a.Ping
+	}
 	var collection httpapi.CollectionView
 	if a.Collection != nil {
 		collection = a.Collection
@@ -162,7 +177,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 	a.API = httpapi.New(httpapi.Deps{
 		Store: store, Auth: authService, Workspaces: a.Workspaces, Inventory: a.Inventory, Snapshots: a.Snapshots, Metrics: a.Metrics,
 		Logger: logger, AllowedOrigins: cfg.AllowedOrigins, AllowedHosts: cfg.AllowedHosts, SecureCookies: cfg.SecureCookies,
-		Ready: a.ready, Collection: collection, Infra: infraView,
+		Ready: a.ready, Collection: collection, Infra: infraView, Ping: pingView, Custom: a.Custom,
 	})
 	return a, nil
 }
@@ -226,6 +241,13 @@ func (a *App) Serve(ctx context.Context, ready func(addr string)) error {
 		go func() {
 			defer workers.Done()
 			a.runInfra(background)
+		}()
+	}
+	if a.Ping != nil {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			a.runMonitor(background)
 		}()
 	}
 	go func() {

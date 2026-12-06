@@ -141,6 +141,23 @@ type Config struct {
 	// target files (empty: AP targets are never written). It must not
 	// overlap the V1 topology target directory.
 	InfraAPTargetDir string `json:"infra_ap_target_dir"`
+
+	// B3 monitoring runtime (Ping, custom Ping DNS, players, topology,
+	// unified snapshot, SSE). Off unless enabled; needs prometheus_url.
+	// monitor_file lists the per-Workspace Ping / player configuration.
+	MonitorEnabled bool   `json:"monitor_enabled"`
+	MonitorFile    string `json:"monitor_file"`
+	// MonitorRefreshInterval is the Ping refresh tick (V1 infra interval).
+	MonitorRefreshInterval Duration `json:"monitor_refresh_interval"`
+	// MonitorCustomTargetDir is the controlled directory of the
+	// per-Workspace custom Ping target files (empty: never written). It
+	// must not overlap a V1 target directory.
+	MonitorCustomTargetDir string `json:"monitor_custom_target_dir"`
+	// SSE bounds (B3-8).
+	SSEMaxConnections     int      `json:"sse_max_connections"`
+	SSEMaxPerPrincipal    int      `json:"sse_max_per_principal"`
+	SSEHeartbeat          Duration `json:"sse_heartbeat"`
+	SSERevalidateInterval Duration `json:"sse_revalidate_interval"`
 }
 
 // Default returns the defaults used for any field the file omits.
@@ -193,7 +210,10 @@ func Default() Config {
 		CollectionQueueLimit:     4096,
 		CollectionReloadInterval: Duration(time.Minute),
 
-		InfraRefreshInterval: Duration(5 * time.Second),
+		InfraRefreshInterval:   Duration(5 * time.Second),
+		MonitorRefreshInterval: Duration(2 * time.Second),
+		SSEMaxConnections:      256, SSEMaxPerPrincipal: 8,
+		SSEHeartbeat: Duration(15 * time.Second), SSERevalidateInterval: Duration(5 * time.Second),
 	}
 }
 
@@ -355,6 +375,20 @@ func (c Config) Validate() error {
 	}
 	if c.InfraAPTargetDir != "" && !filepath.IsAbs(c.InfraAPTargetDir) {
 		problems = append(problems, "infra_ap_target_dir must be an absolute path")
+	}
+	if c.MonitorEnabled && (c.MonitorFile == "" || !filepath.IsAbs(c.MonitorFile) || c.PrometheusURL == "") {
+		problems = append(problems, "monitor_file must be an absolute path and prometheus_url set when monitor_enabled is true")
+	}
+	if c.MonitorRefreshInterval.D() < time.Second || c.MonitorRefreshInterval.D() > 30*time.Second {
+		problems = append(problems, "monitor_refresh_interval must be 1s..30s")
+	}
+	if c.MonitorCustomTargetDir != "" && !filepath.IsAbs(c.MonitorCustomTargetDir) {
+		problems = append(problems, "monitor_custom_target_dir must be an absolute path")
+	}
+	if c.SSEMaxConnections < 1 || c.SSEMaxConnections > 10000 || c.SSEMaxPerPrincipal < 1 || c.SSEMaxPerPrincipal > c.SSEMaxConnections ||
+		c.SSEHeartbeat.D() < time.Second || c.SSEHeartbeat.D() > time.Minute ||
+		c.SSERevalidateInterval.D() < time.Second || c.SSERevalidateInterval.D() > time.Minute {
+		problems = append(problems, "sse_max_connections 1..10000, sse_max_per_principal 1..max, sse_heartbeat and sse_revalidate_interval 1s..1m")
 	}
 	if len(problems) > 0 {
 		return errors.New("invalid config: " + strings.Join(problems, "; "))

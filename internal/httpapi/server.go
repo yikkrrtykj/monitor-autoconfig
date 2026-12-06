@@ -23,6 +23,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
@@ -78,6 +79,12 @@ type Deps struct {
 	Collection CollectionView
 	// Infra is the B2 infrastructure runtime (nil when disabled).
 	Infra InfraView
+	// Ping is the B3 Ping runtime and Custom its target store (nil when
+	// disabled).
+	Ping   PingView
+	Custom *ping.CustomStore
+	// Now is the clock of read-time freshness (default time.Now).
+	Now func() time.Time
 }
 
 // InfraView is what the API reads from the infra runtime: the published
@@ -325,6 +332,13 @@ func writeError(w http.ResponseWriter, id string, err *apperr.Error) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="monitor"`)
 	}
 	writeJSON(w, err.Status(), body)
+}
+
+func (s *Server) now() time.Time {
+	if s.deps.Now != nil {
+		return s.deps.Now()
+	}
+	return time.Now()
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

@@ -1,10 +1,13 @@
 package ping
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -56,25 +59,20 @@ type CustomFile struct {
 
 // WorkspaceFile is the Ping section of one Workspace.
 type WorkspaceFile struct {
-	Targets []TargetFile `json:"targets"`
-	// IncludeInventory adds the B0 management addresses of the Workspace's
-	// active devices to the infrastructure jobs (V1 switch_targets.json
-	// discovery); the job is taken from the series found.
-	IncludeInventory bool                       `json:"include_inventory,omitempty"`
-	StageTerms       []string                   `json:"stage_terms,omitempty"`
-	LossPct          *float64                   `json:"loss_pct,omitempty"`
-	RTTMs            *float64                   `json:"rtt_ms,omitempty"`
-	Intervals        map[string]config.Duration `json:"intervals,omitempty"`
-	Custom           CustomFile                 `json:"custom"`
+	Targets    []TargetFile               `json:"targets"`
+	StageTerms []string                   `json:"stage_terms,omitempty"`
+	LossPct    *float64                   `json:"loss_pct,omitempty"`
+	RTTMs      *float64                   `json:"rtt_ms,omitempty"`
+	Intervals  map[string]config.Duration `json:"intervals,omitempty"`
+	Custom     CustomFile                 `json:"custom"`
 }
 
 // Config is the validated Ping configuration of one Workspace.
 type Config struct {
-	WorkspaceID      string
-	Targets          []TargetFile
-	IncludeInventory bool
-	StageTerms       []string
-	LossPct, RTTMs   float64
+	WorkspaceID    string
+	Targets        []TargetFile
+	StageTerms     []string
+	LossPct, RTTMs float64
 	// ThresholdSource: configured or v1_default.
 	ThresholdSource string
 	Intervals       map[string]time.Duration
@@ -133,7 +131,7 @@ func prefixes(in []string, field string) ([]netip.Prefix, error) {
 
 // Validate turns a Workspace section into a Config.
 func Validate(ws string, f WorkspaceFile) (Config, error) {
-	c := Config{WorkspaceID: ws, IncludeInventory: f.IncludeInventory, LossPct: V1DefaultLossPct, RTTMs: V1DefaultRTTMs,
+	c := Config{WorkspaceID: ws, LossPct: V1DefaultLossPct, RTTMs: V1DefaultRTTMs,
 		ThresholdSource: "v1_default", Intervals: map[string]time.Duration{}}
 	if len(f.Targets) > MaxConfiguredTargets {
 		return c, fmt.Errorf("at most %d ping targets", MaxConfiguredTargets)
@@ -211,4 +209,47 @@ func Validate(ws string, f WorkspaceFile) (Config, error) {
 		c.Custom.Nameservers = append(c.Custom.Nameservers, ap)
 	}
 	return c, nil
+}
+
+// MaxFileBytes bounds the monitor file.
+const MaxFileBytes = 4 << 20
+
+// File is the monitor configuration file: one section per Workspace.
+type File struct {
+	Workspaces map[string]WorkspaceFile `json:"workspaces"`
+}
+
+// ParseFile reads and validates a monitor file. Unknown fields, trailing
+// data and invalid sections reject the whole file (the current plan is
+// kept by the caller).
+func ParseFile(r io.Reader) ([]Config, error) {
+	dec := json.NewDecoder(io.LimitReader(r, MaxFileBytes+1))
+	dec.DisallowUnknownFields()
+	var f File
+	if err := dec.Decode(&f); err != nil {
+		return nil, fmt.Errorf("monitor file: %w", err)
+	}
+	if dec.More() {
+		return nil, errors.New("monitor file: trailing data")
+	}
+	if len(f.Workspaces) > 64 {
+		return nil, errors.New("monitor file: too many workspaces")
+	}
+	ids := make([]string, 0, len(f.Workspaces))
+	for id := range f.Workspaces {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]Config, 0, len(ids))
+	for _, id := range ids {
+		if !idPattern.MatchString(id) {
+			return nil, errors.New("monitor file: invalid workspace id")
+		}
+		c, err := Validate(id, f.Workspaces[id])
+		if err != nil {
+			return nil, fmt.Errorf("monitor file: workspace %s: %w", id, err)
+		}
+		out = append(out, c)
+	}
+	return out, nil
 }
