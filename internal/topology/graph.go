@@ -173,8 +173,8 @@ func Load(ctx context.Context, tx *sql.Tx, ws string, now time.Time) (Graph, err
 			(SELECT group_concat(DISTINCT source) FROM link_evidence e WHERE e.workspace_id=l.workspace_id AND e.link_id=l.id AND e.expires_at > ?),
 			(SELECT group_concat(DISTINCT source) FROM link_evidence e WHERE e.workspace_id=l.workspace_id AND e.link_id=l.id)
 		FROM links l
-		JOIN ports pa ON pa.workspace_id=l.workspace_id AND pa.device_id=l.a_device_id AND pa.id=l.a_port_id
-		JOIN ports pb ON pb.workspace_id=l.workspace_id AND pb.device_id=l.b_device_id AND pb.id=l.b_port_id
+		JOIN ports pa ON pa.workspace_id=l.workspace_id AND pa.device_id=l.a_device_id AND pa.id=l.a_port_id AND pa.state='present'
+		JOIN ports pb ON pb.workspace_id=l.workspace_id AND pb.device_id=l.b_device_id AND pb.id=l.b_port_id AND pb.state='present'
 		WHERE l.workspace_id=? AND l.state='active' ORDER BY l.id LIMIT ?`, ts, ws, MaxEdges+1)
 	if err != nil {
 		return g, err

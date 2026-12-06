@@ -50,6 +50,7 @@ const (
 type FDBEvidenceClaim struct {
 	Address    string
 	Confirmed  bool // the cache attributed the read (system continuity)
+	Incomplete bool // FDB walk was partial or truncated
 	DeviceID   string
 	Epoch      string
 	IfIndex    int
@@ -72,9 +73,11 @@ type FDBEvidencePolicy struct {
 
 // FDBEvidence is the classification of one claim.
 type FDBEvidence struct {
-	Level    string   `json:"level"`
-	PortRole string   `json:"port_role"`
-	Reasons  []string `json:"reasons,omitempty"`
+	Level            string   `json:"level"`
+	PortRole         string   `json:"port_role"`
+	IdentityEvidence string   `json:"identity_evidence,omitempty"`
+	Incomplete       bool     `json:"incomplete,omitempty"`
+	Reasons          []string `json:"reasons,omitempty"`
 	// Mapping window of the port at the observation (when found).
 	MappedFrom string `json:"mapped_from,omitempty"`
 	MappedTo   string `json:"mapped_to,omitempty"`
@@ -105,6 +108,11 @@ func (r *Repository) ClassifyFDB(ctx context.Context, ws, source string, claims 
 			e := &out[i]
 			e.PortRole = PortRoleUnmapped
 			reason := func(s string) { e.Reasons = append(e.Reasons, s) }
+			if c.ObservedAt.After(now.Add(time.Minute)) {
+				e.Level = FDBUnknown
+				reason("observation_in_future")
+				continue
+			}
 			if p.MaxAge > 0 && now.Sub(c.ObservedAt) > p.MaxAge {
 				e.Level = FDBUnknown
 				reason("observation_stale")
@@ -173,8 +181,8 @@ func (r *Repository) ClassifyFDB(ctx context.Context, ws, source string, claims 
 				continue
 			}
 			var lag, links int
-			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM lag_members WHERE workspace_id=? AND device_id=? AND (lag_port_id=? OR member_port_id=?) AND valid_to IS NULL`,
-				ws, c.DeviceID, c.PortID, c.PortID).Scan(&lag); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM lag_members WHERE workspace_id=? AND device_id=? AND (lag_port_id=? OR member_port_id=?) AND (valid_to IS NULL OR (valid_from <= ? AND valid_to > ?))`,
+				ws, c.DeviceID, c.PortID, c.PortID, obs, obs).Scan(&lag); err != nil {
 				return err
 			}
 			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM links WHERE workspace_id=? AND state='active' AND ((a_device_id=? AND a_port_id=?) OR (b_device_id=? AND b_port_id=?))`,
@@ -196,17 +204,43 @@ func (r *Repository) ClassifyFDB(ctx context.Context, ws, source string, claims 
 				e.Level = FDBSuspected
 				reason("port_not_edge")
 			}
-			// Continuity alone is not physical identity: it must be anchored
-			// to a full identity read close to the observation.
-			// last_success_at moves on every successful full inventory read
-			// whose content (serials and ENTITY data included) matched the
-			// accepted observation, refreshes included.
-			lastID := a.LastSuccess
-			if lastID.IsZero() || c.ObservedAt.Sub(lastID) > p.ContinuityMax {
+			// Identity must be anchored at or before ObservedAt; a later
+			// full read never retroactively upgrades an earlier observation.
+			var idAt time.Time
+			if !a.IdentityConfirmedAt.IsZero() && !a.IdentityConfirmedAt.After(c.ObservedAt) {
+				idAt = a.IdentityConfirmedAt
+			} else {
+				var obsTS string
+				err := tx.QueryRowContext(ctx, `SELECT observed_at FROM device_observations
+					WHERE workspace_id=? AND device_id=? AND boot_epoch=? AND observed_at <= ?
+					  AND disposition IN ('created', 'attached')
+					  AND (continuity = 'strong' OR disposition = 'created')
+					  AND quality NOT IN ('partial', 'timeout', 'error')
+					ORDER BY observed_at DESC LIMIT 1`, ws, c.DeviceID, c.Epoch, obs).Scan(&obsTS)
+				if err == nil {
+					idAt = parseTS(obsTS)
+				} else if !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+			}
+			if idAt.IsZero() || c.ObservedAt.Sub(idAt) > p.ContinuityMax {
 				if e.Level == FDBConfirmed {
 					e.Level = FDBSuspected
 				}
+				e.IdentityEvidence = "continuity_only"
 				reason("continuity_only")
+			} else {
+				e.IdentityEvidence = "physical_identity"
+			}
+			if c.Incomplete {
+				e.Incomplete = true
+				reason("fdb_incomplete")
+				if e.PortRole == PortRoleEdge {
+					e.PortRole = PortRoleUnmapped
+				}
+				if e.Level == FDBConfirmed {
+					e.Level = FDBSuspected
+				}
 			}
 		}
 		return nil

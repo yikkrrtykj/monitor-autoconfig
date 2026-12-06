@@ -27,6 +27,7 @@ const (
 	MinPeriod              = 60 * time.Second
 	DefaultInventoryPeriod = 300 * time.Second
 	DefaultFDBPeriod       = 300 * time.Second
+	DefaultARPPeriod       = 300 * time.Second
 	MaxTargetsPerWorkspace = 2000
 	maxFileBytes           = 4 << 20
 )
@@ -62,6 +63,7 @@ type TargetFile struct {
 	Capabilities    []string        `json:"capabilities"`
 	InventoryPeriod config.Duration `json:"inventory_period,omitempty"`
 	FDBPeriod       config.Duration `json:"fdb_period,omitempty"`
+	ARPPeriod       config.Duration `json:"arp_period,omitempty"`
 }
 
 // Target is a validated target.
@@ -74,6 +76,7 @@ type Target struct {
 	Capabilities    map[string]bool
 	InventoryPeriod time.Duration
 	FDBPeriod       time.Duration
+	ARPPeriod       time.Duration
 }
 
 // Workspace is a validated Workspace plan.
@@ -256,14 +259,18 @@ func validateWorkspace(w WorkspaceFile, env Env) (Workspace, error) {
 			return Workspace{}, fmt.Errorf("target %s: invalid port", addr)
 		}
 		tgt := Target{Address: addr, Port: uint16(port), Kind: t.Kind, Role: t.Role, Credential: cred, CredentialName: t.Credential,
-			Capabilities: caps, InventoryPeriod: t.InventoryPeriod.D(), FDBPeriod: t.FDBPeriod.D()}
+			Capabilities: caps, InventoryPeriod: t.InventoryPeriod.D(), FDBPeriod: t.FDBPeriod.D(), ARPPeriod: t.ARPPeriod.D()}
 		if tgt.InventoryPeriod == 0 {
 			tgt.InventoryPeriod = DefaultInventoryPeriod
 		}
 		if tgt.FDBPeriod == 0 {
 			tgt.FDBPeriod = DefaultFDBPeriod
 		}
-		if tgt.InventoryPeriod < MinPeriod || tgt.FDBPeriod < MinPeriod || tgt.InventoryPeriod > 24*time.Hour || tgt.FDBPeriod > 24*time.Hour {
+		if tgt.ARPPeriod == 0 {
+			tgt.ARPPeriod = DefaultARPPeriod
+		}
+		if tgt.InventoryPeriod < MinPeriod || tgt.FDBPeriod < MinPeriod || tgt.ARPPeriod < MinPeriod ||
+			tgt.InventoryPeriod > 24*time.Hour || tgt.FDBPeriod > 24*time.Hour || tgt.ARPPeriod > 24*time.Hour {
 			return Workspace{}, fmt.Errorf("target %s: periods must be between %s and 24h", addr, MinPeriod)
 		}
 		switch t.Kind {

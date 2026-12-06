@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
@@ -97,6 +98,9 @@ type Deps struct {
 	// replay (bounded history reads).
 	Topology    TopologyView
 	TopologyLog TopologyLog
+	// HistoryAfterReadHook is an optional test hook invoked after
+	// History.Read completes and before post-query revalidation runs.
+	HistoryAfterReadHook func()
 	// Now is the clock of read-time freshness (default time.Now).
 	Now func() time.Time
 }
@@ -113,13 +117,70 @@ type CollectionView interface {
 	Targets(ws string) []sched.TargetStatus
 }
 
+// HTTPRouteStats are the bounded per-route HTTP counters and latencies.
+type HTTPRouteStats struct {
+	Requests  int64   `json:"requests"`
+	Status2xx int64   `json:"status_2xx"`
+	Status4xx int64   `json:"status_4xx"`
+	Status5xx int64   `json:"status_5xx"`
+	LastMs    float64 `json:"last_ms"`
+	MaxMs     float64 `json:"max_ms"`
+}
+
+// HTTPStats are the process-wide HTTP counters bounded strictly to registered routes.
+type HTTPStats struct {
+	Requests     int64                     `json:"requests"`
+	Status2xx    int64                     `json:"status_2xx"`
+	Status4xx    int64                     `json:"status_4xx"`
+	Status5xx    int64                     `json:"status_5xx"`
+	Unmatched404 int64                     `json:"unmatched_404"`
+	Routes       map[string]HTTPRouteStats `json:"routes"`
+}
+
+type routeMetric struct {
+	requests, s2xx, s4xx, s5xx, lastNs, maxNs atomic.Int64
+}
+
+type httpMetrics struct {
+	routes       map[string]*routeMetric
+	unmatched404 atomic.Int64
+}
+
+func (m *httpMetrics) record(key string, status int, dur time.Duration, stream bool) {
+	rm := m.routes[key]
+	if rm == nil {
+		return
+	}
+	rm.requests.Add(1)
+	switch {
+	case status >= 200 && status < 300:
+		rm.s2xx.Add(1)
+	case status >= 400 && status < 500:
+		rm.s4xx.Add(1)
+	case status >= 500:
+		rm.s5xx.Add(1)
+	}
+	if stream {
+		return
+	}
+	ns := dur.Nanoseconds()
+	rm.lastNs.Store(ns)
+	for {
+		cur := rm.maxNs.Load()
+		if ns <= cur || rm.maxNs.CompareAndSwap(cur, ns) {
+			return
+		}
+	}
+}
+
 // Server is the HTTP API.
 type Server struct {
-	deps    Deps
-	routes  []Route
-	mux     *http.ServeMux
-	cursors cursorCodec
-	sse     sseLimiter
+	deps      Deps
+	routes    []Route
+	mux       *http.ServeMux
+	cursors   cursorCodec
+	sse       sseLimiter
+	httpStats httpMetrics
 }
 
 type requestContext struct {
@@ -136,14 +197,44 @@ func New(deps Deps) *Server {
 	}
 	s := &Server{deps: deps, mux: http.NewServeMux(), cursors: newCursorCodec(deps.CursorKey)}
 	s.routes = s.routeTable()
+	s.httpStats.routes = make(map[string]*routeMetric, len(s.routes))
 	for _, route := range s.routes {
 		route := route
-		s.mux.HandleFunc(route.Method+" "+route.Path, func(w http.ResponseWriter, r *http.Request) { s.serve(w, r, route) })
+		key := route.Method + " " + route.Path
+		s.httpStats.routes[key] = &routeMetric{}
+		s.mux.HandleFunc(key, func(w http.ResponseWriter, r *http.Request) { s.serve(w, r, route) })
 	}
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		s.httpStats.unmatched404.Add(1)
 		writeError(w, requestID(r), apperr.New(apperr.CodeNotFound, "route not found"))
 	})
 	return s
+}
+
+// HTTPStats returns bounded HTTP route metrics (fixed key cardinality matching Routes()).
+func (s *Server) HTTPStats() HTTPStats {
+	out := HTTPStats{
+		Unmatched404: s.httpStats.unmatched404.Load(),
+		Routes:       make(map[string]HTTPRouteStats, len(s.httpStats.routes)),
+	}
+	out.Requests += out.Unmatched404
+	out.Status4xx += out.Unmatched404
+	for k, rm := range s.httpStats.routes {
+		rs := HTTPRouteStats{
+			Requests:  rm.requests.Load(),
+			Status2xx: rm.s2xx.Load(),
+			Status4xx: rm.s4xx.Load(),
+			Status5xx: rm.s5xx.Load(),
+			LastMs:    float64(rm.lastNs.Load()) / 1e6,
+			MaxMs:     float64(rm.maxNs.Load()) / 1e6,
+		}
+		out.Requests += rs.Requests
+		out.Status2xx += rs.Status2xx
+		out.Status4xx += rs.Status4xx
+		out.Status5xx += rs.Status5xx
+		out.Routes[k] = rs
+	}
+	return out
 }
 
 // Routes returns the route table (used by the OpenAPI consistency test).
@@ -219,6 +310,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, route Route) {
 			s.deps.Logger.Error("handler panic", "request_id", rc.id, "route", route.Path, "panic", recovered)
 			writeError(sw, rc.id, apperr.New(apperr.CodeInternal, "internal error"))
 		}
+		s.httpStats.record(route.Method+" "+route.Path, sw.status, time.Since(started), route.Stream)
 		s.deps.Logger.Info("request", "request_id", rc.id, "method", r.Method, "route", route.Path,
 			"status", sw.status, "duration_ms", time.Since(started).Milliseconds(), "principal", rc.principal.ID)
 	}()

@@ -319,9 +319,29 @@ func TestTemplatesAndSelectorsAreServerDefined(t *testing.T) {
 	if got := promQL(Templates["device_scrape_up"], Templates["device_scrape_up"].Expressions[0], labels, Segment{Target: "192.0.2.10"}); got != `up{instance="192.0.2.10",job="snmp"}` {
 		t.Fatalf("generated PromQL: %s", got)
 	}
+	if got := promQL(Templates["icmp_ap"], Templates["icmp_ap"].Expressions[0], labels, Segment{Target: "192.0.2.10"}); got != `probe_success{job="infra-ap-ping",target_ip="192.0.2.10"}` {
+		t.Fatalf("icmp_ap PromQL: %s", got)
+	}
+	if got := promQL(Templates["switch_port_health"], Templates["switch_port_health"].Expressions[4], labels, Segment{Target: "192.0.2.10", IfIndex: 7}); got != `ifOperStatus{ifIndex="7",job="infra-switch-ifmib",target_ip="192.0.2.10"}` {
+		t.Fatalf("switch_port_health PromQL: %s", got)
+	}
+	if got := promQL(Templates["firewall_interface_raw"], Templates["firewall_interface_raw"].Expressions[5], labels, Segment{Target: "192.0.2.1", IfIndex: 3}); got != `rate(ifInErrors{ifIndex="3",instance="192.0.2.1",job="firewall-snmp"}[60s])` {
+		t.Fatalf("firewall_interface_raw PromQL: %s", got)
+	}
+	if got := promQL(Templates["firewall_uptime_raw"], Templates["firewall_uptime_raw"].Expressions[0], labels, Segment{Target: "192.0.2.1"}); got != `sysUpTime{job="infra-fw-snmp",target_ip="192.0.2.1"}` {
+		t.Fatalf("firewall_uptime_raw PromQL: %s", got)
+	}
+	if got := promQL(Templates["firewall_unit_uptime_raw"], Templates["firewall_unit_uptime_raw"].Expressions[0], labels, Segment{Target: "192.0.2.2"}); got != `sysUpTime{job="infra-fw-unit-snmp",target_ip="192.0.2.2"}` {
+		t.Fatalf("firewall_unit_uptime_raw PromQL: %s", got)
+	}
+	if _, exists := Templates["icmp_player"]; exists {
+		t.Fatalf("icmp_player must not exist in device-scoped prom.Templates")
+	}
 	// B0-R01 attribution horizons with the default 5-minute lookback.
 	for name, want := range map[string]time.Duration{"interface_traffic": 5 * time.Minute, "interface_errors": 5 * time.Minute,
-		"device_scrape_up": 5 * time.Minute, "interface_traffic_recorded": 10 * time.Minute} {
+		"device_scrape_up": 5 * time.Minute, "interface_traffic_recorded": 10 * time.Minute,
+		"switch_port_health": 5 * time.Minute, "firewall_interface_raw": 5 * time.Minute,
+		"firewall_uptime_raw": 5 * time.Minute, "firewall_unit_uptime_raw": 5 * time.Minute} {
 		if got := Templates[name].Horizon(5 * time.Minute); got != want {
 			t.Fatalf("%s horizon %s, want %s", name, got, want)
 		}

@@ -206,7 +206,7 @@ func trend(idx seriesIndex, g infra.GatewayTarget, now time.Time) []Point {
 		if v, ok := at(ps, u.At); u.V == 1 && ok && (v == 0 || v == 1) {
 			p.Valid, p.OK = true, v == 1
 			if p.OK {
-				if x, ok := at(rs, u.At); ok && x > 0 && !math.IsInf(x, 0) && !math.IsNaN(x) {
+				if x, ok := at(rs, u.At); ok && x >= 0 && !math.IsInf(x, 0) && !math.IsNaN(x) {
 					ms := x * 1000
 					p.RTTms = &ms
 				}

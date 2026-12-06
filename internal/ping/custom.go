@@ -50,6 +50,21 @@ type CustomTarget struct {
 	EndpointRevision int64    `json:"endpoint_revision"`
 	CreatedAt        string   `json:"created_at"`
 	UpdatedAt        string   `json:"updated_at"`
+	Deleted          bool     `json:"-"`
+}
+
+// EndpointWindow is one bounded validity window of a custom Ping endpoint
+// (preserving IPv4 A->B->A, disable->enable gaps, and deleted target history).
+type EndpointWindow struct {
+	EndpointRevision int64
+	WindowSeq        int64
+	Kind             string
+	Name             string
+	Group            string
+	Address          string
+	StartedAt        time.Time
+	EndedAt          time.Time // zero while open
+	SampleNotBefore  time.Time
 }
 
 // DNSStatus values (V1 STATUSES; DNS_PENDING when no row exists yet).
@@ -83,8 +98,9 @@ func (d DNSState) digest() string {
 
 // CustomStore keeps custom targets and DNS state in SQLite.
 type CustomStore struct {
-	Store *storage.Store
-	Now   func() time.Time
+	Store      *storage.Store
+	Now        func() time.Time
+	commitHook func() // test seam between resolve and commit tx
 }
 
 func (s *CustomStore) now() time.Time {
@@ -357,7 +373,8 @@ func (s *CustomStore) Create(ctx context.Context, g Guard, ws string, c CustomCh
 	if err != nil {
 		return t, err
 	}
-	now := timefmt.Format(s.now())
+	nowTime := s.now()
+	now := timefmt.Format(nowTime)
 	t.ID, t.CreatedAt, t.UpdatedAt = newUUID(), now, now
 	err = s.Store.Write(ctx, func(tx *sql.Tx) error {
 		if err := g.Authorize(ctx, tx, ws); err != nil {
@@ -376,11 +393,24 @@ func (s *CustomStore) Create(ctx context.Context, g Guard, ws string, c CustomCh
 			}
 			return err
 		}
+		ep := epoch(nowTime)
+		var ended any
+		if !t.Enabled {
+			ended = ep
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO custom_ping_endpoint_windows (workspace_id, target_id, endpoint_revision, window_seq, kind, name, grp, address, started_at, ended_at, sample_not_before)
+			VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
+			ws, t.ID, t.EndpointRevision, t.Kind, t.Name, t.Group, t.Address, ep, ended, ep); err != nil {
+			return err
+		}
+		_, _ = tx.ExecContext(ctx, `DELETE FROM custom_ping_endpoint_windows WHERE workspace_id=? AND ended_at IS NOT NULL AND ended_at < ?`,
+			ws, epoch(nowTime.Add(-HistoryRetention)))
 		if err := checkBounds(ctx, tx, ws); err != nil {
 			return err
 		}
-		_, err = g.Audit(ctx, tx, ws, "custom_ping.create", t.ID, "success", map[string]any{"kind": t.Kind, "revision": t.Revision})
-		return err
+		outErr := error(nil)
+		_, outErr = g.Audit(ctx, tx, ws, "custom_ping.create", t.ID, "success", map[string]any{"kind": t.Kind, "revision": t.Revision})
+		return outErr
 	})
 	return t, err
 }
@@ -407,7 +437,8 @@ func (s *CustomStore) Update(ctx context.Context, g Guard, ws, id string, expect
 		if err != nil {
 			return err
 		}
-		t.Revision, t.UpdatedAt = rev, timefmt.Format(s.now())
+		nowTime := s.now()
+		t.Revision, t.UpdatedAt = rev, timefmt.Format(nowTime)
 		if endpoint {
 			t.EndpointRevision = rev
 		}
@@ -419,6 +450,54 @@ func (s *CustomStore) Update(ctx context.Context, g Guard, ws, id string, expect
 			}
 			return err
 		}
+		ep := epoch(nowTime)
+		switch {
+		case endpoint:
+			if err := closeOpenEndpointWindows(ctx, tx, ws, id, nowTime); err != nil {
+				return err
+			}
+			if err := closeOpenSegments(ctx, tx, ws, id, nowTime); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM custom_ping_dns_state WHERE workspace_id=? AND target_id=?`, ws, id); err != nil {
+				return err
+			}
+			if t.Enabled {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO custom_ping_endpoint_windows (workspace_id, target_id, endpoint_revision, window_seq, kind, name, grp, address, started_at, ended_at, sample_not_before)
+					VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, NULL, ?)`,
+					ws, id, t.EndpointRevision, t.Kind, t.Name, t.Group, t.Address, ep, ep); err != nil {
+					return err
+				}
+			}
+		case cur.Enabled && !t.Enabled:
+			if err := closeOpenEndpointWindows(ctx, tx, ws, id, nowTime); err != nil {
+				return err
+			}
+			if err := closeOpenSegments(ctx, tx, ws, id, nowTime); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM custom_ping_dns_state WHERE workspace_id=? AND target_id=?`, ws, id); err != nil {
+				return err
+			}
+		case !cur.Enabled && t.Enabled:
+			var maxSeq int64
+			if err := tx.QueryRowContext(ctx, `SELECT ifnull(max(window_seq), 0) FROM custom_ping_endpoint_windows WHERE workspace_id=? AND target_id=? AND endpoint_revision=?`,
+				ws, id, t.EndpointRevision).Scan(&maxSeq); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO custom_ping_endpoint_windows (workspace_id, target_id, endpoint_revision, window_seq, kind, name, grp, address, started_at, ended_at, sample_not_before)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+				ws, id, t.EndpointRevision, maxSeq+1, t.Kind, t.Name, t.Group, t.Address, ep, ep); err != nil {
+				return err
+			}
+		case t.Enabled:
+			if _, err := tx.ExecContext(ctx, `UPDATE custom_ping_endpoint_windows SET name=?, grp=? WHERE workspace_id=? AND target_id=? AND ended_at IS NULL`,
+				t.Name, t.Group, ws, id); err != nil {
+				return err
+			}
+		}
+		_, _ = tx.ExecContext(ctx, `DELETE FROM custom_ping_endpoint_windows WHERE workspace_id=? AND ended_at IS NOT NULL AND ended_at < ?`,
+			ws, epoch(nowTime.Add(-HistoryRetention)))
 		if err := checkBounds(ctx, tx, ws); err != nil {
 			return err
 		}
@@ -445,7 +524,11 @@ func (s *CustomStore) Delete(ctx context.Context, g Guard, ws, id string, expect
 		if _, err := bumpRevision(ctx, tx, ws); err != nil {
 			return err
 		}
-		if err := closeOpenSegments(ctx, tx, ws, id, s.now()); err != nil {
+		nowTime := s.now()
+		if err := closeOpenEndpointWindows(ctx, tx, ws, id, nowTime); err != nil {
+			return err
+		}
+		if err := closeOpenSegments(ctx, tx, ws, id, nowTime); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM custom_ping_targets WHERE workspace_id=? AND id=?`, ws, id); err != nil {
@@ -476,7 +559,13 @@ func b2i(b bool) int {
 	return 0
 }
 
-func epoch(t time.Time) float64 { return float64(t.UnixNano()) / 1e9 }
+func epoch(t time.Time) float64 { return float64(t.Unix()) + float64(t.Nanosecond())/1e9 }
+
+func closeOpenEndpointWindows(ctx context.Context, tx *sql.Tx, ws, id string, end time.Time) error {
+	_, err := tx.ExecContext(ctx, `UPDATE custom_ping_endpoint_windows SET ended_at = max(started_at, ?) WHERE workspace_id=? AND target_id=? AND ended_at IS NULL`,
+		epoch(end), ws, id)
+	return err
+}
 
 func closeOpenSegments(ctx context.Context, tx *sql.Tx, ws, id string, end time.Time) error {
 	_, err := tx.ExecContext(ctx, `UPDATE dns_generations SET ended_at = max(started_at, ?) WHERE workspace_id=? AND target_id=? AND ended_at IS NULL`,
@@ -491,7 +580,7 @@ type Segment struct {
 	Start           string  `json:"start"`
 	End             *string `json:"end"`
 	SampleNotBefore *string `json:"sample_not_before"`
-	start, end      time.Time
+	start, end, snb time.Time
 }
 
 func fromEpoch(f float64) time.Time {
@@ -523,7 +612,8 @@ func (s *CustomStore) History(ctx context.Context, ws, id string, cursor int64) 
 			sg.End = &v
 		}
 		if snb.Valid {
-			v := timefmt.Format(fromEpoch(snb.Float64))
+			sg.snb = fromEpoch(snb.Float64)
+			v := timefmt.Format(sg.snb)
 			sg.SampleNotBefore = &v
 		}
 		out = append(out, sg)
@@ -561,7 +651,8 @@ func (s *CustomStore) Windows(ctx context.Context, ws, id string, from, to time.
 			sg.End = &v
 		}
 		if snb.Valid {
-			v := timefmt.Format(fromEpoch(snb.Float64))
+			sg.snb = fromEpoch(snb.Float64)
+			v := timefmt.Format(sg.snb)
 			sg.SampleNotBefore = &v
 		}
 		out = append(out, sg)
@@ -571,3 +662,99 @@ func (s *CustomStore) Windows(ctx context.Context, ws, id string, from, to time.
 
 // Bounds of a segment (zero end: open).
 func (sg Segment) Bounds() (time.Time, time.Time) { return sg.start, sg.end }
+
+// SampleStart returns the effective earliest attributable timestamp of sg.
+func (sg Segment) SampleStart() time.Time {
+	if sg.snb.After(sg.start) {
+		return sg.snb
+	}
+	return sg.start
+}
+
+// EndpointWindows returns every endpoint activity window of target id in ws
+// overlapping [from, to], ordered chronologically.
+func (s *CustomStore) EndpointWindows(ctx context.Context, ws, id string, from, to time.Time) ([]EndpointWindow, error) {
+	var out []EndpointWindow
+	err := s.Store.Read(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT endpoint_revision, window_seq, kind, name, grp, address, started_at, ended_at, sample_not_before
+			FROM custom_ping_endpoint_windows
+			WHERE workspace_id=? AND target_id=? AND started_at <= ? AND (ended_at IS NULL OR ended_at >= ?)
+			ORDER BY started_at, endpoint_revision, window_seq LIMIT 1000`,
+			ws, id, epoch(to), epoch(from))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var ew EndpointWindow
+			var start float64
+			var end, snb sql.NullFloat64
+			if err := rows.Scan(&ew.EndpointRevision, &ew.WindowSeq, &ew.Kind, &ew.Name, &ew.Group, &ew.Address, &start, &end, &snb); err != nil {
+				return err
+			}
+			ew.StartedAt = fromEpoch(start)
+			if end.Valid {
+				ew.EndedAt = fromEpoch(end.Float64)
+			}
+			if snb.Valid {
+				ew.SampleNotBefore = fromEpoch(snb.Float64)
+			} else {
+				ew.SampleNotBefore = ew.StartedAt
+			}
+			out = append(out, ew)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// TargetHistoryMeta returns current custom target metadata or historical
+// metadata from custom_ping_endpoint_windows / dns_targets when deleted.
+func (s *CustomStore) TargetHistoryMeta(ctx context.Context, ws, id string) (CustomTarget, bool, error) {
+	var out CustomTarget
+	var found bool
+	err := s.Store.Read(ctx, func(tx *sql.Tx) error {
+		var status string
+		err := tx.QueryRowContext(ctx, `SELECT status FROM workspaces WHERE id=?`, ws).Scan(&status)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && status != "active") {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		t, err := findTarget(ctx, tx, ws, id)
+		if err == nil {
+			out, found = t, true
+			return nil
+		}
+		if apperr.As(err).Code != apperr.CodeNotFound {
+			return err
+		}
+		var epRev int64
+		var kind, name, grp, addr string
+		err = tx.QueryRowContext(ctx, `SELECT endpoint_revision, kind, name, grp, address
+			FROM custom_ping_endpoint_windows
+			WHERE workspace_id=? AND target_id=?
+			ORDER BY endpoint_revision DESC, window_seq DESC LIMIT 1`, ws, id).Scan(&epRev, &kind, &name, &grp, &addr)
+		if err == nil {
+			out = CustomTarget{ID: id, Name: name, Group: grp, Kind: kind, Address: addr, EndpointRevision: epRev, Revision: epRev, Deleted: true}
+			found = true
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		var gen int64
+		err = tx.QueryRowContext(ctx, `SELECT address, ifnull(current_generation, 0) FROM dns_targets WHERE workspace_id=? AND id=?`, ws, id).Scan(&addr, &gen)
+		if err == nil {
+			out = CustomTarget{ID: id, Name: addr, Group: "Other", Kind: KindDNS, Address: addr, EndpointRevision: 1, Revision: 1, Deleted: true}
+			found = true
+			return nil
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	})
+	return out, found, err
+}

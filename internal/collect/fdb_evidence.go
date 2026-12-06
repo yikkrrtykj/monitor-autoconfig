@@ -25,7 +25,8 @@ func (e *Engine) LookupFDBEvidence(ctx context.Context, ws, mac string, p invent
 	claims := make([]inventory.FDBEvidenceClaim, len(locs))
 	for i, l := range locs {
 		claims[i] = inventory.FDBEvidenceClaim{Address: l.Address, Confirmed: l.Attribution == snmp.FDBConfirmed, DeviceID: l.DeviceID,
-			Epoch: l.BootEpoch, IfIndex: l.IfIndex, PortID: l.PortID, FDBID: l.FDBID, PortMACs: l.PortMACs, ObservedAt: l.ObservedAt}
+			Epoch: l.BootEpoch, IfIndex: l.IfIndex, PortID: l.PortID, FDBID: l.FDBID, PortMACs: l.PortMACs, ObservedAt: l.ObservedAt,
+			Incomplete: l.Incomplete || l.Truncated}
 	}
 	active, ev, err := e.d.Inventory.ClassifyFDB(ctx, ws, snmp.ObservationSource, claims, p, now)
 	if err != nil {

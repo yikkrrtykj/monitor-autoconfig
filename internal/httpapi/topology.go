@@ -88,7 +88,28 @@ func (s *Server) topologyChanges(w http.ResponseWriter, r *http.Request, rc *req
 	if cs == nil {
 		cs = []topology.Change{}
 	}
-	writeJSON(w, http.StatusOK, envelope{Data: map[string]any{"changes": cs, "more": more}})
+	payload := map[string]any{"changes": cs, "more": more}
+	if !rc.principal.Can(auth.ActionIdentityValuesRead, rc.ws) {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		var key []byte
+		if p, ok := s.deps.Topology.Get(rc.ws); ok {
+			key = p.RedactKey()
+		}
+		if len(key) == 0 {
+			key = make([]byte, 32)
+			_, _ = rand.Read(key)
+		}
+		red, err := infra.Redact(raw, key)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, envelope{Data: json.RawMessage(red)})
+		return nil
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: payload})
 	return nil
 }
 

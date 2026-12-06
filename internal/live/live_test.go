@@ -91,14 +91,23 @@ func TestComposeVersionsEventsAndReplay(t *testing.T) {
 	if !sub.Overflowed() || sub.Overflowed() {
 		t.Fatal("overflow mark")
 	}
-	// IDs of another epoch are refused.
-	if _, ok := c.ParseID("deadbeef0000-3"); ok {
+	// IDs of another epoch, workspace, or prior workspace activation are refused.
+	if _, ok := c.ParseWorkspaceID("w", "deadbeef0000-00000000-1-3"); ok {
 		t.Fatal("foreign epoch accepted")
 	}
-	if n, ok := c.ParseID(c.FormatID(5)); !ok || n != 5 {
-		t.Fatal("own id")
+	u, _ = c.Get("w")
+	if n, ok := c.ParseWorkspaceID("w", u.EventID); !ok || n == 0 {
+		t.Fatalf("own workspace id rejected: %s", u.EventID)
 	}
-	// A domain disappearing is a change too.
+	c.SetWorkspaces([]string{"w", "w2"})
+	if _, ok := c.ParseWorkspaceID("w2", u.EventID); ok {
+		t.Fatalf("cross-workspace id accepted: %s", u.EventID)
+	}
+	// A domain disappearing emits an explicit available:false event.
+	disSub, _, err := c.Subscribe("w", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
 	f.mu.Lock()
 	delete(f.v, DomainInventory)
 	f.mu.Unlock()
@@ -108,8 +117,14 @@ func TestComposeVersionsEventsAndReplay(t *testing.T) {
 	if u, _ := c.Get("w"); u.Domains[DomainInventory].Available {
 		t.Fatal("removed domain still available")
 	}
-	// Removing the Workspace or closing ends the subscribers.
-	c.SetWorkspaces(nil)
+	disEv := <-disSub.C
+	if disEv.Domain != DomainInventory || disEv.Available || len(disEv.FullData) == 0 {
+		t.Fatalf("expected explicit disappearance event, got %+v", disEv)
+	}
+	c.Unsubscribe(disSub)
+	// Removing the Workspace ends the subscribers and bumps generation on re-add.
+	oldID := u.EventID
+	c.SetWorkspaces([]string{"w2"})
 	select {
 	case <-sub.Done():
 	default:
@@ -118,7 +133,10 @@ func TestComposeVersionsEventsAndReplay(t *testing.T) {
 	if _, ok := c.Get("w"); ok {
 		t.Fatal("removed workspace served")
 	}
-	c.SetWorkspaces([]string{"w"})
+	c.SetWorkspaces([]string{"w", "w2"})
+	if _, ok := c.ParseWorkspaceID("w", oldID); ok {
+		t.Fatalf("stale workspace activation id accepted after re-add: %s", oldID)
+	}
 	s2, _, _ := c.Subscribe("w", 1)
 	c.Close()
 	<-s2.Done()

@@ -42,6 +42,8 @@ type Ticket struct {
 	TargetID         string
 	Address          string
 	EndpointRevision int64
+	ConfigGen        int64
+	PolicyDigest     string
 	PrivateCIDRs     []netip.Prefix
 	stateDigest      string
 }
@@ -98,6 +100,7 @@ func (s *CustomStore) Due(ctx context.Context, ws string, now time.Time, limit i
 const (
 	CommitApplied = "applied"
 	CommitStale   = "stale_ticket"
+	CommitFenced  = "fenced"
 )
 
 // Decision is the pure state transition of one answer (V1 DNSState.apply).
@@ -189,14 +192,38 @@ func Decide(prev DNSState, tk Ticket, ans Answer, policy AddressPolicy, now time
 	return Decision{State: next, NewGeneration: ip != prev.IP || prev.Generation == 0}
 }
 
-// Commit applies an answer under the ticket fence. It returns the stored
-// state and CommitApplied, or CommitStale when the target, its endpoint or
-// its state changed since the ticket was issued (the answer is dropped).
+// Commit applies an answer under the ticket fence, enforcing an active Workspace.
 func (s *CustomStore) Commit(ctx context.Context, tk Ticket, ans Answer, policy AddressPolicy) (DNSState, string, error) {
+	return s.CommitWithFence(ctx, tk, ans, policy, nil)
+}
+
+// CommitWithFence applies an answer under the ticket fence, Workspace active
+// check in SQLite, and optional runtime config/policy fence inside the write tx.
+func (s *CustomStore) CommitWithFence(ctx context.Context, tk Ticket, ans Answer, policy AddressPolicy, fence func() (AddressPolicy, bool)) (DNSState, string, error) {
+	if s.commitHook != nil {
+		s.commitHook()
+	}
 	now := s.now()
 	var out DNSState
 	outcome := CommitStale
 	err := s.Store.Write(ctx, func(tx *sql.Tx) error {
+		var status string
+		err := tx.QueryRowContext(ctx, `SELECT status FROM workspaces WHERE id=?`, tk.Workspace).Scan(&status)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && status != "active") {
+			outcome = CommitFenced
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if fence != nil {
+			latestPol, ok := fence()
+			if !ok {
+				outcome = CommitFenced
+				return nil
+			}
+			policy = latestPol
+		}
 		ts, err := loadTargets(ctx, tx, tk.Workspace)
 		if err != nil {
 			return err
@@ -261,6 +288,93 @@ func (s *CustomStore) Commit(ctx context.Context, tk Ticket, ans Answer, policy 
 	return out, outcome, err
 }
 
+// CloseBlockedOrExpiredDNS revalidates active DNS leases against now and the
+// current policy inside one write transaction, closing open dns_generations
+// whenever the workspace became inactive, TTL expired, or policy blocks the IP.
+func (s *CustomStore) CloseBlockedOrExpiredDNS(ctx context.Context, ws string, policyFor func(CustomTarget, map[string]DNSState) AddressPolicy, now time.Time) (bool, error) {
+	changed := false
+	err := s.Store.Write(ctx, func(tx *sql.Tx) error {
+		var status string
+		err := tx.QueryRowContext(ctx, `SELECT status FROM workspaces WHERE id=?`, ws).Scan(&status)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && status != "active") {
+			res1, e1 := tx.ExecContext(ctx, `UPDATE dns_generations SET ended_at = max(started_at, ?) WHERE workspace_id=? AND ended_at IS NULL`, epoch(now), ws)
+			if e1 != nil {
+				return e1
+			}
+			res2, e2 := tx.ExecContext(ctx, `UPDATE custom_ping_endpoint_windows SET ended_at = max(started_at, ?) WHERE workspace_id=? AND ended_at IS NULL`, epoch(now), ws)
+			if e2 != nil {
+				return e2
+			}
+			n1, _ := res1.RowsAffected()
+			n2, _ := res2.RowsAffected()
+			changed = n1 > 0 || n2 > 0
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		ts, err := loadTargets(ctx, tx, ws)
+		if err != nil {
+			return err
+		}
+		states, err := loadStates(ctx, tx, ws)
+		if err != nil {
+			return err
+		}
+		for _, c := range ts {
+			if !c.Enabled || c.Kind != KindDNS {
+				continue
+			}
+			st, ok := states[c.ID]
+			if !ok || st.Address != c.Address || st.EndpointRevision != c.EndpointRevision || st.IP == "" {
+				continue
+			}
+			if st.Status != DNSOK && st.Status != DNSStale {
+				continue
+			}
+			nextStatus, nextErr := "", ""
+			if !st.ExpiresAt.After(now) {
+				nextStatus, nextErr = DNSStale, DNSErrTTLExpired
+			} else if policyFor != nil {
+				pol := policyFor(c, states)
+				pfx := make([]netip.Prefix, 0, len(c.PrivateCIDRs))
+				for _, cidr := range c.PrivateCIDRs {
+					if p, err := netip.ParsePrefix(cidr); err == nil {
+						pfx = append(pfx, p)
+					}
+				}
+				a, err := netip.ParseAddr(st.IP)
+				if err != nil || !privateAllowed(a, pfx) {
+					nextStatus, nextErr = DNSPolicyBlocked, DNSErrPolicy
+				} else if code, src := pol.Check(a); code != PolicyOK {
+					nextStatus = DNSPolicyBlocked
+					if code == PolicyDuplicate && src != "player-network" {
+						nextErr = DNSErrInventory
+					} else {
+						nextErr = DNSErrPolicy
+					}
+				}
+			}
+			if nextStatus == "" {
+				continue
+			}
+			if err := closeOpenSegments(ctx, tx, ws, c.ID, now); err != nil {
+				return err
+			}
+			st.Status, st.Error = nextStatus, nextErr
+			st.IP, st.Generation, st.ActivatedAt = "", 0, time.Time{}
+			st.NextRefreshAt = now
+			if err := upsertState(ctx, tx, Ticket{Workspace: ws, TargetID: c.ID}, st); err != nil {
+				return err
+			}
+			states[c.ID] = st
+			changed = true
+		}
+		return nil
+	})
+	return changed, err
+}
+
 var errHistoryFull = errors.New("history capacity")
 
 // openGeneration closes the target's open window and opens the next
@@ -308,6 +422,9 @@ func nullTime(t time.Time) any {
 }
 
 func upsertState(ctx context.Context, tx *sql.Tx, tk Ticket, d DNSState) error {
+	if d.IPs == nil {
+		d.IPs = []string{}
+	}
 	ips, _ := json.Marshal(d.IPs)
 	var ip any
 	if d.IP != "" {

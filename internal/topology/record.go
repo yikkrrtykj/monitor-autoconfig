@@ -62,6 +62,12 @@ type Result struct {
 // and the call is retried once. Nothing is written for an inactive
 // Workspace.
 func (r *Recorder) Record(ctx context.Context, ws string, g Graph, now time.Time) (Result, error) {
+	return r.RecordFenced(ctx, ws, g, now, nil)
+}
+
+// RecordFenced behaves like Record and additionally aborts with ErrFenced if fence
+// returns false before or inside the database transaction.
+func (r *Recorder) RecordFenced(ctx context.Context, ws string, g Graph, now time.Time, fence func() bool) (Result, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.defaults()
@@ -69,6 +75,9 @@ func (r *Recorder) Record(ctx context.Context, ws string, g Graph, now time.Time
 		r.state = map[string]*recState{}
 	}
 	for attempt := 0; ; attempt++ {
+		if fence != nil && !fence() {
+			return Result{}, ErrFenced
+		}
 		st := r.state[ws]
 		if st == nil || !st.loaded {
 			loaded, err := r.reload(ctx, ws)
@@ -78,7 +87,7 @@ func (r *Recorder) Record(ctx context.Context, ws string, g Graph, now time.Time
 			st = loaded
 			r.state[ws] = st
 		}
-		res, next, err := r.write(ctx, ws, st, g, now)
+		res, next, err := r.write(ctx, ws, st, g, now, fence)
 		if errors.Is(err, errSeqMoved) && attempt == 0 {
 			st.loaded = false
 			continue
@@ -91,7 +100,11 @@ func (r *Recorder) Record(ctx context.Context, ws string, g Graph, now time.Time
 	}
 }
 
-var errSeqMoved = errors.New("topology sequence moved")
+var (
+	errSeqMoved = errors.New("topology sequence moved")
+	// ErrFenced indicates a RecordFenced call was aborted because its generation fence became stale.
+	ErrFenced = errors.New("topology_fenced")
+)
 
 func (r *Recorder) reload(ctx context.Context, ws string) (*recState, error) {
 	st := &recState{g: NewGraph(), loaded: true}
@@ -117,7 +130,10 @@ func (r *Recorder) reload(ctx context.Context, ws string) (*recState, error) {
 	return st, err
 }
 
-func (r *Recorder) write(ctx context.Context, ws string, st *recState, g Graph, now time.Time) (Result, *recState, error) {
+func (r *Recorder) write(ctx context.Context, ws string, st *recState, g Graph, now time.Time, fence func() bool) (Result, *recState, error) {
+	if fence != nil && !fence() {
+		return Result{}, nil, ErrFenced
+	}
 	changes, err := Diff(st.g, g)
 	if err != nil {
 		return Result{}, nil, err
@@ -137,6 +153,9 @@ func (r *Recorder) write(ctx context.Context, ws string, st *recState, g Graph, 
 				return apperr.New(apperr.CodeConflict, "workspace_inactive")
 			}
 			return err
+		}
+		if fence != nil && !fence() {
+			return ErrFenced
 		}
 		var last int64
 		err := tx.QueryRowContext(ctx, `SELECT last_seq FROM topology_meta WHERE workspace_id=?`, ws).Scan(&last)

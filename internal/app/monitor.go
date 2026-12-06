@@ -54,10 +54,16 @@ func (a *App) applyMonitorFile(ctx context.Context) {
 	a.Ping.Apply(keep)
 	a.Topology.Apply(tcfgs)
 	ids := make([]string, 0, len(keep))
+	activeSet := make(map[string]bool, len(keep))
 	for _, c := range keep {
 		ids = append(ids, c.WorkspaceID)
+		activeSet[c.WorkspaceID] = true
 	}
+	a.invCache.Prune(activeSet)
+	a.infraCache.Prune(activeSet)
+	a.health.SetWorkspaces(ids)
 	a.Live.SetWorkspaces(ids)
+	a.signalHealth()
 }
 
 // runMonitor applies the monitor file at start and every reload interval
@@ -69,6 +75,7 @@ func (a *App) runMonitor(ctx context.Context) {
 	// Topology: each Workspace refreshes on its own period; the tick only
 	// checks which are due.
 	go a.Topology.Run(ctx, time.Second)
+	go a.runHealth(ctx)
 	go a.runLive(ctx)
 	tick := time.NewTicker(a.Config.CollectionReloadInterval.D())
 	defer tick.Stop()
@@ -99,15 +106,55 @@ func (a *App) newMonitor() error {
 		dir = &d
 	}
 	a.Custom = &ping.CustomStore{Store: a.Store}
-	a.History = ping.NewHistorian(client, a.Custom)
-	// Players derive from the published Ping view; the FDB lookup is
-	// attached once collection runs (attachFDB).
-	a.Players = &players.Runtime{Logger: a.Logger}
-	a.Ping = ping.NewRuntime(ping.Options{Reader: client, Custom: a.Custom, TargetDir: dir, Players: a.Players,
-		Interval: a.Config.MonitorRefreshInterval.D(), Logger: a.Logger})
+	var extraClaims func() map[string]map[string]bool
+	if a.Infra != nil {
+		extraClaims = a.Infra.TargetAddrClaims
+	}
+	a.Ping = ping.NewRuntime(ping.Options{
+		Reader:          client,
+		Custom:          a.Custom,
+		TargetDir:       dir,
+		Players:         a.Players,
+		Attributor:      infra.StoreAttributor{Store: a.Store},
+		ActiveWorkspace: collect.StoreChecker(a.Store.Reader()),
+		ExtraClaims:     extraClaims,
+		Interval:        a.Config.MonitorRefreshInterval.D(),
+		Logger:          a.Logger,
+	})
+	a.History = &ping.Historian{
+		Reader:     client,
+		Windows:    a.Custom,
+		Custom:     a.Custom,
+		Attributor: infra.StoreAttributor{Store: a.Store},
+		Store:      a.Store,
+		Claims:     a.Ping.TargetClaims,
+		Retention:  ping.MaxHistorySpan,
+		Timeout:    5 * time.Second,
+		Now:        time.Now,
+	}
+	// Finish wiring Historian defaults cleanly.
+	a.History.Init()
+	var pdir *players.TargetDir
+	if a.Config.MonitorPlayerTargetDir != "" {
+		pd, err := players.OpenTargetDir(a.Config.MonitorPlayerTargetDir)
+		if err != nil {
+			return err
+		}
+		pdir = &pd
+	}
+	// Players derive from the published Ping view and discovery inputs; FDB/ARP
+	// are attached once collection runs.
+	a.Players = &players.Runtime{
+		Store:           a.Store,
+		TargetDir:       pdir,
+		ActiveWorkspace: collect.StoreChecker(a.Store.Reader()),
+		Logger:          a.Logger,
+	}
+	a.Ping.SetPlayers(a.Players)
 	a.Players.Ping = a.Ping
 	a.TopologyLog = &topology.Recorder{Store: a.Store}
 	a.Topology = &topology.Runtime{Store: a.Store, Recorder: a.TopologyLog, Ping: a.Ping, Logger: a.Logger}
+	a.healthWake = make(chan struct{}, 1)
 	a.Live = live.NewComposer(a.liveSources(), nil)
 	return nil
 }

@@ -87,12 +87,148 @@ func FileSD(ts []PublishTarget) ([]byte, error) {
 
 // Publish outcomes.
 const (
-	PublishDone        = "published"
-	PublishNotWritten  = "not_written"            // the previous file is intact
-	PublishUnconfirmed = "durability_unconfirmed" // renamed; directory sync failed
-	PublishDisabled    = "disabled"
-	PublishFenced      = "fenced" // a newer configuration superseded this one
+	PublishDone         = "published"
+	PublishRevoked      = "revoked"
+	PublishRevokeFailed = "revoke_failed"
+	PublishNotWritten   = "not_written"            // the previous file is intact
+	PublishUnconfirmed  = "durability_unconfirmed" // renamed or removed; directory sync failed
+	PublishDisabled     = "disabled"
+	PublishFenced       = "fenced" // a newer configuration superseded this one
 )
+
+// Prometheus consumption verdicts for published custom target files.
+const (
+	PromConsumedConfirmed = "confirmed"
+	PromConsumedPending   = "pending"
+	PromConsumedUnknown   = "unknown"
+	PromConsumedDisabled  = "disabled"
+)
+
+// PublicationStatus separates resolution acceptance, file publication,
+// durability confirmation, Prometheus consumption, and retry state.
+type PublicationStatus struct {
+	State                string `json:"state"`
+	ResolutionAccepted   bool   `json:"resolution_accepted"`
+	FilePublished        bool   `json:"file_published"`
+	DurabilityConfirmed  bool   `json:"durability_confirmed"`
+	PrometheusConsumed   string `json:"prometheus_consumed"`
+	NewGenerationSampled bool   `json:"new_generation_sampled"`
+	RetryPending         bool   `json:"retry_pending"`
+	LastError            string `json:"last_error,omitempty"`
+	LastAttemptAt        string `json:"last_attempt_at,omitempty"`
+	LastSuccessAt        string `json:"last_success_at,omitempty"`
+	FileDigest           string `json:"file_digest,omitempty"`
+}
+
+func bodyDigest(body []byte) string {
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
+}
+
+// Exists reports whether the Workspace's controlled custom target file
+// currently exists on disk.
+func (d TargetDir) Exists(ws string) (bool, error) {
+	_, err := os.Lstat(d.Path(ws))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// Remove deletes the Workspace's controlled custom target file and syncs the
+// parent directory. Missing files return PublishRevoked with nil error.
+func (d TargetDir) Remove(ws string) (string, error) {
+	path := d.Path(ws)
+	if st, err := os.Lstat(path); err == nil {
+		if !st.Mode().IsRegular() {
+			return PublishRevokeFailed, errors.New("custom targets: existing path is not a regular file")
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		return PublishRevoked, nil
+	} else {
+		return PublishRevokeFailed, fmt.Errorf("custom targets: stat: %w", err)
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return PublishRevokeFailed, fmt.Errorf("custom targets: remove: %w", err)
+	}
+	dh, err := os.Open(d.dir)
+	if err != nil {
+		return PublishUnconfirmed, err
+	}
+	defer dh.Close()
+	if err := dh.Sync(); err != nil {
+		return PublishUnconfirmed, err
+	}
+	return PublishRevoked, nil
+}
+
+func isManagedFileName(name string) bool {
+	const prefix, suffix = "v2-custom-ping-", ".json"
+	if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) || len(name) != len(prefix)+16+len(suffix) {
+		return false
+	}
+	hexPart := name[len(prefix) : len(name)-len(suffix)]
+	for i := 0; i < len(hexPart); i++ {
+		c := hexPart[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// RevokeOrphans removes any managed v2-custom-ping-*.json file whose workspace
+// is not in keepWS (e.g. removed before a restart), syncing the directory once.
+func (d TargetDir) RevokeOrphans(keepWS []string) map[string]error {
+	keepNames := make(map[string]bool, len(keepWS))
+	for _, ws := range keepWS {
+		keepNames[filepath.Base(d.Path(ws))] = true
+	}
+	entries, err := os.ReadDir(d.dir)
+	if err != nil {
+		return map[string]error{"dir": err}
+	}
+	errs := map[string]error{}
+	removedAny := false
+	for _, e := range entries {
+		name := e.Name()
+		if !isManagedFileName(name) || keepNames[name] {
+			continue
+		}
+		path := filepath.Join(d.dir, name)
+		st, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			errs[name] = err
+			continue
+		}
+		if !st.Mode().IsRegular() {
+			errs[name] = errors.New("custom targets: orphan is not a regular file")
+			continue
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs[name] = err
+			continue
+		}
+		removedAny = true
+	}
+	if removedAny {
+		if dh, err := os.Open(d.dir); err != nil {
+			errs["dir_sync"] = err
+		} else {
+			if err := dh.Sync(); err != nil {
+				errs["dir_sync"] = err
+			}
+			_ = dh.Close()
+		}
+	}
+	return errs
+}
 
 // Publish atomically replaces the Workspace's file (temporary file in the
 // same directory, fsync, rename, directory fsync).

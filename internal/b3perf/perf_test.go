@@ -64,7 +64,7 @@ func summarise(d []time.Duration) dist {
 
 var (
 	jobRe = regexp.MustCompile(`job="([^"]+)"`)
-	setRe = regexp.MustCompile(`(target_ip|instance)=~"([^"]+)"`)
+	setRe = regexp.MustCompile(`(target_ip|instance)=~?"([^"]+)"`)
 )
 
 // memProm serves raw ICMP series for every address of a query and range

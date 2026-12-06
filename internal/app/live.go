@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"sort"
 	"sync"
 	"time"
 
@@ -11,8 +12,11 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
 )
 
+const maxVersionCache = 1024
+
 // versionCache serialises a domain's view once per version (a compose tick
-// never re-marshals an unchanged view).
+// never re-marshals an unchanged view) while rejecting regressions and
+// bounding stored workspaces.
 type versionCache struct {
 	mu sync.Mutex
 	m  map[string]live.State
@@ -23,18 +27,54 @@ func (c *versionCache) get(ws string, version, gen int64, build func() (live.Sta
 	if c.m == nil {
 		c.m = map[string]live.State{}
 	}
-	if st, ok := c.m[ws]; ok && st.Version == version && st.ConfigGeneration == gen {
-		c.mu.Unlock()
-		return st, true
+	if cur, ok := c.m[ws]; ok {
+		if gen < cur.ConfigGeneration || (gen == cur.ConfigGeneration && version <= cur.Version) {
+			c.mu.Unlock()
+			return cur, true
+		}
 	}
 	c.mu.Unlock()
+
 	st, ok := build()
-	if ok {
-		c.mu.Lock()
-		c.m[ws] = st
-		c.mu.Unlock()
+	if !ok {
+		return live.State{}, false
 	}
-	return st, ok
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.m == nil {
+		c.m = map[string]live.State{}
+	}
+	if cur, exists := c.m[ws]; exists {
+		if st.ConfigGeneration < cur.ConfigGeneration || (st.ConfigGeneration == cur.ConfigGeneration && st.Version <= cur.Version) {
+			return cur, true
+		}
+	} else if len(c.m) >= maxVersionCache {
+		var victim string
+		var earliest time.Time
+		for k, v := range c.m {
+			if victim == "" || v.ValidUntil.Before(earliest) || (v.ValidUntil.Equal(earliest) && k < victim) {
+				victim = k
+				earliest = v.ValidUntil
+			}
+		}
+		if victim != "" {
+			delete(c.m, victim)
+		}
+	}
+	c.m[ws] = st
+	return st, true
+}
+
+// Prune removes cached entries for workspaces not in active.
+func (c *versionCache) Prune(active map[string]bool) {
+	c.mu.Lock()
+	for k := range c.m {
+		if !active[k] {
+			delete(c.m, k)
+		}
+	}
+	c.mu.Unlock()
 }
 
 func parseStamp(s string) time.Time {
@@ -49,34 +89,31 @@ func parseStamp(s string) time.Time {
 // only reads published pointers (no I/O); validity is the domain's own.
 func (a *App) liveSources() map[string]live.Source {
 	src := map[string]live.Source{}
-	var invC, infraC versionCache
-	src[live.DomainInventory] = func(ws string) (live.State, bool) {
-		snap, err := a.Snapshots.Get(ws)
-		if err != nil {
-			return live.State{}, false
-		}
-		return invC.get(ws, int64(snap.Version), snap.StateRevision, func() (live.State, bool) {
-			b, err := json.Marshal(snap)
+	if a.Snapshots != nil {
+		src[live.DomainInventory] = func(ws string) (live.State, bool) {
+			snap, err := a.Snapshots.Get(ws)
 			if err != nil {
 				return live.State{}, false
 			}
-			// The inventory snapshot is already the snapshot.read view.
-			return live.State{Version: int64(snap.Version), ConfigGeneration: snap.StateRevision, ComputedAt: snap.GeneratedAt,
-				ValidUntil: parseStamp(snap.ExpiresAt), Full: b, Redacted: b}, true
-		})
+			return a.invCache.get(ws, int64(snap.Version), snap.StateRevision, func() (live.State, bool) {
+				b, err := json.Marshal(snap)
+				if err != nil {
+					return live.State{}, false
+				}
+				// The inventory snapshot is already the snapshot.read view.
+				return live.State{Version: int64(snap.Version), ConfigGeneration: snap.StateRevision, ComputedAt: snap.GeneratedAt,
+					ValidUntil: parseStamp(snap.ExpiresAt), Full: b, Redacted: b}, true
+			})
+		}
 	}
 	if a.Infra != nil {
 		src[live.DomainInfra] = func(ws string) (live.State, bool) {
-			full, ok := a.Infra.Get(ws, true)
+			full, red, ok := a.Infra.GetPair(ws)
 			if !ok {
 				return live.State{}, false
 			}
 			s := full.Snapshot
-			return infraC.get(ws, s.Sequence, s.ConfigGeneration, func() (live.State, bool) {
-				red, ok := a.Infra.Get(ws, false)
-				if !ok {
-					return live.State{}, false
-				}
+			return a.infraCache.get(ws, s.Sequence, s.ConfigGeneration, func() (live.State, bool) {
 				// Validity: the earliest domain verdict expiry.
 				var until time.Time
 				for _, d := range s.Summary.Domains {
@@ -102,6 +139,8 @@ func (a *App) liveSources() map[string]live.Source {
 			return live.State{Version: v.Version, ConfigGeneration: v.ConfigGeneration, ComputedAt: v.ComputedAt, ValidUntil: v.ValidUntilTime(),
 				Full: v.Body(true), Redacted: v.Body(false)}, true
 		}
+	}
+	if a.Players != nil {
 		src[live.DomainPlayers] = func(ws string) (live.State, bool) {
 			p, ok := a.Players.Get(ws)
 			if !ok {
@@ -118,6 +157,8 @@ func (a *App) liveSources() map[string]live.Source {
 			return live.State{Version: p.Version, ConfigGeneration: p.ConfigGeneration, ComputedAt: p.ComputedAt, ValidUntil: p.ValidUntilTime(),
 				Full: p.KioskBody(), Redacted: p.KioskBody()}, true
 		}
+	}
+	if a.Topology != nil {
 		src[live.DomainTopology] = func(ws string) (live.State, bool) {
 			p, ok := a.Topology.Get(ws)
 			if !ok {
@@ -127,18 +168,17 @@ func (a *App) liveSources() map[string]live.Source {
 				Full: p.Body(true), Redacted: p.Body(false)}, true
 		}
 	}
-	src[live.DomainHealth] = a.health.source(a)
+	src[live.DomainHealth] = a.health.source()
 	return src
 }
 
-// healthState is the System Health domain (B3-9): recomputed at most every
-// HealthInterval from in-memory component state (SQLite file statistics
-// excepted), each recomputation a new version.
+// healthState holds cached System Health publications refreshed asynchronously
+// by RefreshHealth so Composer.Compose() never performs DB/disk I/O.
 type healthState struct {
-	mu   sync.Mutex
-	ver  int64
-	last map[string]time.Time
-	cur  map[string]live.State
+	mu         sync.Mutex
+	ver        int64
+	workspaces []string
+	cur        map[string]live.State
 }
 
 // HealthInterval is the System Health recomputation period.
@@ -166,33 +206,120 @@ type healthBody struct {
 
 func f(v float64) *float64 { return &v }
 
-func (h *healthState) source(a *App) live.Source {
+// SetWorkspaces updates the tracked active workspace IDs and prunes removed workspaces.
+func (h *healthState) SetWorkspaces(ids []string) {
+	seen := make(map[string]bool, len(ids))
+	clean := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			clean = append(clean, id)
+		}
+	}
+	sort.Strings(clean)
+	h.mu.Lock()
+	h.workspaces = clean
+	for ws := range h.cur {
+		if !seen[ws] {
+			delete(h.cur, ws)
+		}
+	}
+	h.mu.Unlock()
+}
+
+// Workspaces returns a snapshot copy of tracked workspace IDs.
+func (h *healthState) Workspaces() []string {
+	h.mu.Lock()
+	out := append([]string(nil), h.workspaces...)
+	h.mu.Unlock()
+	return out
+}
+
+// source returns the latest cached health view from memory (zero I/O).
+func (h *healthState) source() live.Source {
 	return func(ws string) (live.State, bool) {
-		now := time.Now()
 		h.mu.Lock()
-		if h.last == nil {
-			h.last, h.cur = map[string]time.Time{}, map[string]live.State{}
-		}
-		if st, ok := h.cur[ws]; ok && now.Sub(h.last[ws]) < HealthInterval {
-			h.mu.Unlock()
-			return st, true
-		}
+		st, ok := h.cur[ws]
 		h.mu.Unlock()
-		body := a.computeHealth(ws, now)
-		b, err := json.Marshal(body)
-		if err != nil {
-			return live.State{}, false
-		}
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		h.ver++
-		st := live.State{Version: h.ver, ComputedAt: body.ComputedAt, ValidUntil: now.Add(3 * HealthInterval), Full: b, Redacted: b}
-		h.cur[ws], h.last[ws] = st, now
-		return st, true
+		return st, ok
 	}
 }
 
-func (a *App) computeHealth(ws string, now time.Time) healthBody {
+func (a *App) signalHealth() {
+	if a.healthWake != nil {
+		select {
+		case a.healthWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// runHealth periodically refreshes System Health in the background.
+func (a *App) runHealth(ctx context.Context) {
+	a.RefreshHealth(ctx)
+	t := time.NewTicker(HealthInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			a.RefreshHealth(ctx)
+		case <-a.healthWake:
+			a.RefreshHealth(ctx)
+		}
+	}
+}
+
+// RefreshHealth computes System Health asynchronously for all active workspaces,
+// sharing a single bounded 2s Store.Stats query per refresh cycle.
+func (a *App) RefreshHealth(ctx context.Context) {
+	ids := a.health.Workspaces()
+	if len(ids) == 0 {
+		return
+	}
+	var sqliteStats any = map[string]string{"error": "stats_unavailable"}
+	if a.Store != nil {
+		qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		st, err := a.Store.Stats(qctx)
+		cancel()
+		if err == nil {
+			sqliteStats = st
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	now := time.Now().UTC()
+	next := make(map[string]live.State, len(ids))
+	for _, ws := range ids {
+		body := a.computeHealth(ws, now, sqliteStats)
+		b, err := json.Marshal(body)
+		if err != nil {
+			continue
+		}
+		next[ws] = live.State{ComputedAt: body.ComputedAt, ValidUntil: now.Add(3 * HealthInterval), Full: b, Redacted: b}
+	}
+	a.health.mu.Lock()
+	if a.health.cur == nil {
+		a.health.cur = map[string]live.State{}
+	}
+	active := make(map[string]bool, len(a.health.workspaces))
+	for _, id := range a.health.workspaces {
+		active[id] = true
+	}
+	for _, ws := range ids {
+		st, ok := next[ws]
+		if ok && active[ws] {
+			a.health.ver++
+			st.Version = a.health.ver
+			a.health.cur[ws] = st
+		}
+	}
+	a.health.mu.Unlock()
+}
+
+func (a *App) computeHealth(ws string, now time.Time, sqliteStats any) healthBody {
 	hb := healthBody{ComputedAt: timefmt.Format(now), Domains: map[string]latency{}, Components: map[string]any{}, Capabilities: map[string]any{},
 		Notes: []string{"latencies are separate measurements and are never added together", "null means not measured or not applicable, never zero"}}
 	age := func(computed string) *float64 {
@@ -201,10 +328,12 @@ func (a *App) computeHealth(ws string, now time.Time) healthBody {
 		}
 		return nil
 	}
-	if snap, err := a.Snapshots.Get(ws); err == nil {
-		hb.Domains[live.DomainInventory] = latency{Available: true, PublicationAgeMs: age(snap.GeneratedAt), Expired: !now.Before(parseStamp(snap.ExpiresAt))}
-	} else {
-		hb.Domains[live.DomainInventory] = latency{}
+	if a.Snapshots != nil {
+		if snap, err := a.Snapshots.Get(ws); err == nil {
+			hb.Domains[live.DomainInventory] = latency{Available: true, PublicationAgeMs: age(snap.GeneratedAt), Expired: !now.Before(parseStamp(snap.ExpiresAt))}
+		} else {
+			hb.Domains[live.DomainInventory] = latency{}
+		}
 	}
 	if a.Infra != nil {
 		if v, ok := a.Infra.Get(ws, true); ok {
@@ -241,11 +370,16 @@ func (a *App) computeHealth(ws string, now time.Time) healthBody {
 			hb.Domains[live.DomainPing] = latency{}
 		}
 		hb.Components["ping_runtime"] = a.Ping.Stats()
+	}
+	if a.Players != nil {
 		if p, ok := a.Players.Get(ws); ok {
 			hb.Domains[live.DomainPlayers] = latency{Available: true, ComputeMs: f(p.ComputeMs), PublicationAgeMs: age(p.ComputedAt), Expired: p.Expired(now)}
 		} else {
 			hb.Domains[live.DomainPlayers] = latency{}
 		}
+		hb.Components["player_publication"] = a.Players.PublicationStatuses()
+	}
+	if a.Topology != nil {
 		if p, ok := a.Topology.Get(ws); ok {
 			hb.Domains[live.DomainTopology] = latency{Available: true, ComputeMs: f(p.ComputeMs), PublicationAgeMs: age(p.ComputedAt), Expired: p.Expired(now)}
 		} else {
@@ -257,7 +391,7 @@ func (a *App) computeHealth(ws string, now time.Time) healthBody {
 	}
 	if a.Collection != nil {
 		st := a.Collection.Status()
-		hb.Components["snmp_collection"] = map[string]any{"targets": st.Targets, "scheduler": st.Scheduler, "fdb_cache": st.FDB}
+		hb.Components["snmp_collection"] = map[string]any{"targets": st.Targets, "scheduler": st.Scheduler, "fdb_cache": st.FDB, "arp_cache": st.ARP}
 	}
 	if a.Live != nil {
 		hb.Components["composer"] = a.Live.Stats()
@@ -265,18 +399,21 @@ func (a *App) computeHealth(ws string, now time.Time) healthBody {
 	if a.API != nil {
 		st := a.API.SSEStats()
 		hb.Delivery = &st
+		hb.Components["http_api"] = a.API.HTTPStats()
 	}
-	if st, err := a.Store.Stats(context.Background()); err == nil {
-		hb.Components["sqlite"] = st
-	} else {
-		hb.Components["sqlite"] = map[string]string{"error": "stats_unavailable"}
-	}
+	hb.Components["sqlite"] = sqliteStats
+
 	// Capabilities: what this process actually runs, nothing aspirational.
+	playerDiscovery := "static_only"
+	if a.Collection != nil {
+		playerDiscovery = "arp_fdb"
+	}
 	hb.Capabilities["ping"] = a.Ping != nil
 	hb.Capabilities["custom_ping_dns"] = a.Custom != nil
 	hb.Capabilities["custom_ping_publication"] = a.Ping != nil && a.Config.MonitorCustomTargetDir != ""
-	hb.Capabilities["player_discovery"] = "static_only"
-	hb.Capabilities["arp_source"] = false
+	hb.Capabilities["player_discovery"] = playerDiscovery
+	hb.Capabilities["player_target_publication"] = a.Players != nil && a.Config.MonitorPlayerTargetDir != ""
+	hb.Capabilities["arp_source"] = a.Collection != nil
 	hb.Capabilities["fdb_evidence"] = a.Collection != nil
 	hb.Capabilities["topology"] = a.Topology != nil
 	hb.Capabilities["infra"] = a.Infra != nil

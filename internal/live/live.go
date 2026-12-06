@@ -10,6 +10,7 @@ package live
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -68,6 +69,7 @@ type Unified struct {
 	Domains    map[string]DomainRef `json:"domains"`
 
 	states map[string]State
+	wsGen  uint64
 }
 
 // State returns one domain's state of this snapshot.
@@ -76,12 +78,22 @@ func (u *Unified) State(domain string) (State, bool) {
 	return s, ok
 }
 
-// Event is one domain change.
+// WorkspaceGen returns the workspace generation active when u was composed.
+func (u *Unified) WorkspaceGen() uint64 { return u.wsGen }
+
+// Event is one domain change (or disappearance when Available is false),
+// carrying pre-serialised full and redacted payloads ready for SSE fan-out.
 type Event struct {
-	N       uint64
-	Domain  string
-	Version int64
-	At      time.Time
+	N            uint64
+	Domain       string
+	Version      int64
+	Available    bool
+	Seq          int64
+	WorkspaceGen uint64
+	ValidUntil   time.Time
+	FullData     json.RawMessage
+	RedactedData json.RawMessage
+	At           time.Time
 }
 
 // Subscriber receives the events of one Workspace through a bounded queue;
@@ -103,6 +115,7 @@ func (s *Subscriber) Done() <-chan struct{} { return s.done }
 
 type wsLive struct {
 	cur   *Unified
+	gen   uint64
 	n     uint64
 	ring  []Event
 	subs  map[*Subscriber]struct{}
@@ -119,6 +132,7 @@ type Composer struct {
 	epoch string
 	mu    sync.Mutex
 	ws    map[string]*wsLive
+	wsGen map[string]uint64
 	stats struct {
 		composed, events, overflows atomic.Int64
 	}
@@ -133,27 +147,78 @@ func NewComposer(sources map[string]Source, now func() time.Time) *Composer {
 	if now == nil {
 		now = time.Now
 	}
-	return &Composer{Sources: sources, Now: now, RingSize: 1024, epoch: hex.EncodeToString(b), ws: map[string]*wsLive{}}
+	return &Composer{Sources: sources, Now: now, RingSize: 1024, epoch: hex.EncodeToString(b),
+		ws: map[string]*wsLive{}, wsGen: map[string]uint64{}}
+}
+
+func wsDigest(ws string) string {
+	sum := sha256.Sum256([]byte(ws))
+	return hex.EncodeToString(sum[:4])
 }
 
 // Epoch is the process event epoch.
 func (c *Composer) Epoch() string { return c.epoch }
 
-// FormatID renders an event number as an SSE id.
+// FormatID renders an event number as an SSE id (epoch-scoped).
 func (c *Composer) FormatID(n uint64) string { return c.epoch + "-" + strconv.FormatUint(n, 10) }
 
-// ParseID parses an SSE id of this epoch.
-func (c *Composer) ParseID(id string) (uint64, bool) {
-	e, n, ok := strings.Cut(id, "-")
-	if !ok || e != c.epoch || len(n) > 20 {
+// FormatWorkspaceID renders a workspace-and-generation-scoped SSE event id:
+// <epoch>-<wsDigest8>-<wsGen>-<seq>.
+func (c *Composer) FormatWorkspaceID(ws string, wsGen, n uint64) string {
+	return c.epoch + "-" + wsDigest(ws) + "-" + strconv.FormatUint(wsGen, 10) + "-" + strconv.FormatUint(n, 10)
+}
+
+// ParseWorkspaceID strictly validates an SSE id against process epoch, workspace
+// digest, and current active workspace generation (removed+re-added workspaces
+// invalidate earlier event IDs).
+func (c *Composer) ParseWorkspaceID(ws, id string) (uint64, bool) {
+	parts := strings.Split(id, "-")
+	if len(parts) != 4 || parts[0] != c.epoch || parts[1] != wsDigest(ws) ||
+		len(parts[2]) == 0 || len(parts[2]) > 20 || len(parts[3]) == 0 || len(parts[3]) > 20 {
 		return 0, false
 	}
-	v, err := strconv.ParseUint(n, 10, 64)
-	return v, err == nil
+	gen, err1 := strconv.ParseUint(parts[2], 10, 64)
+	n, err2 := strconv.ParseUint(parts[3], 10, 64)
+	if err1 != nil || err2 != nil || gen == 0 {
+		return 0, false
+	}
+	c.mu.Lock()
+	w := c.ws[ws]
+	ok := w != nil && w.gen == gen
+	c.mu.Unlock()
+	if !ok {
+		return 0, false
+	}
+	return n, true
+}
+
+// ParseID parses either legacy <epoch>-<n> or workspace-scoped <epoch>-<ws>-<gen>-<n> IDs.
+func (c *Composer) ParseID(id string) (uint64, bool) {
+	parts := strings.Split(id, "-")
+	switch len(parts) {
+	case 2:
+		if parts[0] != c.epoch || len(parts[1]) == 0 || len(parts[1]) > 20 {
+			return 0, false
+		}
+		v, err := strconv.ParseUint(parts[1], 10, 64)
+		return v, err == nil
+	case 4:
+		if parts[0] != c.epoch || len(parts[2]) == 0 || len(parts[2]) > 20 || len(parts[3]) == 0 || len(parts[3]) > 20 {
+			return 0, false
+		}
+		if _, err := strconv.ParseUint(parts[2], 10, 64); err != nil {
+			return 0, false
+		}
+		v, err := strconv.ParseUint(parts[3], 10, 64)
+		return v, err == nil
+	default:
+		return 0, false
+	}
 }
 
 // SetWorkspaces sets the composed Workspaces; removed ones are dropped and
-// their subscribers closed.
+// their subscribers closed. Adding a workspace bumps its monotonic generation so
+// IDs from prior activation epochs can never replay into the new stream.
 func (c *Composer) SetWorkspaces(ids []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -161,7 +226,8 @@ func (c *Composer) SetWorkspaces(ids []string) {
 	for _, id := range ids {
 		keep[id] = true
 		if c.ws[id] == nil {
-			c.ws[id] = &wsLive{subs: map[*Subscriber]struct{}{}}
+			c.wsGen[id]++
+			c.ws[id] = &wsLive{gen: c.wsGen[id], subs: map[*Subscriber]struct{}{}}
 		}
 	}
 	for id, w := range c.ws {
@@ -186,6 +252,15 @@ func (c *Composer) Workspaces() []string {
 	return out
 }
 
+// WorkspaceActive reports whether ws is currently registered for composition.
+func (c *Composer) WorkspaceActive(ws string) bool {
+	c.mu.Lock()
+	_, ok := c.ws[ws]
+	closed := c.closed
+	c.mu.Unlock()
+	return !closed && ok
+}
+
 // Compose refreshes every Workspace; returns the number of new snapshots.
 func (c *Composer) Compose() int {
 	n := 0
@@ -195,6 +270,25 @@ func (c *Composer) Compose() int {
 		}
 	}
 	return n
+}
+
+type serializedDomainState struct {
+	DomainRef
+	Expired bool            `json:"expired"`
+	Body    json.RawMessage `json:"body,omitempty"`
+}
+
+func marshalDomainEventPayload(domain string, seq int64, ref DomainRef, st State, avail bool, now time.Time) (fullJSON, redJSON json.RawMessage) {
+	fullState := serializedDomainState{DomainRef: ref}
+	redState := serializedDomainState{DomainRef: ref}
+	if avail {
+		exp := !now.Before(st.ValidUntil)
+		fullState.Expired, redState.Expired = exp, exp
+		fullState.Body, redState.Body = st.Full, st.Redacted
+	}
+	fullJSON, _ = json.Marshal(map[string]any{"domain": domain, "seq": seq, "state": fullState})
+	redJSON, _ = json.Marshal(map[string]any{"domain": domain, "seq": seq, "state": redState})
+	return fullJSON, redJSON
 }
 
 // ComposeOne composes ws; true when a new snapshot was published.
@@ -231,7 +325,7 @@ func (c *Composer) ComposeOne(ws string) bool {
 	if w.cur != nil && len(changed) == 0 {
 		return false
 	}
-	u := &Unified{Workspace: ws, ComposedAt: timefmt.Format(now), Domains: map[string]DomainRef{}, states: states}
+	u := &Unified{Workspace: ws, ComposedAt: timefmt.Format(now), Domains: map[string]DomainRef{}, states: states, wsGen: w.gen}
 	if w.cur != nil {
 		u.Seq = w.cur.Seq
 	}
@@ -245,7 +339,12 @@ func (c *Composer) ComposeOne(ws string) bool {
 	}
 	for _, d := range changed {
 		w.n++
-		ev := Event{N: w.n, Domain: d, Version: states[d].Version, At: now}
+		st, avail := states[d]
+		fullJSON, redJSON := marshalDomainEventPayload(d, u.Seq, u.Domains[d], st, avail, now)
+		ev := Event{
+			N: w.n, Domain: d, Version: st.Version, Available: avail, Seq: u.Seq,
+			WorkspaceGen: w.gen, ValidUntil: st.ValidUntil, FullData: fullJSON, RedactedData: redJSON, At: now,
+		}
 		if w.first == 0 {
 			w.first = ev.N
 		}
@@ -265,7 +364,7 @@ func (c *Composer) ComposeOne(ws string) bool {
 			}
 		}
 	}
-	u.EventID = c.FormatID(w.n)
+	u.EventID = c.FormatWorkspaceID(ws, w.gen, w.n)
 	w.cur = u
 	c.stats.composed.Add(1)
 	return true
@@ -281,18 +380,37 @@ func (c *Composer) Get(ws string) (*Unified, bool) {
 	return nil, false
 }
 
+// SnapshotAndSeq atomically returns the latest unified snapshot, workspace
+// generation, and event sequence number.
+func (c *Composer) SnapshotAndSeq(ws string) (*Unified, uint64, uint64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	w := c.ws[ws]
+	if w == nil || c.closed {
+		return nil, 0, 0, false
+	}
+	return w.cur, w.gen, w.n, true
+}
+
 // Subscribe registers a subscriber with a queue of size buf and returns it
 // with the last event number at subscription.
 func (c *Composer) Subscribe(ws string, buf int) (*Subscriber, uint64, error) {
+	s, _, _, n, err := c.SubscribeWithSnapshot(ws, buf)
+	return s, n, err
+}
+
+// SubscribeWithSnapshot atomically registers a subscriber and captures the
+// consistent snapshot, workspace generation, and event sequence at subscription.
+func (c *Composer) SubscribeWithSnapshot(ws string, buf int) (*Subscriber, *Unified, uint64, uint64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	w := c.ws[ws]
 	if c.closed || w == nil {
-		return nil, 0, fmt.Errorf("workspace not composed")
+		return nil, nil, 0, 0, fmt.Errorf("workspace not composed")
 	}
 	s := &Subscriber{ws: ws, C: make(chan Event, buf), done: make(chan struct{})}
 	w.subs[s] = struct{}{}
-	return s, w.n, nil
+	return s, w.cur, w.gen, w.n, nil
 }
 
 // Unsubscribe removes a subscriber.

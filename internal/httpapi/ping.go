@@ -1,16 +1,16 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
-	"time"
-
-	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 	"net/http"
 	"net/netip"
 	"strconv"
+	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/auth"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
 )
 
@@ -19,6 +19,9 @@ import (
 type PingView interface {
 	Get(ws string) (*ping.View, bool)
 	Config(ws string) (ping.Config, bool)
+	ConfigGen(ws string) (int64, bool)
+	RedactKey(ws string) []byte
+	TargetClaims() map[string]map[string]bool
 }
 
 func pingRoutes(s *Server) []Route {
@@ -77,8 +80,9 @@ func (s *Server) pingTarget(w http.ResponseWriter, r *http.Request, rc *requestC
 }
 
 // customPolicy is the address policy of a write: the Workspace's
-// configured and currently probed targets are taken.
-func (s *Server) customPolicy(rc *requestContext) (ping.PolicyFunc, error) {
+// configured and currently probed targets are taken, plus other
+// Workspaces' B0 device holders when available.
+func (s *Server) customPolicy(ctx context.Context, rc *requestContext) (ping.PolicyFunc, error) {
 	if s.deps.Ping == nil || s.deps.Custom == nil {
 		return nil, apperr.New(apperr.CodeUnavailable, "custom ping is not enabled")
 	}
@@ -102,7 +106,28 @@ func (s *Server) customPolicy(rc *requestContext) (ping.PolicyFunc, error) {
 			}
 		}
 	}
-	return p.Check, nil
+	baseCheck := p.Check
+	return func(a netip.Addr) (string, string) {
+		if code, src := baseCheck(a); code != ping.PolicyOK {
+			return code, src
+		}
+		if s.deps.History != nil && s.deps.History.Attributor != nil {
+			now := s.now().UTC()
+			if b, err := s.deps.History.Attributor.Resolve(ctx, rc.ws, nil, []string{a.String()}, now.Add(-time.Minute), now); err == nil {
+				if !b.Active {
+					return ping.PolicyReserved, "workspace_inactive"
+				}
+				if holders, ok := b.HoldersOf(a.String()); ok {
+					for _, h := range holders {
+						if h != rc.ws {
+							return ping.PolicyDuplicate, "held_by_other_workspace"
+						}
+					}
+				}
+			}
+		}
+		return ping.PolicyOK, ""
+	}, nil
 }
 
 func (s *Server) customWriteError(r *http.Request, rc *requestContext, err error) error {
@@ -113,7 +138,7 @@ func (s *Server) customWriteError(r *http.Request, rc *requestContext, err error
 }
 
 func (s *Server) customCreate(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
-	check, err := s.customPolicy(rc)
+	check, err := s.customPolicy(r.Context(), rc)
 	if err != nil {
 		return err
 	}
@@ -135,7 +160,7 @@ type customUpdateRequest struct {
 }
 
 func (s *Server) customUpdate(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
-	check, err := s.customPolicy(rc)
+	check, err := s.customPolicy(r.Context(), rc)
 	if err != nil {
 		return err
 	}
@@ -200,10 +225,10 @@ func (s *Server) customHistory(w http.ResponseWriter, r *http.Request, rc *reque
 	return nil
 }
 
-// readHistory validates the request and reads the history of the
-// published targets (server-built templates only; no PromQL accepted).
-// For readers without identity values the body is redacted with the
-// view's tokens.
+// readHistory validates the request, reads attributed history (including
+// deleted/historical custom or device keys), and re-validates session,
+// permissions, workspace activity, and attribution/config generation before
+// sending either JSON or CSV.
 func (s *Server) readHistory(r *http.Request, rc *requestContext) (ping.HistoryResult, error) {
 	q := r.URL.Query()
 	for key := range q {
@@ -213,35 +238,104 @@ func (s *Server) readHistory(r *http.Request, rc *requestContext) (ping.HistoryR
 			return ping.HistoryResult{}, apperr.New(apperr.CodeBadRequest, "unknown query parameter "+key)
 		}
 	}
-	if s.deps.History == nil {
+	if s.deps.History == nil || s.deps.Ping == nil {
 		return ping.HistoryResult{}, apperr.New(apperr.CodeUnavailable, "ping history is not enabled")
 	}
-	v, err := s.pingPublished(rc)
-	if err != nil {
-		return ping.HistoryResult{}, err
-	}
-	identity := rc.principal.Can(auth.ActionIdentityValuesRead, rc.ws)
 	req, err := ping.ParseHistory(q["target"], q.Get("range"), q.Get("start"), q.Get("end"), s.now())
 	if err != nil {
 		return ping.HistoryResult{}, err
 	}
+	identity := rc.principal.Can(auth.ActionIdentityValuesRead, rc.ws)
+	v, vOK := s.deps.Ping.Get(rc.ws)
+	cfg, cfgOK := s.deps.Ping.Config(rc.ws)
+	preGen, preGenOK := s.deps.Ping.ConfigGen(rc.ws)
+	liveKeys := map[string]bool{}
+	preAttrib := map[string]string{}
+
 	for i, k := range req.Keys {
-		real, ok := v.ResolveKey(k, identity)
-		if !ok {
-			return ping.HistoryResult{}, apperr.New(apperr.CodeNotFound, "ping target not found")
+		if vOK {
+			if real, ok := v.ResolveKey(k, identity); ok {
+				req.Keys[i] = real
+				liveKeys[real] = true
+				preAttrib[real] = v.AttributionDigest(real)
+				continue
+			}
 		}
-		req.Keys[i] = real
+		histOK, herr := s.deps.History.HasHistoricalTarget(r.Context(), rc.ws, k, req.Start, req.End)
+		if herr != nil {
+			return ping.HistoryResult{}, herr
+		}
+		if histOK {
+			continue
+		}
+		if !vOK && !cfgOK {
+			return ping.HistoryResult{}, apperr.New(apperr.CodeUnavailable, "ping view not yet available")
+		}
+		return ping.HistoryResult{}, apperr.New(apperr.CodeNotFound, "ping target not found")
 	}
-	cfg, _ := s.deps.Ping.Config(rc.ws)
+	if !vOK && !cfgOK {
+		return ping.HistoryResult{}, apperr.New(apperr.CodeUnavailable, "ping view not yet available")
+	}
+
 	res, err := s.deps.History.Read(r.Context(), rc.ws, v, req, func(job string) time.Duration { return infra.JobInterval(job, cfg.Intervals) })
-	if err != nil || identity {
+	if s.deps.HistoryAfterReadHook != nil {
+		s.deps.HistoryAfterReadHook()
+	}
+	if err != nil {
 		return res, err
+	}
+
+	// Post-query revalidation BEFORE emitting JSON or CSV: session, role,
+	// workspace activity, config generation, and target attribution.
+	if s.deps.Auth != nil {
+		ok, aerr := s.deps.Auth.StillAuthorized(r.Context(), rc.principal)
+		if aerr != nil {
+			return ping.HistoryResult{}, apperr.New(apperr.CodeUnavailable, "auth check failed")
+		}
+		if !ok {
+			s.deny(r, rc, Route{Method: r.Method, Path: r.Pattern, Action: auth.ActionMetricsRead}, "rights or session ended during history read")
+			return ping.HistoryResult{}, apperr.New(apperr.CodeForbidden, "authorization changed during request")
+		}
+	}
+	if s.deps.Workspaces != nil {
+		ws, werr := s.deps.Workspaces.Get(r.Context(), rc.ws)
+		if werr != nil {
+			return ping.HistoryResult{}, werr
+		}
+		if ws.Status != "active" {
+			return ping.HistoryResult{}, apperr.New(apperr.CodeConflict, "workspace is inactive")
+		}
+	}
+	if preGenOK {
+		curGen, curOK := s.deps.Ping.ConfigGen(rc.ws)
+		if !curOK || curGen != preGen {
+			return ping.HistoryResult{}, apperr.New(apperr.CodeConflict, "configuration changed during history read")
+		}
+	}
+	if vOK {
+		if v2, ok2 := s.deps.Ping.Get(rc.ws); !ok2 || v2.ConfigGeneration != preGen {
+			return ping.HistoryResult{}, apperr.New(apperr.CodeConflict, "configuration changed during history read")
+		} else {
+			for k := range liveKeys {
+				if t2, ok := v2.Target(k); !ok || t2.Scope != "ok" || v2.AttributionDigest(k) != preAttrib[k] {
+					return ping.HistoryResult{}, apperr.New(apperr.CodeConflict, "target attribution changed during history read")
+				}
+			}
+		}
+	}
+
+	if identity {
+		return res, nil
+	}
+	redactKey := s.deps.Ping.RedactKey(rc.ws)
+	if vOK && len(v.RedactKey()) > 0 {
+		redactKey = v.RedactKey()
 	}
 	body, err := json.Marshal(res)
 	if err != nil {
 		return res, err
 	}
-	if body, err = infra.Redact(body, v.RedactKey()); err != nil {
+	if body, err = infra.Redact(body, redactKey); err != nil {
 		return res, err
 	}
 	var red ping.HistoryResult

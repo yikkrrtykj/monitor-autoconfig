@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/csv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,13 +15,17 @@ import (
 )
 
 // rangeFake serves raw reads from in-memory series by exact label match
-// (job, address label, custom_id) and records range queries.
+// (job, address label, custom_id) and records queries.
 type rangeFake struct {
+	mu     sync.Mutex
 	series []infra.Series
 	ranges []string
 }
 
 func (f *rangeFake) QueryRawSamples(_ context.Context, q string, at time.Time) ([]prom.RawSeries, error) {
+	f.mu.Lock()
+	f.ranges = append(f.ranges, q)
+	f.mu.Unlock()
 	var out []prom.RawSeries
 	for _, s := range f.series {
 		ok := true
@@ -163,7 +168,38 @@ func TestHistoryRawStatsAndGenerationSplit(t *testing.T) {
 
 func TestHistoryAggregateWeightedAndNoPercentiles(t *testing.T) {
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	f := &rangeFake{}
+	labelsUp := map[string]string{"__name__": "up", "job": "infra-core-ping", "target_ip": "10.0.0.1", "instance": "10.0.0.1"}
+	labelsSucc := map[string]string{"__name__": "probe_success", "job": "infra-core-ping", "target_ip": "10.0.0.1", "instance": "10.0.0.1"}
+	labelsRTT := map[string]string{"__name__": "probe_icmp_duration_seconds", "job": "infra-core-ping", "target_ip": "10.0.0.1", "instance": "10.0.0.1", "phase": "rtt"}
+	var upPts, succPts, rttPts []infra.Sample
+	start24 := now.Add(-24 * time.Hour)
+	for bi := 0; bi < HistoryBuckets; bi++ {
+		bStart := start24.Add(time.Duration(bi) * 6 * time.Minute)
+		for si := 0; si < 11; si++ {
+			at := bStart.Add(time.Duration(si+1) * 30 * time.Second)
+			switch {
+			case si < 6:
+				upPts = append(upPts, infra.Sample{At: at, V: 1})
+				succPts = append(succPts, infra.Sample{At: at, V: 1})
+				rttPts = append(rttPts, infra.Sample{At: at, V: 0.001})
+			case si < 9:
+				upPts = append(upPts, infra.Sample{At: at, V: 1})
+				succPts = append(succPts, infra.Sample{At: at, V: 1})
+				rttPts = append(rttPts, infra.Sample{At: at, V: 0.004})
+			case si == 9:
+				upPts = append(upPts, infra.Sample{At: at, V: 1})
+				succPts = append(succPts, infra.Sample{At: at, V: 0})
+			default:
+				upPts = append(upPts, infra.Sample{At: at, V: 0})
+				succPts = append(succPts, infra.Sample{At: at, V: 0})
+			}
+		}
+	}
+	f := &rangeFake{series: []infra.Series{
+		{Labels: labelsUp, Samples: upPts},
+		{Labels: labelsSucc, Samples: succPts},
+		{Labels: labelsRTT, Samples: rttPts},
+	}}
 	h := NewHistorian(f, nil)
 	tgt := Result{Target: Target{Key: "infra-core-ping|10.0.0.1", Job: "infra-core-ping", Address: "10.0.0.1", Scope: "ok"}}
 	req, _ := ParseHistory([]string{tgt.Key}, "24h", "", "", now)
@@ -176,7 +212,7 @@ func TestHistoryAggregateWeightedAndNoPercentiles(t *testing.T) {
 		t.Fatalf("buckets: %s %d step %d", seg.Mode, len(seg.Buckets), seg.StepSecond)
 	}
 	st := seg.Stats
-	if st.PercentileSource != "unavailable" || st.RTTP95Ms != nil || st.RTTP50Ms != nil {
+	if st.PercentileSource != "unavailable" || st.RTTP50Ms != nil || st.RTTP95Ms != nil || st.RTTP99Ms != nil {
 		t.Fatalf("percentiles must be unavailable for aggregates: %+v", st)
 	}
 	if st.Probes != 2400 || st.Failures != 240 || st.ScrapeFailures != 240 || *st.RTTAvgMs != 2 || *st.RTTMinMs != 1 || *st.RTTMaxMs != 4 {

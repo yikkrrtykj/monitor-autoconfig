@@ -209,8 +209,8 @@ func TestRuntimeFenceClaimsAndErrors(t *testing.T) {
 	gen := v.ConfigGeneration
 	c1b, _ := Validate("w1", WorkspaceFile{Targets: []TargetFile{{Job: "infra-core-ping", Address: "10.0.0.1", Name: "renamed"}}})
 	rt.Apply([]Config{c1b})
-	if v, _ := rt.Get("w1"); v.ConfigGeneration != gen {
-		t.Fatal("apply must not fabricate a view")
+	if _, ok := rt.Get("w1"); ok {
+		t.Fatal("apply must immediately reject stale generation view")
 	}
 	rt.Refresh(context.Background(), "w1")
 	if v, _ := rt.Get("w1"); v.ConfigGeneration == gen || v.Targets[0].Name != "renamed" {

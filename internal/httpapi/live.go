@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,6 +20,8 @@ import (
 type SSEOptions struct {
 	MaxConnections   int
 	MaxPerPrincipal  int
+	MaxPerWorkspace  int
+	MaxEventBytes    int
 	Heartbeat        time.Duration
 	Revalidate       time.Duration
 	QueueSize        int
@@ -33,6 +36,12 @@ func (o SSEOptions) withDefaults() SSEOptions {
 	}
 	if o.MaxPerPrincipal <= 0 {
 		o.MaxPerPrincipal = 8
+	}
+	if o.MaxPerWorkspace <= 0 {
+		o.MaxPerWorkspace = 64
+	}
+	if o.MaxEventBytes <= 0 {
+		o.MaxEventBytes = 2 << 20
 	}
 	if o.Heartbeat <= 0 {
 		o.Heartbeat = 15 * time.Second
@@ -52,38 +61,46 @@ func (o SSEOptions) withDefaults() SSEOptions {
 	return o
 }
 
-// sseLimiter counts open streams in total and per principal.
+// sseLimiter counts open streams globally, per principal, and per workspace.
 type sseLimiter struct {
 	mu    sync.Mutex
 	total int
 	per   map[string]int
+	perWS map[string]int
 	// Counters for System Health.
-	opened, rejected, revoked, resyncs, slowClosed atomic.Int64
-	lastDeliveryNs, maxDeliveryNs                  atomic.Int64
+	opened, rejected, revoked, resyncs, slowClosed, oversized atomic.Int64
+	lastDeliveryNs, maxDeliveryNs                             atomic.Int64
 }
 
-func (l *sseLimiter) acquire(principal string, o SSEOptions) bool {
+func (l *sseLimiter) acquire(principal, ws string, o SSEOptions) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.per == nil {
 		l.per = map[string]int{}
 	}
-	if l.total >= o.MaxConnections || l.per[principal] >= o.MaxPerPrincipal {
+	if l.perWS == nil {
+		l.perWS = map[string]int{}
+	}
+	if l.total >= o.MaxConnections || l.per[principal] >= o.MaxPerPrincipal || l.perWS[ws] >= o.MaxPerWorkspace {
 		l.rejected.Add(1)
 		return false
 	}
 	l.total++
 	l.per[principal]++
+	l.perWS[ws]++
 	l.opened.Add(1)
 	return true
 }
 
-func (l *sseLimiter) release(principal string) {
+func (l *sseLimiter) release(principal, ws string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.total--
 	if l.per[principal]--; l.per[principal] <= 0 {
 		delete(l.per, principal)
+	}
+	if l.perWS[ws]--; l.perWS[ws] <= 0 {
+		delete(l.perWS, ws)
 	}
 }
 
@@ -100,16 +117,19 @@ func (l *sseLimiter) delivered(d time.Duration) {
 
 // SSEStats are the stream counters (System Health).
 type SSEStats struct {
-	Open            int      `json:"open"`
-	Opened          int64    `json:"opened"`
-	Rejected        int64    `json:"rejected"`
-	Revoked         int64    `json:"revoked"`
-	Resyncs         int64    `json:"resyncs"`
-	SlowClosed      int64    `json:"slow_closed"`
-	LastDeliveryMs  *float64 `json:"last_delivery_ms"`
-	MaxDeliveryMs   *float64 `json:"max_delivery_ms"`
-	MaxConnections  int      `json:"max_connections"`
-	MaxPerPrincipal int      `json:"max_per_principal"`
+	Open             int      `json:"open"`
+	Opened           int64    `json:"opened"`
+	Rejected         int64    `json:"rejected"`
+	Revoked          int64    `json:"revoked"`
+	Resyncs          int64    `json:"resyncs"`
+	SlowClosed       int64    `json:"slow_closed"`
+	OversizedResyncs int64    `json:"oversized_resyncs"`
+	LastDeliveryMs   *float64 `json:"last_delivery_ms"`
+	MaxDeliveryMs    *float64 `json:"max_delivery_ms"`
+	MaxConnections   int      `json:"max_connections"`
+	MaxPerPrincipal  int      `json:"max_per_principal"`
+	MaxPerWorkspace  int      `json:"max_per_workspace"`
+	MaxEventBytes    int      `json:"max_event_bytes"`
 }
 
 // SSEStats returns the stream counters.
@@ -118,8 +138,11 @@ func (s *Server) SSEStats() SSEStats {
 	s.sse.mu.Lock()
 	open := s.sse.total
 	s.sse.mu.Unlock()
-	st := SSEStats{Open: open, Opened: s.sse.opened.Load(), Rejected: s.sse.rejected.Load(), Revoked: s.sse.revoked.Load(),
-		Resyncs: s.sse.resyncs.Load(), SlowClosed: s.sse.slowClosed.Load(), MaxConnections: o.MaxConnections, MaxPerPrincipal: o.MaxPerPrincipal}
+	st := SSEStats{
+		Open: open, Opened: s.sse.opened.Load(), Rejected: s.sse.rejected.Load(), Revoked: s.sse.revoked.Load(),
+		Resyncs: s.sse.resyncs.Load(), SlowClosed: s.sse.slowClosed.Load(), OversizedResyncs: s.sse.oversized.Load(),
+		MaxConnections: o.MaxConnections, MaxPerPrincipal: o.MaxPerPrincipal, MaxPerWorkspace: o.MaxPerWorkspace, MaxEventBytes: o.MaxEventBytes,
+	}
 	if s.sse.opened.Load() > 0 && s.sse.maxDeliveryNs.Load() > 0 {
 		l, m := float64(s.sse.lastDeliveryNs.Load())/1e6, float64(s.sse.maxDeliveryNs.Load())/1e6
 		st.LastDeliveryMs, st.MaxDeliveryMs = &l, &m
@@ -195,13 +218,13 @@ func (s *Server) liveSnapshot(w http.ResponseWriter, r *http.Request, rc *reques
 // sseWriter writes events with a per-write deadline (a slow client is
 // closed, never allowed to hold the composer or a goroutine forever).
 type sseWriter struct {
-	w   io.Writer
-	rc  *http.ResponseController
-	max time.Duration
+	w        io.Writer
+	rc       *http.ResponseController
+	max      time.Duration
+	maxBytes int
 }
 
 func (sw sseWriter) send(id, event string, data any) error {
-	_ = sw.rc.SetWriteDeadline(time.Now().Add(sw.max))
 	var b []byte
 	if data != nil {
 		var err error
@@ -209,6 +232,18 @@ func (sw sseWriter) send(id, event string, data any) error {
 			return err
 		}
 	}
+	return sw.writeFrame(id, event, b)
+}
+
+func (sw sseWriter) sendPreencoded(id, event string, data []byte) (oversized bool, err error) {
+	if sw.maxBytes > 0 && len(data) > sw.maxBytes {
+		return true, nil
+	}
+	return false, sw.writeFrame(id, event, data)
+}
+
+func (sw sseWriter) writeFrame(id, event string, b []byte) error {
+	_ = sw.rc.SetWriteDeadline(time.Now().Add(sw.max))
 	msg := ""
 	if id != "" {
 		msg += "id: " + id + "\n"
@@ -233,12 +268,32 @@ func (sw sseWriter) comment(text string) error {
 	return sw.rc.Flush()
 }
 
+// recheckStream verifies session, role/permission validity, and active workspace
+// in short read transactions BEFORE any SSE write (never holding a DB txn open).
+func (s *Server) recheckStream(ctx context.Context, rc *requestContext) bool {
+	if !s.deps.Live.WorkspaceActive(rc.ws) {
+		return false
+	}
+	if s.deps.Auth != nil {
+		ok, err := s.deps.Auth.StillAuthorized(ctx, rc.principal)
+		if err != nil || !ok {
+			return false
+		}
+	}
+	if s.deps.Workspaces != nil {
+		ws, err := s.deps.Workspaces.Get(ctx, rc.ws)
+		if err != nil || ws.Status != "active" {
+			return false
+		}
+	}
+	return true
+}
+
 // liveStream streams the unified snapshot of a Workspace (SSE). Credentials
 // come only from the session cookie or Authorization header, never the
-// URL; the session and rights are revalidated every interval and a
-// revocation ends the stream. Event ids are "<epoch>-<n>", monotonic per
-// Workspace; Last-Event-ID replays the coalesced domain changes kept in
-// the bounded ring, otherwise a resync event and a full snapshot are sent.
+// URL; authentication and workspace activity are revalidated on intervals AND
+// immediately before every business frame without holding any DB transaction
+// during network writes. Event ids are "<epoch>-<wsDigest>-<wsGen>-<seq>".
 func (s *Server) liveStream(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
 	if s.deps.Live == nil {
 		return apperr.New(apperr.CodeUnavailable, "live events are not enabled")
@@ -247,55 +302,111 @@ func (s *Server) liveStream(w http.ResponseWriter, r *http.Request, rc *requestC
 		return apperr.New(apperr.CodeBadRequest, "the event stream takes no query parameters")
 	}
 	o := s.deps.SSE.withDefaults()
-	if !s.sse.acquire(rc.principal.ID, o) {
+	if !s.sse.acquire(rc.principal.ID, rc.ws, o) {
 		return apperr.New(apperr.CodeRateLimited, "too many event streams")
 	}
-	defer s.sse.release(rc.principal.ID)
-	sub, upTo, err := s.deps.Live.Subscribe(rc.ws, o.QueueSize)
+	defer s.sse.release(rc.principal.ID, rc.ws)
+	sub, initSnap, initGen, upTo, err := s.deps.Live.SubscribeWithSnapshot(rc.ws, o.QueueSize)
 	if err != nil {
 		return apperr.New(apperr.CodeUnavailable, "live events not yet available")
 	}
 	defer s.deps.Live.Unsubscribe(sub)
+
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
-	sw := sseWriter{w: w, rc: http.NewResponseController(w), max: o.WriteTimeout}
+	sw := sseWriter{w: w, rc: http.NewResponseController(w), max: o.WriteTimeout, maxBytes: o.MaxEventBytes}
 	ctx := r.Context()
 	if _, err := io.WriteString(w, fmt.Sprintf("retry: %d\n\n", o.RetryMillis)); err != nil {
 		return nil
 	}
-	lastSent := upTo
-	sendDomain := func(n uint64, domain string, at time.Time) error {
-		if !rc.principal.Can(domainAction[domain], rc.ws) {
-			return nil
-		}
-		u, ok := s.deps.Live.Get(rc.ws)
-		if !ok {
-			return nil
-		}
-		body := s.render(u, rc, domain)
-		err := sw.send(s.deps.Live.FormatID(n), "domain", map[string]any{"domain": domain, "seq": u.Seq, "state": body.Domains[domain]})
-		if err == nil && !at.IsZero() {
-			s.sse.delivered(time.Since(at))
-		}
-		return err
+	if !s.recheckStream(ctx, rc) {
+		s.sse.revoked.Add(1)
+		_ = sw.send("", "revoked", map[string]string{"reason": "session_or_rights_changed"})
+		return nil
 	}
-	snapshot := func(event string) error {
-		u, ok := s.deps.Live.Get(rc.ws)
-		if !ok {
+
+	identity := rc.principal.Can(auth.ActionIdentityValuesRead, rc.ws)
+	lastSent := upTo
+
+	sendOversizedResync := func() error {
+		s.sse.oversized.Add(1)
+		s.sse.resyncs.Add(1)
+		return sw.send("", "resync", map[string]string{"reason": "event_too_large"})
+	}
+
+	sendEvent := func(e live.Event, liveDelivery bool) error {
+		if !rc.principal.Can(domainAction[e.Domain], rc.ws) {
+			return nil
+		}
+		if !s.recheckStream(ctx, rc) {
+			s.sse.revoked.Add(1)
+			_ = sw.send("", "revoked", map[string]string{"reason": "session_or_rights_changed"})
+			return fmt.Errorf("revoked")
+		}
+		payload := e.RedactedData
+		if identity {
+			payload = e.FullData
+		}
+		// If pre-encoded payload missed a real-time expiration transition or is empty,
+		// re-render the single domain cleanly before checking size.
+		if len(payload) == 0 || (e.Available && !e.ValidUntil.IsZero() && !s.now().Before(e.ValidUntil)) {
+			if u, _, _, ok := s.deps.Live.SnapshotAndSeq(rc.ws); ok {
+				body := s.render(u, rc, e.Domain)
+				payload, _ = json.Marshal(map[string]any{"domain": e.Domain, "seq": u.Seq, "state": body.Domains[e.Domain]})
+			} else {
+				payload, _ = json.Marshal(map[string]any{"domain": e.Domain, "seq": e.Seq, "state": liveDomain{DomainRef: live.DomainRef{Available: false}}})
+			}
+		}
+		id := s.deps.Live.FormatWorkspaceID(rc.ws, e.WorkspaceGen, e.N)
+		oversized, err := sw.sendPreencoded(id, "domain", payload)
+		if err != nil {
+			return err
+		}
+		if oversized {
+			return sendOversizedResync()
+		}
+		if liveDelivery && !e.At.IsZero() {
+			s.sse.delivered(time.Since(e.At))
+		}
+		return nil
+	}
+
+	sendSnapshot := func(event string, u *live.Unified) error {
+		if !s.recheckStream(ctx, rc) {
+			s.sse.revoked.Add(1)
+			_ = sw.send("", "revoked", map[string]string{"reason": "session_or_rights_changed"})
+			return fmt.Errorf("revoked")
+		}
+		if u == nil {
 			return sw.send("", event, map[string]any{"available": false})
 		}
-		return sw.send(u.EventID, event, s.render(u, rc, ""))
+		b, merr := json.Marshal(s.render(u, rc, ""))
+		if merr != nil {
+			return merr
+		}
+		oversized, err := sw.sendPreencoded(u.EventID, event, b)
+		if err != nil {
+			return err
+		}
+		if oversized {
+			return sendOversizedResync()
+		}
+		return nil
 	}
+
 	replayed := false
 	if lei := r.Header.Get("Last-Event-ID"); lei != "" {
-		if n, ok := s.deps.Live.ParseID(lei); ok {
+		if n, ok := s.deps.Live.ParseWorkspaceID(rc.ws, lei); ok {
 			if evs, ok := s.deps.Live.Replay(rc.ws, n, upTo); ok {
 				replayed = true
 				for _, e := range evs {
-					if err := sendDomain(e.N, e.Domain, time.Time{}); err != nil {
+					if e.WorkspaceGen == 0 {
+						e.WorkspaceGen = initGen
+					}
+					if err := sendEvent(e, false); err != nil {
 						return nil
 					}
 				}
@@ -309,10 +420,11 @@ func (s *Server) liveStream(w http.ResponseWriter, r *http.Request, rc *requestC
 		}
 	}
 	if !replayed {
-		if err := snapshot("snapshot"); err != nil {
+		if err := sendSnapshot("snapshot", initSnap); err != nil {
 			return nil
 		}
 	}
+
 	hb := time.NewTicker(o.Heartbeat)
 	defer hb.Stop()
 	rv := time.NewTicker(o.Revalidate)
@@ -325,25 +437,28 @@ func (s *Server) liveStream(w http.ResponseWriter, r *http.Request, rc *requestC
 	}
 	for {
 		if sub.Overflowed() {
-			// The queue overflowed: the client is too slow for the change
-			// rate. Resync it from the current snapshot.
 			s.sse.resyncs.Add(1)
 			for len(sub.C) > 0 {
 				<-sub.C
+			}
+			if !s.recheckStream(ctx, rc) {
+				s.sse.revoked.Add(1)
+				_ = sw.send("", "revoked", map[string]string{"reason": "session_or_rights_changed"})
+				return nil
 			}
 			if err := sw.send("", "resync", map[string]string{"reason": "queue_overflow"}); err != nil {
 				s.sse.slowClosed.Add(1)
 				return nil
 			}
-			if err := snapshot("snapshot"); err != nil {
+			u, _, upToNow, ok := s.deps.Live.SnapshotAndSeq(rc.ws)
+			if !ok {
+				u = nil
+			}
+			if err := sendSnapshot("snapshot", u); err != nil {
 				s.sse.slowClosed.Add(1)
 				return nil
 			}
-			if u, ok := s.deps.Live.Get(rc.ws); ok {
-				if n, ok := s.deps.Live.ParseID(u.EventID); ok {
-					lastSent = n
-				}
-			}
+			lastSent = upToNow
 		}
 		select {
 		case <-ctx.Done():
@@ -357,7 +472,7 @@ func (s *Server) liveStream(w http.ResponseWriter, r *http.Request, rc *requestC
 			if e.N <= lastSent {
 				continue
 			}
-			if err := sendDomain(e.N, e.Domain, e.At); err != nil {
+			if err := sendEvent(e, true); err != nil {
 				s.sse.slowClosed.Add(1)
 				return nil
 			}
@@ -367,11 +482,7 @@ func (s *Server) liveStream(w http.ResponseWriter, r *http.Request, rc *requestC
 				return nil
 			}
 		case <-rv.C:
-			ok, err := s.deps.Auth.StillAuthorized(ctx, rc.principal)
-			if err == nil && ok {
-				_, err = s.deps.Workspaces.Get(ctx, rc.ws)
-			}
-			if err != nil || !ok {
+			if !s.recheckStream(ctx, rc) {
 				s.sse.revoked.Add(1)
 				_ = sw.send("", "revoked", map[string]string{"reason": "session_or_rights_changed"})
 				return nil

@@ -19,8 +19,9 @@ import (
 )
 
 type sseDomains struct {
-	mu sync.Mutex
-	v  map[string]int64
+	mu  sync.Mutex
+	v   map[string]int64
+	pad int
 }
 
 func (f *sseDomains) bump(d string) {
@@ -40,8 +41,15 @@ func (f *sseDomains) sources() map[string]live.Source {
 			if !ok {
 				return live.State{}, false
 			}
-			full, _ := json.Marshal(map[string]any{"domain": d, "v": v, "address": "192.0.2.7"})
-			red, _ := json.Marshal(map[string]any{"domain": d, "v": v, "address": "ip-token"})
+			fullMap := map[string]any{"domain": d, "v": v, "address": "192.0.2.7"}
+			redMap := map[string]any{"domain": d, "v": v, "address": "ip-token"}
+			if d == live.DomainPing && f.pad > 0 {
+				p := strings.Repeat("a", f.pad)
+				fullMap["pad"] = p
+				redMap["pad"] = p
+			}
+			full, _ := json.Marshal(fullMap)
+			red, _ := json.Marshal(redMap)
 			return live.State{Version: v, ConfigGeneration: 1, ComputedAt: "2026-12-06T00:00:00Z", ValidUntil: time.Now().Add(time.Hour), Full: full, Redacted: red}, true
 		}
 	}
@@ -179,7 +187,7 @@ func TestB3LiveSnapshotAndSSE(t *testing.T) {
 	f.bump(live.DomainPing)
 	comp.ComposeOne("demo")
 	ev := next(t, ch, "domain")
-	if n1, _ := comp.ParseID(snap.id); !strings.Contains(ev.data, `"domain":"ping"`) || func() bool { n2, _ := comp.ParseID(ev.id); return n2 <= n1 }() {
+	if n1, _ := comp.ParseWorkspaceID("demo", snap.id); !strings.Contains(ev.data, `"domain":"ping"`) || func() bool { n2, _ := comp.ParseWorkspaceID("demo", ev.id); return n2 <= n1 }() {
 		t.Fatalf("event %+v after %s", ev, snap.id)
 	}
 	done()
@@ -233,8 +241,6 @@ func TestB3LiveSnapshotAndSSE(t *testing.T) {
 	d2()
 	// Slow client: queue of 2 overflows -> resync + snapshot, never a
 	// blocked composer.
-	// The composer only enqueues, so a burst outpaces any writer (a
-	// burst of 10 was not always enough under the race detector).
 	for i := 0; i < 500; i++ {
 		f.bump(live.DomainPing)
 		comp.ComposeOne("demo")
@@ -254,5 +260,127 @@ func TestB3LiveSnapshotAndSSE(t *testing.T) {
 	st := api.SSEStats()
 	if st.Rejected < 1 || st.Revoked < 1 || st.Resyncs < 2 || st.Opened < 6 || st.MaxDeliveryMs == nil {
 		t.Fatalf("sse stats %+v", st)
+	}
+}
+
+func TestB3R05SSERevocationIsolationLimitsAndSize(t *testing.T) {
+	e := setup(t)
+	f := &sseDomains{v: map[string]int64{live.DomainPing: 1, live.DomainPlayers: 1}}
+	comp := live.NewComposer(f.sources(), nil)
+	comp.SetWorkspaces([]string{"demo", "other"})
+	comp.ComposeOne("demo")
+	comp.ComposeOne("other")
+
+	api := httpapi.New(httpapi.Deps{
+		Store: e.store, Auth: e.auth, Workspaces: workspace.New(e.store), Inventory: e.inv, Snapshots: e.hub,
+		Live: comp,
+		SSE: httpapi.SSEOptions{
+			MaxPerPrincipal: 5, MaxPerWorkspace: 2, MaxEventBytes: 4096,
+			Revalidate: time.Hour, Heartbeat: time.Hour, QueueSize: 8,
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Ready:  func(context.Context) map[string]string { return map[string]string{"storage": "ok"} },
+	})
+	srv := httptest.NewServer(api.Handler())
+	defer srv.Close()
+	defer comp.Close()
+	e2 := *e
+	e2.server = srv
+	root, oper, viewer, stranger := e2.login("root"), e2.login("oper"), e2.login("viewer"), e2.login("stranger")
+
+	// 1. Cross-workspace EventID and re-activated workspace EventID must resync, never replay.
+	demoU, _ := comp.Get("demo")
+	_, otherCh, otherDone := stream(t, srv.URL+"/api/v2/workspaces/other/stream", stranger, "Last-Event-ID", demoU.EventID)
+	next(t, otherCh, "resync")
+	next(t, otherCh, "snapshot")
+	otherDone()
+
+	comp.SetWorkspaces([]string{"other"})
+	comp.SetWorkspaces([]string{"demo", "other"})
+	comp.ComposeOne("demo")
+	_, demoCh, demoDone := stream(t, srv.URL+"/api/v2/workspaces/demo/stream", viewer, "Last-Event-ID", demoU.EventID)
+	next(t, demoCh, "resync")
+	next(t, demoCh, "snapshot")
+	demoDone()
+
+	// 2. Domain disappearance emits explicit available=false domain event.
+	_, ch, done := stream(t, srv.URL+"/api/v2/workspaces/demo/stream", oper)
+	next(t, ch, "snapshot")
+	f.mu.Lock()
+	delete(f.v, live.DomainPlayers)
+	f.mu.Unlock()
+	comp.ComposeOne("demo")
+	dis := next(t, ch, "domain")
+	if !strings.Contains(dis.data, `"domain":"players"`) || !strings.Contains(dis.data, `"available":false`) {
+		t.Fatalf("expected players disappearance event, got %s", dis.data)
+	}
+
+	// 3. Per-send revocation with Revalidate=1h: revoking oper's role stops the very next frame immediately.
+	var uid string
+	if err := e.store.Reader().QueryRow(`SELECT id FROM principals WHERE username='oper'`).Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.auth.Revoke(ctx, "test", uid, "operator", "demo"); err != nil {
+		t.Fatal(err)
+	}
+	f.bump(live.DomainPing)
+	comp.ComposeOne("demo")
+	revTimer := time.NewTimer(5 * time.Second)
+	defer revTimer.Stop()
+	for revDone := false; !revDone; {
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				t.Fatal("stream closed waiting for revoked")
+			}
+			if ev.event == "domain" {
+				t.Fatalf("delivered domain event after role revocation: %s", ev.data)
+			}
+			if ev.event == "revoked" {
+				done()
+				revDone = true
+			}
+		case <-revTimer.C:
+			t.Fatal("timeout waiting for revoked after role revocation")
+		}
+	}
+
+	// 4. MaxPerWorkspace=2 blocks a 3rd distinct principal on "demo".
+	_, vc1, vd1 := stream(t, srv.URL+"/api/v2/workspaces/demo/stream", root)
+	next(t, vc1, "snapshot")
+	_, vc2, vd2 := stream(t, srv.URL+"/api/v2/workspaces/demo/stream", viewer)
+	next(t, vc2, "snapshot")
+	// Use a second viewer session: MaxPerPrincipal=5 allows it, so total=3 hits MaxPerWorkspace=2.
+	viewer2 := e2.login("viewer")
+	if resp, _, vd3 := stream(t, srv.URL+"/api/v2/workspaces/demo/stream", viewer2); resp.StatusCode != 429 {
+		t.Fatalf("expected 429 on workspace SSE cap=2, got %d", resp.StatusCode)
+	} else {
+		vd3()
+	}
+	vd1()
+	vd2()
+
+	// 5. MaxEventBytes triggers clean resync (event_too_large) instead of sending oversized frames.
+	_, liveCh, liveDone := stream(t, srv.URL+"/api/v2/workspaces/demo/stream", viewer)
+	next(t, liveCh, "snapshot")
+	f.mu.Lock()
+	f.pad = 6000
+	f.v[live.DomainPing]++
+	f.mu.Unlock()
+	comp.ComposeOne("demo")
+	liveResEv := next(t, liveCh, "resync")
+	if !strings.Contains(liveResEv.data, "event_too_large") {
+		t.Fatalf("expected event_too_large resync on live domain event, got %s", liveResEv.data)
+	}
+	liveDone()
+
+	_, szCh, szDone := stream(t, srv.URL+"/api/v2/workspaces/demo/stream", viewer)
+	resEv := next(t, szCh, "resync")
+	if !strings.Contains(resEv.data, "event_too_large") {
+		t.Fatalf("expected event_too_large resync on snapshot, got %s", resEv.data)
+	}
+	szDone()
+	if api.SSEStats().OversizedResyncs < 2 {
+		t.Fatalf("expected OversizedResyncs >= 2, got %+v", api.SSEStats())
 	}
 }

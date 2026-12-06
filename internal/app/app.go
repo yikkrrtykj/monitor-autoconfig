@@ -57,7 +57,10 @@ type App struct {
 	TopologyLog *topology.Recorder
 	// Live composes the unified snapshot and feeds SSE (B3-7/8).
 	Live            *live.Composer
+	invCache        versionCache
+	infraCache      versionCache
 	health          healthState
+	healthWake      chan struct{}
 	collectionSched *sched.Scheduler
 	draining        atomic.Bool
 	mode            Mode
@@ -174,6 +177,12 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 	}
 	if a.Players != nil && a.Collection != nil {
 		a.Players.FDB = a.Collection
+		a.Players.ARP = a.Collection
+		a.Players.SeatPorts = a.Collection
+	}
+	if a.Topology != nil && a.Collection != nil {
+		a.Topology.ARP = a.Collection
+		a.Topology.FDB = a.Collection
 	}
 	var playersView httpapi.PlayersView
 	if a.Players != nil {
@@ -201,7 +210,9 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 		Logger: logger, AllowedOrigins: cfg.AllowedOrigins, AllowedHosts: cfg.AllowedHosts, SecureCookies: cfg.SecureCookies,
 		Ready: a.ready, Collection: collection, Infra: infraView, Ping: pingView, Custom: a.Custom, History: a.History,
 		Players: playersView, Topology: topoView, TopologyLog: topoLog,
-		Live: a.Live, SSE: httpapi.SSEOptions{MaxConnections: cfg.SSEMaxConnections, MaxPerPrincipal: cfg.SSEMaxPerPrincipal,
+		Live: a.Live, SSE: httpapi.SSEOptions{
+			MaxConnections: cfg.SSEMaxConnections, MaxPerPrincipal: cfg.SSEMaxPerPrincipal,
+			MaxPerWorkspace: cfg.SSEMaxPerWorkspace, MaxEventBytes: cfg.SSEMaxEventBytes,
 			Heartbeat: cfg.SSEHeartbeat.D(), Revalidate: cfg.SSERevalidateInterval.D()},
 	})
 	return a, nil

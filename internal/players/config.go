@@ -54,6 +54,8 @@ type File struct {
 	FDBIDs []int `json:"fdb_ids,omitempty"`
 	// FDBMaxAgeSeconds: older FDB observations are unknown (default 300).
 	FDBMaxAgeSeconds int `json:"fdb_max_age_seconds,omitempty"`
+	// ARPMaxAgeSeconds: older ARP observations are ignored (default 300).
+	ARPMaxAgeSeconds int `json:"arp_max_age_seconds,omitempty"`
 }
 
 // SeatPort is one seat's switch port.
@@ -66,16 +68,19 @@ type SeatPort struct {
 
 // Config is the validated configuration.
 type Config struct {
-	Enabled   bool
-	Layout    Layout
-	Order     []int
-	Rows      [][]int
-	Static    []Entry
-	Warnings  []string
-	MACs      map[netip.Addr]string
-	SeatPorts map[SeatKey]SeatPort
-	FDBIDs    map[int]bool
-	FDBMaxAge time.Duration
+	Enabled       bool
+	Layout        Layout
+	Order         []int
+	Rows          [][]int
+	Static        []Entry
+	Warnings      []string
+	WiredCIDRs    []netip.Prefix
+	WirelessCIDRs []netip.Prefix
+	MACs          map[netip.Addr]string
+	SeatPorts     map[SeatKey]SeatPort
+	FDBIDs        map[int]bool
+	FDBMaxAge     time.Duration
+	ARPMaxAge     time.Duration
 }
 
 // SeatKey identifies a seat.
@@ -83,7 +88,7 @@ type SeatKey struct{ Team, Seat int }
 
 // Parse validates a raw "players" section (nil / empty: disabled).
 func Parse(raw json.RawMessage) (Config, error) {
-	c := Config{FDBMaxAge: 5 * time.Minute}
+	c := Config{FDBMaxAge: 5 * time.Minute, ARPMaxAge: 5 * time.Minute}
 	if len(bytes.TrimSpace(raw)) == 0 || string(bytes.TrimSpace(raw)) == "null" {
 		return c, nil
 	}
@@ -122,6 +127,7 @@ func Parse(raw json.RawMessage) (Config, error) {
 	if err != nil {
 		return c, err
 	}
+	c.WiredCIDRs, c.WirelessCIDRs = wired, wireless
 	c.Static, c.Warnings = ParseStatic(f.Static, wired, wireless, f.StaticNetwork)
 	c.MACs = map[netip.Addr]string{}
 	for ip, mac := range f.MACs {
@@ -159,6 +165,12 @@ func Parse(raw json.RawMessage) (Config, error) {
 			return c, errors.New("players: fdb_max_age_seconds out of range [30, 3600]")
 		}
 		c.FDBMaxAge = time.Duration(f.FDBMaxAgeSeconds) * time.Second
+	}
+	if f.ARPMaxAgeSeconds != 0 {
+		if f.ARPMaxAgeSeconds < 30 || f.ARPMaxAgeSeconds > 3600 {
+			return c, errors.New("players: arp_max_age_seconds out of range [30, 3600]")
+		}
+		c.ARPMaxAge = time.Duration(f.ARPMaxAgeSeconds) * time.Second
 	}
 	return c, nil
 }

@@ -112,6 +112,37 @@ func TestClassifyFDBWindowsRolesAndStrength(t *testing.T) {
 	resumed.ObservedAt = testutil.Clock(12).Add(50 * time.Second)
 	expect(classify(pol, resumed)[0], inventory.FDBConfirmed, inventory.PortRoleEdge, "")
 
+	// Incomplete FDB walk cannot prove edge status or confirmed identity.
+	inc := resumed
+	inc.Incomplete = true
+	evInc := classify(pol, inc)[0]
+	if !evInc.Incomplete || evInc.Level != inventory.FDBSuspected || evInc.PortRole != inventory.PortRoleUnmapped {
+		t.Fatalf("incomplete FDB: %+v", evInc)
+	}
+
+	// Historical LAG membership: ended after observation at +10m, so at +10m30s it was still LAG!
+	exec(t, store, `UPDATE lag_members SET valid_to=? WHERE workspace_id='ws-a' AND device_id=? AND member_port_id=?`,
+		timefmt.Format(testutil.Clock(11)), dev, p2)
+	lagObs := claim(10102, p2, 1)
+	lagObs.ObservedAt = testutil.Clock(10).Add(30 * time.Second)
+	now = lagObs.ObservedAt.Add(time.Minute)
+	expect(classify(pol, lagObs)[0], inventory.FDBSuspected, inventory.PortRoleLAG, "port_not_edge")
+
+	// Observation in the future (> now + 1m) is unknown.
+	fut := resumed
+	fut.ObservedAt = now.Add(2 * time.Minute)
+	expect(classify(pol, fut)[0], inventory.FDBUnknown, "", "observation_in_future")
+
+	// Retroactive LastSuccess > ObservedAt cannot confirm an earlier gap when IdentityConfirmedAt > ObservedAt too.
+	exec(t, store, `UPDATE device_live_view SET last_success_at=?, identity_confirmed_at=? WHERE workspace_id='ws-a' AND device_id=?`,
+		timefmt.Format(testutil.Clock(40)), timefmt.Format(testutil.Clock(40)), dev)
+	retro := resumed
+	retro.ObservedAt = testutil.Clock(30)
+	now = retro.ObservedAt.Add(time.Minute)
+	if evR := classify(inventory.FDBEvidencePolicy{}, retro)[0]; evR.Level != inventory.FDBSuspected || evR.IdentityEvidence != "continuity_only" {
+		t.Fatalf("retroactive identity must stay continuity_only: %+v", evR)
+	}
+
 	exec(t, store, `UPDATE workspaces SET status='inactive' WHERE id='ws-a'`)
 	if active, _, err := repo.ClassifyFDB(ctx, "ws-a", "snmp", []inventory.FDBEvidenceClaim{claim(10101, p1, 1)}, pol, now); err != nil || active {
 		t.Fatalf("inactive Workspace classified: %v %v", active, err)

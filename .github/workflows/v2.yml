@@ -224,7 +224,7 @@ jobs:
           bin="$RUNNER_TEMP/monitor"
           printf '{"data_dir":"%s/data","listen":"127.0.0.1:18391"}\n' "$work" > "$work/config.json"
           "$bin" version | grep -Fx "$GITHUB_SHA"
-          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=13'
+          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=14'
           printf 'ci-only-password-%s\n' "$RANDOM$RANDOM" > "$work/pw"
           "$bin" user-create -config "$work/config.json" -username admin < "$work/pw" > /dev/null
           "$bin" user-grant -config "$work/config.json" -username admin -role admin
@@ -282,12 +282,12 @@ jobs:
           bin="$RUNNER_TEMP/monitor"
           work=$(mktemp -d)
           cat > "$work/monitor.json" <<'JSON'
-          {"workspaces":{"demo":{"targets":[{"job":"infra-core-ping","address":"192.0.2.50","name":"core"}],
+          {"workspaces":{"demo":{"targets":[{"job":"infra-core-ping","address":"192.0.2.1","name":"core"}],
            "players":{"enabled":true,"layout":"tournament-64-233","static":["1-1=10.10.1.11"]},
            "topology":{"enabled":true,"refresh_seconds":5}}}}
           JSON
           printf '{"data_dir":"%s/data","listen":"127.0.0.1:18392","monitor_enabled":true,"monitor_file":"%s/monitor.json","prometheus_url":"http://127.0.0.1:9"}\n' "$work" "$work" > "$work/config.json"
-          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=13'
+          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=14'
           printf 'ci-only-password-%s\n' "$RANDOM$RANDOM" > "$work/pw"
           "$bin" user-create -config "$work/config.json" -username admin < "$work/pw" > /dev/null
           "$bin" user-grant -config "$work/config.json" -username admin -role admin

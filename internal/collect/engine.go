@@ -26,6 +26,7 @@ import (
 const (
 	ClassInventory = "inventory" // identity, interfaces, LAG, components, neighbours
 	ClassFDB       = "fdb"       // forwarding table into the bounded cache
+	ClassARP       = "arp"       // IPv4 ARP table into the bounded cache
 )
 
 // Source names.
@@ -45,10 +46,12 @@ type Deps struct {
 	Active    WorkspaceChecker
 	Limits    snmp.Limits
 	// MaxFDBRows bounds one forwarding-table read; MaxNeighbors bounds
-	// LLDP/CDP rows per run.
+	// LLDP/CDP rows per run; MaxARPRows bounds one ARP table walk.
 	MaxFDBRows   int
 	MaxNeighbors int
+	MaxARPRows   int
 	FDB          *snmp.FDBCache
+	ARP          *snmp.ARPCache
 	Epochs       *snmp.EpochTracker
 	// SubmitTimeout bounds the intake write after the network work.
 	SubmitTimeout time.Duration
@@ -83,12 +86,13 @@ type Engine struct {
 	mu           sync.Mutex
 	active       map[string]Workspace // applied Workspaces
 	plan         PlanStatus
-	submitted    map[string]obsMemo  // ws|address -> last full observation
-	linkMemo     map[string]linkMemo // ws|device|local port -> last submitted neighbour
-	counters     map[string]int64    // fixed counter names
-	gaps         map[string]int64    // evidence gaps by fixed reason
-	verdicts     map[string]int64    // boot epoch verdicts
-	qualities    map[string]int64    // intake qualities submitted
+	submitted    map[string]obsMemo         // ws|address -> last full observation
+	linkMemo     map[string]linkMemo        // ws|device|local port -> last submitted neighbour
+	seatPorts    map[string]seatDevicePorts // ws|address -> discovered ifAlias seat ports
+	counters     map[string]int64           // fixed counter names
+	gaps         map[string]int64           // evidence gaps by fixed reason
+	verdicts     map[string]int64           // boot epoch verdicts
+	qualities    map[string]int64           // intake qualities submitted
 	dispositions map[string]int64
 	staleReasons map[string]int64 // refused refreshes by fixed reason
 }
@@ -135,13 +139,16 @@ func NewEngine(d Deps) *Engine {
 	if d.UnchangedRefresh <= 0 {
 		d.UnchangedRefresh = 15 * time.Minute
 	}
+	if d.ARP == nil {
+		d.ARP = snmp.NewARPCache(snmp.DefaultARPLimits(), 15*time.Minute)
+	}
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		panic(err) // crypto/rand failure is unrecoverable
 	}
 	return &Engine{d: d, credKey: key, active: map[string]Workspace{}, plan: PlanStatus{State: "none"}, submitted: map[string]obsMemo{},
-		linkMemo: map[string]linkMemo{}, counters: map[string]int64{}, gaps: map[string]int64{}, verdicts: map[string]int64{},
-		qualities: map[string]int64{}, dispositions: map[string]int64{}}
+		linkMemo: map[string]linkMemo{}, seatPorts: map[string]seatDevicePorts{}, counters: map[string]int64{}, gaps: map[string]int64{},
+		verdicts: map[string]int64{}, qualities: map[string]int64{}, dispositions: map[string]int64{}}
 }
 
 func (e *Engine) count(m map[string]int64, k string, n int64) {
@@ -204,6 +211,7 @@ func (e *Engine) Apply(ctx context.Context, plan Plan) error {
 	e.mu.Unlock()
 	for _, id := range dropWS {
 		e.d.FDB.ForgetWorkspace(id)
+		e.d.ARP.ForgetWorkspace(id)
 	}
 	return nil
 }
@@ -225,8 +233,10 @@ func (e *Engine) planFailed(err error) error {
 func (e *Engine) forgetTargetLocked(ws, address string) {
 	key := ws + "|" + address
 	delete(e.submitted, key)
+	delete(e.seatPorts, key)
 	e.d.Epochs.Forget(key)
 	e.d.FDB.Forget(ws, address)
+	e.d.ARP.Forget(ws, address)
 }
 
 // version fingerprints the parts of a target that change a task,
@@ -240,8 +250,8 @@ func (e *Engine) version(t Target, class string) string {
 	sort.Strings(caps)
 	mac := hmac.New(sha256.New, e.credKey)
 	fmt.Fprintf(mac, "%s\x00%s", t.Credential.Version, t.Credential.Community)
-	return fmt.Sprintf("%s|%d|%s|%s|%s|%s|%v|%s|%s", class, t.Port, t.Kind, t.Role, t.CredentialName, hex.EncodeToString(mac.Sum(nil)),
-		caps, t.InventoryPeriod, t.FDBPeriod)
+	return fmt.Sprintf("%s|%d|%s|%s|%s|%s|%v|%s|%s|%s", class, t.Port, t.Kind, t.Role, t.CredentialName, hex.EncodeToString(mac.Sum(nil)),
+		caps, t.InventoryPeriod, t.FDBPeriod, t.ARPPeriod)
 }
 
 func timeoutFor(period time.Duration) time.Duration { return min(period/2, 2*time.Minute) }
@@ -252,7 +262,7 @@ func (e *Engine) tasks(w Workspace) []sched.Task {
 		t := t
 		inv := map[string]bool{}
 		for c := range t.Capabilities {
-			if c != snmp.CapFDB {
+			if c != snmp.CapFDB && c != snmp.CapARP {
 				inv[c] = true
 			}
 		}
@@ -265,6 +275,15 @@ func (e *Engine) tasks(w Workspace) []sched.Task {
 			out = append(out, sched.Task{Key: sched.Key{Workspace: w.ID, Source: SourceSNMP, Target: t.Address.String(), Class: ClassFDB},
 				Period: t.FDBPeriod, Timeout: timeoutFor(t.FDBPeriod), Version: e.version(t, ClassFDB),
 				Run: func(ctx context.Context, info sched.RunInfo) sched.Outcome { return e.runFDB(ctx, info, w.ID, t) }})
+		}
+		if t.Capabilities[snmp.CapARP] {
+			arpP := t.ARPPeriod
+			if arpP <= 0 {
+				arpP = DefaultARPPeriod
+			}
+			out = append(out, sched.Task{Key: sched.Key{Workspace: w.ID, Source: SourceSNMP, Target: t.Address.String(), Class: ClassARP},
+				Period: arpP, Timeout: timeoutFor(arpP), Version: e.version(t, ClassARP),
+				Run: func(ctx context.Context, info sched.RunInfo) sched.Outcome { return e.runARP(ctx, info, w.ID, t) }})
 		}
 	}
 	return out
@@ -406,6 +425,9 @@ func (e *Engine) runInventory(ctx context.Context, info sched.RunInfo, ws string
 		case inventory.RefreshApplied:
 			e.count(e.counters, "observations_refreshed", 1)
 			wan(true, "")
+			if caps[snmp.CapIfMIB] {
+				e.updateSeatPorts(sub, ws, address, r)
+			}
 			e.submitNeighbors(sub, ws, memo.device, t, r)
 			return out
 		case inventory.RefreshLate:
@@ -464,6 +486,7 @@ func (e *Engine) runInventory(ctx context.Context, info sched.RunInfo, ws string
 	case inventory.DispositionCreated, inventory.DispositionAttached, inventory.DispositionRefreshed:
 		wan(device != "", "identity_unresolved")
 	case inventory.DispositionIsolated:
+		e.clearSeatPorts(ws, address)
 		wan(false, "identity_isolated")
 	case inventory.DispositionLate:
 		wan(false, "identity_late")
@@ -475,6 +498,9 @@ func (e *Engine) runInventory(ctx context.Context, info sched.RunInfo, ws string
 		// observation, so neither are its neighbours.
 		e.count(e.gaps, "device_unresolved", 1)
 		return out
+	}
+	if caps[snmp.CapIfMIB] {
+		e.updateSeatPorts(sub, ws, address, r)
 	}
 	e.submitNeighbors(sub, ws, device, t, r)
 	return out
@@ -752,6 +778,7 @@ func (e *Engine) ExpireLinks(ctx context.Context, now time.Time) {
 	}
 	e.mu.Unlock()
 	e.d.FDB.Expire(now)
+	e.d.ARP.Expire(now)
 	for _, id := range ids {
 		if n, err := e.d.Inventory.ExpireLinks(ctx, id, now); err != nil {
 			e.count(e.counters, "link_expiry_errors", 1)
@@ -789,6 +816,7 @@ type Status struct {
 	// RefreshStale counts refused low-write refreshes by reason (B1-R03).
 	RefreshStale map[string]int64 `json:"refresh_stale"`
 	FDB          snmp.FDBStats    `json:"fdb_cache"`
+	ARP          snmp.ARPStats    `json:"arp_cache"`
 	Plan         PlanStatus       `json:"plan"`
 }
 
@@ -806,8 +834,8 @@ func (e *Engine) Status() Status {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	st := Status{Enabled: true, Scheduler: snap, Counters: copyMap(e.counters), Gaps: copyMap(e.gaps),
-		EpochVerdict: copyMap(e.verdicts), Qualities: copyMap(e.qualities), Dispositions: copyMap(e.dispositions), FDB: e.d.FDB.Stats(),
-		RefreshStale: copyMap(e.staleReasons), Plan: e.plan}
+		EpochVerdict: copyMap(e.verdicts), Qualities: copyMap(e.qualities), Dispositions: copyMap(e.dispositions),
+		FDB: e.d.FDB.Stats(), ARP: e.d.ARP.Stats(), RefreshStale: copyMap(e.staleReasons), Plan: e.plan}
 	for id, w := range e.active {
 		st.Workspaces = append(st.Workspaces, id)
 		st.Targets += len(w.Targets)

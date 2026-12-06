@@ -61,6 +61,12 @@ var (
 	oidDot1qTpFdbStatus      = mustOID("1.3.6.1.2.1.17.7.1.2.2.1.3")
 	oidDot1dTpFdbPort        = mustOID("1.3.6.1.2.1.17.4.3.1.2") // index mac
 	oidDot1dTpFdbStatus      = mustOID("1.3.6.1.2.1.17.4.3.1.3")
+
+	// IP-MIB ARP / Neighbor tables (RFC 1213 ipNetToMedia / RFC 4293 ipNetToPhysical).
+	oidIPNetToMediaPhysAddress   = mustOID("1.3.6.1.2.1.4.22.1.2") // index ifIndex.ip
+	oidIPNetToMediaType          = mustOID("1.3.6.1.2.1.4.22.1.4") // 1=other,2=invalid,3=dynamic,4=static
+	oidIPNetToPhysicalPhysAddress = mustOID("1.3.6.1.2.1.4.35.1.4") // index ifIndex.addrType.addrLen.ip
+	oidIPNetToPhysicalType       = mustOID("1.3.6.1.2.1.4.35.1.6")
 )
 
 // Capabilities a target can be configured with. "system" is implied.
@@ -73,11 +79,12 @@ const (
 	CapLLDP      = "lldp"
 	CapCDP       = "cdp"
 	CapFDB       = "fdb"
+	CapARP       = "arp"
 )
 
 // KnownCapabilities is the closed capability set.
 var KnownCapabilities = map[string]bool{CapSystem: true, CapIfMIB: true, CapLAG: true, CapEntity: true,
-	CapStackWise: true, CapLLDP: true, CapCDP: true, CapFDB: true}
+	CapStackWise: true, CapLLDP: true, CapCDP: true, CapFDB: true, CapARP: true}
 
 // entPhysicalClass values (ENTITY-MIB PhysicalClass).
 const (

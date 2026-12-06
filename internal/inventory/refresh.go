@@ -141,10 +141,11 @@ type Attribution struct {
 	// BootEpoch, LastSuccess, Hostname and SysObjectID come from the
 	// device's live observation when it is this source's observation of
 	// this address; otherwise they are empty.
-	BootEpoch   string
-	LastSuccess time.Time
-	Hostname    string
-	SysObjectID string
+	BootEpoch           string
+	LastSuccess         time.Time
+	IdentityConfirmedAt time.Time
+	Hostname            string
+	SysObjectID         string
 	// Ports maps ifIndex to the stable port whose mapping is current in
 	// BootEpoch. Frozen or ended mappings are absent (unmapped).
 	Ports map[int]string
@@ -170,14 +171,14 @@ func targetAttribution(ctx context.Context, tx *sql.Tx, ws, source, address stri
 	if err != nil || holder == "" {
 		return a, err
 	}
-	var lastSuccess, baseSource, baseAddress sql.NullString
+	var lastSuccess, idConfirmed, baseSource, baseAddress sql.NullString
 	var host, oid sql.NullString
 	err = tx.QueryRowContext(ctx, `SELECT d.identity_state, d.lifecycle, lv.boot_epoch, ifnull(lv.last_success_at, lv.observed_at),
-		o.source, o.management_address, json_extract(o.evidence, '$.hostname'), json_extract(o.evidence, '$.sys_object_id')
+		ifnull(lv.identity_confirmed_at, ''), o.source, o.management_address, json_extract(o.evidence, '$.hostname'), json_extract(o.evidence, '$.sys_object_id')
 		FROM devices d JOIN device_live_view lv ON lv.workspace_id=d.workspace_id AND lv.device_id=d.id
 		JOIN device_observations o ON o.workspace_id=lv.workspace_id AND o.seq=lv.observation_seq
 		WHERE d.workspace_id=? AND d.id=?`, ws, holder).Scan(&a.IdentityState, &a.Lifecycle, &a.BootEpoch, &lastSuccess,
-		&baseSource, &baseAddress, &host, &oid)
+		&idConfirmed, &baseSource, &baseAddress, &host, &oid)
 	a.DeviceID = holder
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, nil
@@ -189,7 +190,7 @@ func targetAttribution(ctx context.Context, tx *sql.Tx, ws, source, address stri
 		a.BootEpoch = ""
 		return a, nil
 	}
-	a.LastSuccess, a.Hostname, a.SysObjectID = parseTS(lastSuccess.String), host.String, oid.String
+	a.LastSuccess, a.IdentityConfirmedAt, a.Hostname, a.SysObjectID = parseTS(lastSuccess.String), parseTS(idConfirmed.String), host.String, oid.String
 	if a.BootEpoch == "" || !withPorts {
 		return a, nil
 	}

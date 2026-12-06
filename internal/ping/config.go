@@ -259,3 +259,35 @@ func ParseFile(r io.Reader) ([]Config, error) {
 	}
 	return out, nil
 }
+
+// PolicyDigest returns a canonical digest of a Workspace's custom address
+// policy and configured infrastructure targets for DNS commit fencing.
+func PolicyDigest(c Config) string {
+	var b strings.Builder
+	b.WriteString(c.WorkspaceID)
+	b.WriteString("|e=")
+	if c.Custom.Enabled {
+		b.WriteByte('1')
+	} else {
+		b.WriteByte('0')
+	}
+	b.WriteString("|p=")
+	if c.Custom.Publish {
+		b.WriteByte('1')
+	} else {
+		b.WriteByte('0')
+	}
+	for _, x := range c.Custom.AllowedCIDRs {
+		b.WriteString("|a:" + x.String())
+	}
+	for _, x := range c.Custom.ReservedCIDRs {
+		b.WriteString("|r:" + x.String())
+	}
+	for _, x := range c.Custom.Nameservers {
+		b.WriteString("|n:" + x.String())
+	}
+	for _, t := range c.Targets {
+		b.WriteString("|t:" + t.ID + "," + t.Job + "," + t.Address)
+	}
+	return b.String()
+}

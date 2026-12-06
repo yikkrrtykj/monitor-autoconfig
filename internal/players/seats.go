@@ -117,7 +117,13 @@ type View struct {
 // Targets returns the player-ping targets of a configuration (V1 dedupe:
 // static entries only, first wins).
 func Targets(c Config) []ping.Target {
-	kept, _ := Dedupe(c.Static)
+	return TargetsFromEntries(c.Static)
+}
+
+// TargetsFromEntries converts ordered entry slices (static, wired, wireless)
+// into deduplicated player-ping targets. Never emits AP targets.
+func TargetsFromEntries(groups ...[]Entry) []ping.Target {
+	kept, _ := Dedupe(groups...)
 	out := make([]ping.Target, 0, len(kept))
 	for _, e := range kept {
 		out = append(out, ping.Target{Key: infra.PlayerPingJob + "|" + e.Address, Job: infra.PlayerPingJob, Category: ping.CategoryPlayer,
@@ -130,14 +136,30 @@ func Targets(c Config) []ping.Target {
 // Build computes the seat view. results are the Workspace's published Ping
 // results (player-ping only are used); fdb may be nil (positions unknown).
 func Build(ctx context.Context, ws string, c Config, results []ping.Result, fdb FDBLookup, now time.Time) View {
-	v := View{Layout: c.Layout, Order: c.Order, Rows: c.Rows, Counts: map[string]int{}, Warnings: c.Warnings, Discovery: "static_only"}
+	return BuildWithDiscovery(ctx, ws, c, DiscoverResult{
+		Static:    c.Static,
+		MACs:      c.MACs,
+		SeatPorts: c.SeatPorts,
+		Discovery: "static_only",
+		Warnings:  c.Warnings,
+	}, results, fdb, now)
+}
+
+// BuildWithDiscovery computes the seat view using combined static, wired ARP+FDB,
+// and wireless ARP-MAC discovery inputs.
+func BuildWithDiscovery(ctx context.Context, ws string, c Config, disc DiscoverResult, results []ping.Result, fdb FDBLookup, now time.Time) View {
+	discovery := disc.Discovery
+	if discovery == "" {
+		discovery = "static_only"
+	}
+	v := View{Layout: c.Layout, Order: c.Order, Rows: c.Rows, Counts: map[string]int{}, Warnings: disc.Warnings, Discovery: discovery}
 	byAddr := map[string]ping.Result{}
 	for _, r := range results {
 		if r.Job == infra.PlayerPingJob {
 			byAddr[r.Address] = r
 		}
 	}
-	kept, dropped := Dedupe(c.Static)
+	kept, dropped := Dedupe(disc.Static, disc.Wired, disc.Wireless)
 	var entries []SeatEntry
 	for _, e := range kept {
 		entries = append(entries, SeatEntry{Entry: e, Probed: true})
@@ -156,14 +178,26 @@ func Build(ctx context.Context, ws string, c Config, results []ping.Result, fdb 
 		}
 		entries = append(entries, se)
 	}
-	// MAC duplicates: the same MAC bound to several probed entries.
-	macCount := map[string]int{}
+	macs := disc.MACs
+	if macs == nil {
+		macs = c.MACs
+	}
+	seatPorts := disc.SeatPorts
+	if seatPorts == nil {
+		seatPorts = c.SeatPorts
+	}
+	// MAC duplicates: the same MAC bound to several probed entries (excluding
+	// wired+wireless entries belonging to the exact same (team, seat)).
+	macSeats := map[string]map[SeatKey]bool{}
 	for i := range entries {
 		if a, err := netip.ParseAddr(entries[i].Address); err == nil {
-			entries[i].MAC = c.MACs[a]
+			entries[i].MAC = macs[a]
 		}
 		if entries[i].Probed && entries[i].MAC != "" {
-			macCount[entries[i].MAC]++
+			if macSeats[entries[i].MAC] == nil {
+				macSeats[entries[i].MAC] = map[SeatKey]bool{}
+			}
+			macSeats[entries[i].MAC][SeatKey{entries[i].Team, entries[i].Seat}] = true
 		}
 	}
 	pol := inventory.FDBEvidencePolicy{FDBIDs: c.FDBIDs, MaxAge: c.FDBMaxAge}
@@ -172,11 +206,11 @@ func Build(ctx context.Context, ws string, c Config, results []ping.Result, fdb 
 		if !se.Probed {
 			continue
 		}
-		sp, hasPort := c.SeatPorts[SeatKey{se.Team, se.Seat}]
+		sp, hasPort := seatPorts[SeatKey{se.Team, se.Seat}]
 		se.position(ctx, ws, sp, hasPort, fdb, pol, now, &v)
 		se.health(byAddr[se.Address], byAddr)
 		switch {
-		case se.MAC != "" && macCount[se.MAC] > 1:
+		case se.MAC != "" && len(macSeats[se.MAC]) > 1:
 			se.Status, se.Reasons = StatusDuplicateMAC, append(se.Reasons, "mac_bound_to_several_entries")
 		case se.Position == PositionConflict:
 			se.Status = StatusPositionConflict
@@ -195,7 +229,7 @@ func Build(ctx context.Context, ws string, c Config, results []ping.Result, fdb 
 		}
 		s.Entries = append(s.Entries, e)
 	}
-	for k, sp := range c.SeatPorts {
+	for k, sp := range seatPorts {
 		if seats[k] == nil {
 			seats[k] = &Seat{Team: k.Team, Seat: k.Seat}
 		}
@@ -352,22 +386,31 @@ func (se *SeatEntry) position(ctx context.Context, ws string, sp SeatPort, hasPo
 	case se.MAC == "":
 		se.Position, se.PositionReasons = PositionDeclared, []string{"no_mac_binding"}
 		return
-	case !hasPort:
+	case !hasPort && se.Source != "wireless_scan":
 		se.Position, se.PositionReasons = PositionDeclared, []string{"no_seat_port"}
 		return
 	case fdb == nil:
+		if se.Source == "wireless_scan" {
+			se.Position, se.PositionReasons = PositionDeclared, []string{"wireless_mac_matched"}
+			return
+		}
 		se.Position, se.PositionReasons = PositionUnknown, []string{"fdb_unavailable"}
 		return
 	}
 	locs, err := fdb.LookupFDBEvidence(ctx, ws, se.MAC, pol, now)
 	if err != nil {
 		v.FDBErrors++
+		if se.Source == "wireless_scan" {
+			se.Position, se.PositionReasons = PositionDeclared, []string{"wireless_mac_matched"}
+			return
+		}
 		se.Position, se.PositionReasons = PositionUnknown, []string{"fdb_lookup_failed"}
 		return
 	}
 	var onSeat, elsewhere, suspectSeat, nonEdge int
 	for _, l := range locs {
-		ref := LocationRef{Device: l.Address, IfIndex: l.IfIndex, OnSeat: l.Address == sp.Device && l.IfIndex == sp.IfIndex, Level: l.Evidence.Level, Role: l.Evidence.PortRole}
+		on := hasPort && l.Address == sp.Device && l.IfIndex == sp.IfIndex
+		ref := LocationRef{Device: l.Address, IfIndex: l.IfIndex, OnSeat: on, Level: l.Evidence.Level, Role: l.Evidence.PortRole}
 		se.Evidence = append(se.Evidence, ref)
 		switch {
 		case ref.Level == inventory.FDBConfirmed && ref.OnSeat:
@@ -383,6 +426,8 @@ func (se *SeatEntry) position(ctx context.Context, ws string, sp SeatPort, hasPo
 	switch {
 	case elsewhere > 0:
 		se.Position, se.PositionReasons = PositionConflict, []string{"mac_confirmed_on_other_edge_port"}
+	case se.Source == "wireless_scan":
+		se.Position, se.PositionReasons = PositionDeclared, []string{"wireless_mac_matched"}
 	case onSeat > 0:
 		se.Position = PositionConfirmed
 	case suspectSeat > 0:
