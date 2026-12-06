@@ -11,7 +11,9 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/snmp/snmptest"
 )
 
-func strVal(s string) snmptest.Value  { return snmptest.Value{Type: gosnmp.OctetString, Value: []byte(s)} }
+func strVal(s string) snmptest.Value {
+	return snmptest.Value{Type: gosnmp.OctetString, Value: []byte(s)}
+}
 func oidVal(o string) snmptest.Value  { return snmptest.Value{Type: gosnmp.ObjectIdentifier, Value: o} }
 func tickVal(u uint32) snmptest.Value { return snmptest.Value{Type: gosnmp.TimeTicks, Value: u} }
 func intVal(n int) snmptest.Value     { return snmptest.Value{Type: gosnmp.Integer, Value: n} }

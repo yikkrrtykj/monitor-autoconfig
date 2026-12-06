@@ -408,7 +408,6 @@ func TestB3R02DNSFenceAndTargetDirLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(dirPath, 0o755) })
 	// Seed orphan file from a previous run / removed workspace.
 	if _, err := td.Publish("orphan-ws", []PublishTarget{{ID: "id1", Name: "o", Group: "Server", IP: "198.51.100.99", Revision: 1}}); err != nil {
 		t.Fatal(err)
@@ -491,8 +490,14 @@ func TestB3R02DNSFenceAndTargetDirLifecycle(t *testing.T) {
 		t.Fatalf("expected prom confirmed, got %+v", v.PublicationStatus)
 	}
 
-	// Make directory unwritable then set Publish=false -> RetryPending=true (PublishRevokeFailed).
-	if err := os.Chmod(dirPath, 0o500); err != nil {
+	// Make the revocation fail, then set Publish=false -> RetryPending=true
+	// (PublishRevokeFailed). The published file is replaced by a directory
+	// at the same path: a permission bit would not stop a root test run.
+	blocked := td.Path("ws-a")
+	if err := os.Remove(blocked); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(blocked, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	cfgNoPub := cfgPub
@@ -504,8 +509,8 @@ func TestB3R02DNSFenceAndTargetDirLifecycle(t *testing.T) {
 	if v.Publication != PublishRevokeFailed || !v.PublicationStatus.RetryPending {
 		t.Fatalf("expected revoke_failed + RetryPending when dir unwritable, got pub=%s status=%+v", v.Publication, v.PublicationStatus)
 	}
-	// Restore directory write permission -> retry succeeds & file removed!
-	if err := os.Chmod(dirPath, 0o755); err != nil {
+	// Clear the obstruction -> the retry succeeds and nothing is left.
+	if err := os.Remove(blocked); err != nil {
 		t.Fatal(err)
 	}
 	clk = clk.Add(2 * time.Second)

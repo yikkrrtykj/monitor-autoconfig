@@ -63,10 +63,10 @@ var (
 	oidDot1dTpFdbStatus      = mustOID("1.3.6.1.2.1.17.4.3.1.3")
 
 	// IP-MIB ARP / Neighbor tables (RFC 1213 ipNetToMedia / RFC 4293 ipNetToPhysical).
-	oidIPNetToMediaPhysAddress   = mustOID("1.3.6.1.2.1.4.22.1.2") // index ifIndex.ip
-	oidIPNetToMediaType          = mustOID("1.3.6.1.2.1.4.22.1.4") // 1=other,2=invalid,3=dynamic,4=static
+	oidIPNetToMediaPhysAddress    = mustOID("1.3.6.1.2.1.4.22.1.2") // index ifIndex.ip
+	oidIPNetToMediaType           = mustOID("1.3.6.1.2.1.4.22.1.4") // 1=other,2=invalid,3=dynamic,4=static
 	oidIPNetToPhysicalPhysAddress = mustOID("1.3.6.1.2.1.4.35.1.4") // index ifIndex.addrType.addrLen.ip
-	oidIPNetToPhysicalType       = mustOID("1.3.6.1.2.1.4.35.1.6")
+	oidIPNetToPhysicalType        = mustOID("1.3.6.1.2.1.4.35.1.6")
 )
 
 // Capabilities a target can be configured with. "system" is implied.

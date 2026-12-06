@@ -152,7 +152,7 @@ var Templates = map[string]Template{
 	"icmp_fw":      icmpTemplate("icmp_fw", "infra-fw-ping", "ICMP reachability of the firewall VIP (V1 infra-fw-ping)"),
 	"icmp_fw_unit": icmpTemplate("icmp_fw_unit", "infra-fw-unit-ping", "ICMP reachability of one firewall unit (V1 infra-fw-unit-ping)"),
 	"icmp_srv":     icmpTemplate("icmp_srv", "infra-srv-ping", "ICMP reachability of a server (V1 infra-srv-ping)"),
-	"icmp_ap": icmpTemplate("icmp_ap", "infra-ap-ping", "ICMP reachability of an AP (V1 infra-ap-ping)"),
+	"icmp_ap":      icmpTemplate("icmp_ap", "infra-ap-ping", "ICMP reachability of an AP (V1 infra-ap-ping)"),
 	"switch_uptime_raw": {Name: "switch_uptime_raw", Description: "raw sysUpTime (TimeTicks, 1/100 s; wraps at 2^32) from V1 infra-switch-snmp",
 		Scope: ScopeDevice, Action: auth.ActionMetricsRead, FixedLabels: map[string]string{"job": "infra-switch-snmp"}, TargetLabel: "target_ip",
 		Expressions: []Expression{
