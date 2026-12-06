@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
@@ -101,6 +102,38 @@ type CustomStore struct {
 	Store      *storage.Store
 	Now        func() time.Time
 	commitHook func() // test seam between resolve and commit tx
+
+	// gates: per Workspace, target writes (exclusive) against the Ping
+	// runtime's final revision check + publication (shared), so a
+	// committed create / update / delete is never followed by a
+	// publication of the revision it replaced (B3-R2-2).
+	gatesMu sync.Mutex
+	gates   map[string]*sync.RWMutex
+}
+
+// Gate returns the Workspace's write gate.
+func (s *CustomStore) Gate(ws string) *sync.RWMutex {
+	s.gatesMu.Lock()
+	defer s.gatesMu.Unlock()
+	if s.gates == nil {
+		s.gates = map[string]*sync.RWMutex{}
+	}
+	g := s.gates[ws]
+	if g == nil {
+		g = &sync.RWMutex{}
+		s.gates[ws] = g
+	}
+	return g
+}
+
+// Revision returns the Workspace's custom target manifest revision.
+func (s *CustomStore) Revision(ctx context.Context, ws string) (int64, error) {
+	var rev int64
+	err := s.Store.Reader().QueryRowContext(ctx, `SELECT revision FROM custom_ping_meta WHERE workspace_id=?`, ws).Scan(&rev)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return rev, err
 }
 
 func (s *CustomStore) now() time.Time {
@@ -376,6 +409,9 @@ func (s *CustomStore) Create(ctx context.Context, g Guard, ws string, c CustomCh
 	nowTime := s.now()
 	now := timefmt.Format(nowTime)
 	t.ID, t.CreatedAt, t.UpdatedAt = newUUID(), now, now
+	gate := s.Gate(ws)
+	gate.Lock()
+	defer gate.Unlock()
 	err = s.Store.Write(ctx, func(tx *sql.Tx) error {
 		if err := g.Authorize(ctx, tx, ws); err != nil {
 			return err
@@ -418,6 +454,9 @@ func (s *CustomStore) Create(ctx context.Context, g Guard, ws string, c CustomCh
 // Update applies a partial change when the stored revision is expected.
 func (s *CustomStore) Update(ctx context.Context, g Guard, ws, id string, expected int64, c CustomChange, check PolicyFunc) (CustomTarget, error) {
 	var out CustomTarget
+	gate := s.Gate(ws)
+	gate.Lock()
+	defer gate.Unlock()
 	err := s.Store.Write(ctx, func(tx *sql.Tx) error {
 		if err := g.Authorize(ctx, tx, ws); err != nil {
 			return err
@@ -510,6 +549,9 @@ func (s *CustomStore) Update(ctx context.Context, g Guard, ws, id string, expect
 
 // Delete removes a target (its resolution history is kept).
 func (s *CustomStore) Delete(ctx context.Context, g Guard, ws, id string, expected int64) error {
+	gate := s.Gate(ws)
+	gate.Lock()
+	defer gate.Unlock()
 	return s.Store.Write(ctx, func(tx *sql.Tx) error {
 		if err := g.Authorize(ctx, tx, ws); err != nil {
 			return err

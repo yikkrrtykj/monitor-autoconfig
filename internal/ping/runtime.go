@@ -667,16 +667,20 @@ func (r *Runtime) Refresh(ctx context.Context, ws string) {
 	r.refreshes.Add(1)
 	now := r.o.Now().UTC()
 
-	deactivate := func() {
-		st.commit.Lock()
+	// deactivateLocked withdraws the view and the file; caller holds st.commit.
+	deactivateLocked := func() {
 		st.mu.Lock()
 		st.current.Store(nil)
 		st.mu.Unlock()
 		r.revokeFileLocked(ws, st)
-		st.commit.Unlock()
 		if r.o.Custom != nil {
 			_, _ = r.o.Custom.CloseBlockedOrExpiredDNS(ctx, ws, nil, now)
 		}
+	}
+	deactivate := func() {
+		st.commit.Lock()
+		defer st.commit.Unlock()
+		deactivateLocked()
 	}
 
 	if r.o.ActiveWorkspace != nil {
@@ -773,6 +777,42 @@ func (r *Runtime) Refresh(ctx context.Context, ws string) {
 	filtered := filterAttributedSeries(targets, rawSeries, preBind, hasAttr && srcErr["attribution"] == "", now)
 	results := Compute(Input{Targets: targets, Series: filtered, FetchErr: srcErr, LossPct: cfg.LossPct, RTTMs: cfg.RTTMs, Intervals: cfg.Intervals}, now)
 
+	// Final commit section (B3-R2-2): the configuration generation, the
+	// Workspace's active state, the custom target revision (custom target
+	// writes are excluded by the gate until the publication is done), the
+	// post-query B0 attribution and the dynamic cross-Workspace claims are
+	// all checked under st.commit, and the file and the view are written
+	// under the same section; nothing is written after a single check.
+	st.commit.Lock()
+	defer st.commit.Unlock()
+	if cfg.Custom.Enabled && r.o.Custom != nil {
+		gate := r.o.Custom.Gate(ws)
+		gate.RLock()
+		defer gate.RUnlock()
+	}
+	if r.fenced(st, gen) {
+		return
+	}
+	if r.o.ActiveWorkspace != nil {
+		active, err := r.o.ActiveWorkspace(ctx, ws)
+		if err != nil {
+			r.failures.Add(1)
+			return
+		}
+		if !active {
+			deactivateLocked()
+			return
+		}
+	}
+	if cfg.Custom.Enabled && r.o.Custom != nil && srcErr["custom-ping"] == "" {
+		if rev, err := r.o.Custom.Revision(ctx, ws); err != nil || rev != customRev {
+			// A target was created, changed, disabled or deleted after
+			// Load: this refresh publishes nothing; the next one does.
+			r.staleCommits.Add(1)
+			return
+		}
+	}
+
 	// Post-fetch B0 revalidation: catch binding/holder changes or workspace deactivation during Prometheus fetch.
 	validUntil := now.Add(r.o.ValidFor)
 	attribDigests := map[string]string{}
@@ -783,28 +823,25 @@ func (r *Runtime) Refresh(ctx context.Context, ws string) {
 		}
 		postBind, err2 := r.o.Attributor.Resolve(ctx, ws, subs, addrs, winStart, now)
 		if err2 != nil {
+			// Nothing computed is trusted: every result degrades and no
+			// custom target stays publishable (scopeOK below).
 			srcErr["attribution"] = "unavailable"
+			for i := range results {
+				if results[i].Scope == "ok" {
+					degradeResult(&results[i], "attribution_unavailable")
+				}
+			}
 		} else if !postBind.Active {
-			deactivate()
+			deactivateLocked()
 			return
 		} else {
-			changedAny := false
 			for i := range results {
 				k := results[i].Key
 				if mayBindB0Device(results[i].Category) && results[i].Origin != OriginCustom {
 					bPre := preBind.Get(k)
 					bPost := postBind.Get(k)
 					if bPre.Fingerprint != bPost.Fingerprint {
-						results[i].Scope = "binding_changed"
-						results[i].State = "unknown"
-						results[i].Reachability = "unknown"
-						results[i].Quality = "unknown"
-						results[i].Reason = "binding_changed"
-						results[i].ReachabilityReason = "binding_changed"
-						results[i].QualityReason = "binding_changed"
-						results[i].RTTms, results[i].RTTMeanMs, results[i].RTTStddevMs, results[i].Loss = nil, nil, nil, nil
-						results[i].Trend = nil
-						changedAny = true
+						degradeResult(&results[i], "binding_changed")
 					} else if bPost.State == infra.BindingBound {
 						attribDigests[k] = bPost.Fingerprint
 						if vu := bPost.ValidUntil(now); !vu.IsZero() && vu.Before(validUntil) {
@@ -815,20 +852,21 @@ func (r *Runtime) Refresh(ctx context.Context, ws string) {
 					h1, q1 := preBind.HoldersOf(results[i].Address)
 					h2, q2 := postBind.HoldersOf(results[i].Address)
 					if !q1 || !q2 || !sameStrings(h1, h2) || postOtherHeld(ws, h2) {
-						results[i].Scope = "binding_changed"
-						results[i].State = "unknown"
-						results[i].Reachability = "unknown"
-						results[i].Quality = "unknown"
-						results[i].Reason = "binding_changed"
-						results[i].RTTms, results[i].RTTMeanMs, results[i].RTTStddevMs, results[i].Loss = nil, nil, nil, nil
-						results[i].Trend = nil
-						changedAny = true
+						degradeResult(&results[i], "binding_changed")
 					}
 				}
 			}
-			_ = changedAny
 		}
 	}
+	// Dynamic claims of other Workspaces may change during the query.
+	extraNow := r.extraClaimsCopy()
+	r.mu.Lock()
+	for i := range results {
+		if results[i].Scope == "ok" && results[i].Origin != OriginCustom && claimedByOther(ws, results[i].Address, r.claims, extraNow) {
+			degradeResult(&results[i], "held_by_other_workspace")
+		}
+	}
+	r.mu.Unlock()
 	for _, cv := range cviews {
 		if cv.Key != "" && cv.ExpiresAt != nil {
 			if exp, err := timefmt.Parse(*cv.ExpiresAt); err == nil && exp.Before(validUntil) {
@@ -884,30 +922,10 @@ func (r *Runtime) Refresh(ctx context.Context, ws string) {
 		r.failures.Add(1)
 	}
 
-	// File publication / revocation + final Generation fence serialized under st.commit.
-	st.commit.Lock()
-	defer st.commit.Unlock()
-
-	r.mu.Lock()
-	st.mu.Lock()
-	fenced := st.removed || st.gen != gen
-	st.mu.Unlock()
-	r.mu.Unlock()
-	if fenced {
-		return
-	}
-
 	pubOutcome, pubStatus := r.publishOrRevokeLocked(st, cfg, ws, cviews, results, pubTargets, now)
 	v.Publication = pubOutcome
 	v.PublicationStatus = pubStatus
-
-	// Re-check fence right before storing current view.
-	r.mu.Lock()
-	st.mu.Lock()
-	fenced = st.removed || st.gen != gen
-	st.mu.Unlock()
-	r.mu.Unlock()
-	if fenced {
+	if r.fenced(st, gen) {
 		return
 	}
 
@@ -917,6 +935,38 @@ func (r *Runtime) Refresh(ctx context.Context, ws string) {
 		return
 	}
 	st.current.Store(v)
+}
+
+// mergeHolders returns b with the holders of more added (copy).
+func mergeHolders(b, more infra.Bindings) infra.Bindings {
+	out := b
+	out.Holders = make(map[string][]string, len(b.Holders)+len(more.Holders))
+	for a, h := range b.Holders {
+		out.Holders[a] = h
+	}
+	for a, h := range more.Holders {
+		out.Holders[a] = h
+	}
+	return out
+}
+
+// fenced reports whether the Workspace was removed or reconfigured.
+func (r *Runtime) fenced(st *wsPing, gen int64) bool {
+	r.mu.Lock()
+	st.mu.Lock()
+	f := st.removed || st.gen != gen
+	st.mu.Unlock()
+	r.mu.Unlock()
+	return f
+}
+
+// degradeResult withdraws a computed result: no state, no metrics.
+func degradeResult(res *Result, why string) {
+	res.Scope = why
+	res.State, res.Reachability, res.Quality = "unknown", "unknown", "unknown"
+	res.Reason, res.ReachabilityReason, res.QualityReason = why, why, why
+	res.RTTms, res.RTTMeanMs, res.RTTStddevMs, res.Loss = nil, nil, nil, nil
+	res.Trend = nil
 }
 
 func sameStrings(a, b []string) bool {
@@ -1279,6 +1329,22 @@ func (r *Runtime) resolveDue(ctx context.Context, st *wsPing, cfg Config, gen in
 		if err != nil {
 			continue
 		}
+		// The policy covers the new candidates themselves: their B0
+		// holders are resolved now (B3-R2-2); an unverifiable answer is
+		// never committed.
+		bd := b
+		if hasAttr && r.o.Attributor != nil && len(d.ans.IPs) > 0 {
+			cands := make([]string, 0, len(d.ans.IPs))
+			for _, ip := range d.ans.IPs {
+				cands = append(cands, ip.String())
+			}
+			cb, err := r.o.Attributor.Resolve(ctx, ws, nil, cands, now.Add(-infra.APWindow), now)
+			if err != nil || !cb.Active {
+				r.staleCommits.Add(1)
+				continue
+			}
+			bd = mergeHolders(b, cb)
+		}
 		fence := func() (AddressPolicy, bool) {
 			r.mu.Lock()
 			curSt := r.ws[ws]
@@ -1294,9 +1360,9 @@ func (r *Runtime) resolveDue(ctx context.Context, st *wsPing, cfg Config, gen in
 			if !ok {
 				return AddressPolicy{}, false
 			}
-			return r.buildCustomPolicy(ws, curCfg, targets, latestCustoms, states, extra, b, hasAttr, d.tk.TargetID), true
+			return r.buildCustomPolicy(ws, curCfg, targets, latestCustoms, states, extra, bd, hasAttr, d.tk.TargetID), true
 		}
-		pol := r.buildCustomPolicy(ws, cfg, targets, latestCustoms, states, extra, b, hasAttr, d.tk.TargetID)
+		pol := r.buildCustomPolicy(ws, cfg, targets, latestCustoms, states, extra, bd, hasAttr, d.tk.TargetID)
 		s, outcome, err := r.o.Custom.CommitWithFence(ctx, d.tk, d.ans, pol, fence)
 		if err != nil {
 			continue
