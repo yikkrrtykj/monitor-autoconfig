@@ -49,6 +49,9 @@ func TestValidationRejectsUnsafeOrInvalidValues(t *testing.T) {
 		"bad origin":       `{"data_dir": "/d", "allowed_origins": ["evil.example"]}`,
 		"too many readers": `{"data_dir": "/d", "read_connections": 99}`,
 		"two documents":    `{"data_dir": "/d"} {"data_dir": "/e"}`,
+		"infra tick 0":     `{"data_dir": "/d", "infra_refresh_interval": "500ms"}`,
+		"infra tick 31s":   `{"data_dir": "/d", "infra_refresh_interval": "31s"}`,
+		"relative ap dir":  `{"data_dir": "/d", "infra_ap_target_dir": "targets"}`,
 	}
 	for name, body := range cases {
 		if _, err := Load(write(t, body), nil); err == nil {

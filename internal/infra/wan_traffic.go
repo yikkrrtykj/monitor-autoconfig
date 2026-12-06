@@ -228,8 +228,14 @@ func wanEvidence(b Binding, disc, up []Sample, bootAt []time.Time) Evidence {
 		}
 		return key, true
 	}
+	// Confirmed continuity needs all three facts at the sample: the
+	// discontinuity time, a successful scrape (a reboot fails at least one
+	// scrape of the 10 s job) and a boot instant known from sysUpTime
+	// (without it a reboot whose discontinuity time stays 0 is invisible).
+	// Limit: a reboot inside one scrape interval with no failed scrape and
+	// no sysUpTime sample since is not detected.
 	ev.Confirmed = func(at time.Time) bool {
-		if !haveDisc || !haveUp {
+		if !haveDisc || !haveUp || bootBefore(bootAt, at).IsZero() {
 			return false
 		}
 		_, ok := valueAt(disc, at)

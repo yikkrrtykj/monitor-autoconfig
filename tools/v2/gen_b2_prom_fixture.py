@@ -21,8 +21,17 @@ Workspace A (192.0.2.0/24):
   SVI  192.0.2.5 Vl20 ifIndex 120, 100 Mbit/s, every 30 s
   ICMP infra-core-ping 192.0.2.50 (every 2 s, last 3 min, 1 in 10 lost)
        infra-isp-ping 100.64.1.1 (every 1 s, last 2 min)
+  WAN evidence (B2-R02): ifCounterDiscontinuityTime 0 for ifIndex 1/2/4/6,
+       up every 10 s, sysUpTime (infra-fw-snmp, target_ip) every 600 s
+       with a boot one day before the window.
+  WAN  192.0.2.7 ifIndex 1  20 Mbit/s; fast reboot at 10:57 (no failed
+       scrape, discontinuity time stays 0) and the counter restarts ABOVE
+       its previous value: only sysUpTime (11:00 sample) shows the boot.
 Workspace B (198.51.100.0/24):
   WAN  198.51.100.1 ifIndex 1  999 Mbit/s (must never appear in A)
+Both Workspaces (B2-R01 overlap):
+  WAN  192.0.2.8 ifIndex 1  70 Mbit/s; both Workspaces' devices hold the
+       address for the whole window: attributed to neither.
 """
 import argparse
 import os
@@ -66,6 +75,26 @@ def gen():
     unit = {"job": "firewall-snmp", "instance": "192.0.2.11", "ifIndex": "5"}
     add("ifHCInOctets", unit, counter(50, 10, base=4.5e15))
     add("ifHCOutOctets", unit, counter(10, 10, base=4.5e15))
+    for idx in (1, 2, 4, 6):
+        add("ifCounterDiscontinuityTime", {**fw, "ifIndex": str(idx)}, [(t, 0) for t in range(T0, END + 1, 10)])
+    boot = T0 - 86400
+    add("sysUpTime", {"job": "infra-fw-snmp", "target_ip": "192.0.2.1"}, [(t, (t - boot) * 100) for t in range(T0, END + 1, 600)])
+    # Fast reboot with the counter restarting higher (B2-R02).
+    rb = T0 + 3420
+    r7 = {"job": "firewall-snmp", "instance": "192.0.2.7", "ifIndex": "1"}
+    def r7_counter(mbps):
+        return [(t, int(1e12 + (t - T0) * mbps * 125000) if t < rb else int(2e12 + (t - rb) * mbps * 125000))
+                for t in range(T0, END + 1, 10)]
+    add("ifHCInOctets", r7, r7_counter(20))
+    add("ifHCOutOctets", r7, r7_counter(2))
+    add("ifCounterDiscontinuityTime", r7, [(t, 0) for t in range(T0, END + 1, 10)])
+    add("up", {"job": "firewall-snmp", "instance": "192.0.2.7"}, [(t, 1) for t in range(T0, END + 1, 10)])
+    add("sysUpTime", {"job": "infra-fw-snmp", "target_ip": "192.0.2.7"},
+        [(t, (t - (boot if t < rb else rb)) * 100) for t in range(T0, END + 1, 600)])
+    # One address held by both Workspaces (B2-R01).
+    both = {"job": "firewall-snmp", "instance": "192.0.2.8", "ifIndex": "1"}
+    add("ifHCInOctets", both, counter(70, 10))
+    add("ifHCOutOctets", both, counter(7, 10))
     # Workspace B.
     b = {"job": "firewall-snmp", "instance": "198.51.100.1", "ifIndex": "1"}
     add("ifHCInOctets", b, counter(999, 10))

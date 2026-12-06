@@ -2,6 +2,7 @@ package infra
 
 import (
 	"context"
+	"sync"
 	"time"
 )
 
@@ -41,13 +42,19 @@ type autoAttributor struct {
 	ws      string
 	calls   int
 	hook    func(n int)
+	mu      sync.Mutex
 }
 
 func (a *autoAttributor) Resolve(_ context.Context, ws string, subjects []Subject, addresses []string, from, to time.Time) (Bindings, error) {
+	a.mu.Lock()
 	a.calls++
-	if a.hook != nil {
-		a.hook(a.calls)
+	n, hook := a.calls, a.hook
+	a.mu.Unlock()
+	if hook != nil {
+		hook(n)
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	b := bindings()
 	for _, s := range subjects {
 		if st, ok := a.states[s.Key]; ok {

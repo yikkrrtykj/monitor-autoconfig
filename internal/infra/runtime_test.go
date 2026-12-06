@@ -271,3 +271,125 @@ func TestRuntimeDomainIsolationAndStoreFailures(t *testing.T) {
 		t.Fatalf("save failure replaced the inventory: %+v %s", v.Snapshot.Summary, v.LastError)
 	}
 }
+
+// B2-R01/R06: a binding that changes between the reads around the
+// Prometheus requests is not published as current, and is counted.
+func TestRuntimeBindingChangeDuringQuery(t *testing.T) {
+	rd := &fakeReader{series: fixtureSeries()}
+	at := &autoAttributor{ifIndex: map[string]int{"ob-1": 12}}
+	at.hook = func(n int) {
+		if n == 3 { // the post-request read
+			at.states = map[string]string{"wan:192.0.2.1#1": BindingUntrusted}
+		}
+	}
+	rt := NewRuntime(Options{Reader: rd, Store: &memStore{inv: map[string]Inventory{}}, Attributor: at, Now: func() time.Time { return end }})
+	rt.Apply(Plan{Workspaces: []Config{runtimeConfig()}})
+	rt.SubmitWAN("ws", wanReport("192.0.2.1", end.Add(-time.Minute)))
+	if err := rt.Refresh(context.Background(), "ws"); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := rt.Get("ws", true)
+	l := v.Snapshot.WAN.Lines[0]
+	if l.Binding != BindingChanged || l.In.BPS != nil || l.Quality != "no_device_binding" || l.PortID != "" || v.Status.BindingChanges != 1 || v.AllGood {
+		t.Fatalf("changed binding served as current: %s %+v %v", l.Binding, l.In.BPS, v.Status)
+	}
+}
+
+// B2-R06: a configuration replaced while a refresh is in flight is never
+// published under the new generation with the old result; reports for a
+// target no longer wanted are dropped and counted.
+func TestRuntimeConfigGenerationRaceAndDroppedReports(t *testing.T) {
+	rd := &fakeReader{series: fixtureSeries()}
+	st := &memStore{inv: map[string]Inventory{}}
+	var rt *Runtime
+	changed := runtimeConfig()
+	changed.Gateways = changed.Gateways[:1]
+	at := &autoAttributor{ifIndex: map[string]int{"ob-1": 12}}
+	at.hook = func(n int) {
+		if n == 2 {
+			rt.Apply(Plan{Workspaces: []Config{changed}})
+		}
+	}
+	rt = NewRuntime(Options{Reader: rd, Store: st, Attributor: at, Now: func() time.Time { return end }})
+	rt.Apply(Plan{Workspaces: []Config{runtimeConfig()}})
+	if err := rt.Refresh(context.Background(), "ws"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := rt.Get("ws", true); ok {
+		t.Fatal("result of a replaced configuration published")
+	}
+	at.hook = nil
+	if err := rt.Refresh(context.Background(), "ws"); err != nil {
+		t.Fatal(err)
+	}
+	v, ok := rt.Get("ws", true)
+	if !ok || v.Snapshot.ConfigGeneration != 2 || v.Status.ConfigGeneration != 2 || len(v.Snapshot.Gateways) == 0 {
+		t.Fatalf("new generation not published: %v %+v", ok, v.Status)
+	}
+	for _, g := range v.Snapshot.Gateways {
+		if g.ID == "icmp:vip" {
+			t.Fatal("removed target served after the generation change")
+		}
+	}
+	// Dropped reports are observable by reason.
+	rt.SubmitWAN("ws", wanReport("192.0.2.1", end))
+	rt.SubmitWAN("ws", wanReport("192.0.2.1", end.Add(-time.Second)))
+	rt.SubmitWAN("ws", wanReport("198.51.100.9", end))
+	v, _ = rt.Get("ws", true)
+	if v.Status.DroppedReports["older_than_pending"] != 1 || v.Status.DroppedReports["not_wanted"] != 1 {
+		t.Fatalf("dropped reports %v", v.Status.DroppedReports)
+	}
+	// Removal while refreshing: never published.
+	at.hook = func(n int) { rt.Apply(Plan{}) }
+	rt.Refresh(context.Background(), "ws")
+	if _, ok := rt.Get("ws", true); ok {
+		t.Fatal("removed workspace published")
+	}
+}
+
+// slowReader blocks queries naming a target until released.
+type slowReader struct {
+	fakeReader
+	target  string
+	release chan struct{}
+}
+
+func (s *slowReader) QueryRawSamples(ctx context.Context, promql string, at time.Time) ([]prom.RawSeries, error) {
+	if strings.Contains(strings.ReplaceAll(promql, `\`, ""), s.target) {
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return s.fakeReader.QueryRawSamples(ctx, promql, at)
+}
+
+// B2-R06: a slow Workspace never blocks another Workspace's refresh.
+func TestRuntimeSlowWorkspaceDoesNotBlockOthers(t *testing.T) {
+	rd := &slowReader{fakeReader: fakeReader{series: fixtureSeries()}, target: "198.51.100.1", release: make(chan struct{})}
+	slow := Config{WorkspaceID: "slow", Gateways: []Gateway{{ID: "icmp:s", Job: "infra-core-ping", Key: true,
+		GatewayFile: GatewayFile{Name: "s", Kind: "core", Address: "198.51.100.1"}}}}
+	rt := NewRuntime(Options{Reader: rd, Store: &memStore{inv: map[string]Inventory{}}, Attributor: &autoAttributor{ifIndex: map[string]int{"ob-1": 12}},
+		Interval: 20 * time.Millisecond, Now: func() time.Time { return end }})
+	rt.Apply(Plan{Workspaces: []Config{runtimeConfig(), slow}})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { rt.Run(ctx); close(done) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, ok := rt.Get("ws", true); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fast workspace blocked by the slow one")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, ok := rt.Get("slow", true); ok {
+		t.Fatal("slow workspace published before its source answered")
+	}
+	close(rd.release)
+	cancel()
+	<-done
+}
