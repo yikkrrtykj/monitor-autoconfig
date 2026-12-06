@@ -153,7 +153,16 @@ func (a *App) newMonitor() error {
 	a.Ping.SetPlayers(a.Players)
 	a.Players.Ping = a.Ping
 	a.TopologyLog = &topology.Recorder{Store: a.Store}
-	a.Topology = &topology.Runtime{Store: a.Store, Recorder: a.TopologyLog, Ping: a.Ping, Logger: a.Logger}
+	a.Topology = &topology.Runtime{Store: a.Store, Recorder: a.TopologyLog, Ping: a.Ping, Logger: a.Logger,
+		// The Inspector excerpts the current-generation B2 snapshot (in
+		// memory; nothing when B2 is off).
+		Infra: func(ws string) (*infra.Snapshot, bool) {
+			if a.Infra == nil {
+				return nil, false
+			}
+			full, _, ok := a.Infra.GetPair(ws)
+			return full.Snapshot, ok && full.Snapshot != nil
+		}}
 	a.healthWake = make(chan struct{}, 1)
 	a.Live = live.NewComposer(a.liveSources(), nil)
 	return nil

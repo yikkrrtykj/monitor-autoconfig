@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"sort"
 	"sync"
 	"time"
@@ -109,6 +110,13 @@ type InspectorPort struct {
 	Kind  string `json:"kind"`
 	State string `json:"state"`
 	LAG   string `json:"lag_port_id,omitempty"`
+	// B3-R06 detail (loaded at refresh; see inspector.go).
+	Members     []string        `json:"lag_members,omitempty"`
+	Index       *IndexWindow    `json:"if_index"`
+	Component   *PortComponent  `json:"component,omitempty"`
+	Bindings    []PortBinding   `json:"bindings,omitempty"`
+	Operational PortOperational `json:"operational"`
+	History     []HistoryLink   `json:"history,omitempty"`
 }
 
 type nodeMeta struct {
@@ -117,6 +125,9 @@ type nodeMeta struct {
 	ChassisID           string
 	SysObjectID         string
 	Ports               []InspectorPort
+	Components          []DeviceComponent
+	Freshness           *Freshness
+	Infra               *InfraExcerpt
 }
 
 // Inspector is the unified Inspector body of one node: the node, its
@@ -131,10 +142,18 @@ type Inspector struct {
 	ChassisID           string          `json:"chassis_id,omitempty"`
 	SysObjectID         string          `json:"sys_object_id,omitempty"`
 	Ports               []InspectorPort `json:"ports,omitempty"`
-	Seq                 int64           `json:"seq"`
-	Version             int64           `json:"version"`
-	ComputedAt          string          `json:"computed_at"`
-	ValidUntil          string          `json:"valid_until"`
+	// Components are the active stack members / modules (serials only
+	// with identity values); Freshness the latest accepted collection;
+	// Infra the device's part of the B2 snapshot; History the read-only
+	// history queries of the device.
+	Components []DeviceComponent `json:"components"`
+	Freshness  *Freshness        `json:"freshness"`
+	Infra      *InfraExcerpt     `json:"infra"`
+	History    []HistoryLink     `json:"history"`
+	Seq        int64             `json:"seq"`
+	Version    int64             `json:"version"`
+	ComputedAt string            `json:"computed_at"`
+	ValidUntil string            `json:"valid_until"`
 }
 
 // Inspect returns the Inspector body of a node (no I/O).
@@ -160,6 +179,21 @@ func (p *Published) Inspect(id string, identityValues bool) (json.RawMessage, bo
 			in.Serial = m.Serial
 			in.ChassisID = m.ChassisID
 		}
+		for _, c := range m.Components {
+			if !identityValues {
+				c.Serial = ""
+			}
+			in.Components = append(in.Components, c)
+		}
+		in.Freshness, in.Infra = m.Freshness, m.Infra
+	}
+	if in.Components == nil {
+		in.Components = []DeviceComponent{}
+	}
+	in.History = []HistoryLink{{Template: "device_scrape_up", Path: metricPath("device_scrape_up", p.Workspace, id, "")}}
+	for _, t := range in.Ping {
+		in.History = append(in.History, HistoryLink{Template: "ping_history",
+			Path: "/api/v2/workspaces/" + url.PathEscape(p.Workspace) + "/ping/history?" + url.Values{"target": {t.Key}, "range": {"1h"}}.Encode()})
 	}
 	seen := map[string]bool{}
 	for _, e := range p.Edges {
@@ -204,8 +238,10 @@ type Runtime struct {
 	Ping     PingSource
 	ARP      ARPLookup
 	FDB      FDBLookup
-	Now      func() time.Time
-	Logger   *slog.Logger
+	// Infra is the B2 snapshot the Inspector excerpts (optional).
+	Infra  InfraSource
+	Now    func() time.Time
+	Logger *slog.Logger
 	// RedactKey tokenises identity values for readers without them.
 	RedactKey []byte
 
@@ -419,9 +455,19 @@ func (r *Runtime) RefreshOne(ctx context.Context, ws string) error {
 		if meta, err = loadNodeMeta(ctx, tx, ws, g, lags); err != nil {
 			return err
 		}
+		if err = loadInspectorDetail(ctx, tx, ws, g, meta, lags); err != nil {
+			return err
+		}
 		serverAddrs, swPorts, err = loadAttachIndex(ctx, tx, ws, g, lags)
 		return err
 	})
+	if err == nil {
+		var snap *infra.Snapshot
+		if r.Infra != nil {
+			snap, _ = r.Infra(ws)
+		}
+		applyInfra(meta, snap)
+	}
 	if err == nil && r.ARP != nil && r.FDB != nil && len(serverAddrs) > 0 {
 		if aerr := AttachServers(ctx, ws, g, serverAddrs, swPorts, r.ARP, r.FDB, now); aerr != nil && r.Logger != nil {
 			r.Logger.Warn("topology server attach failed", "workspace", ws, "error", aerr.Error())
