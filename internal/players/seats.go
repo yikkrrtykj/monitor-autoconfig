@@ -180,6 +180,11 @@ func BuildWithDiscovery(ctx context.Context, ws string, c Config, disc DiscoverR
 	kept, dropped := Dedupe(disc.Static, disc.Wired, disc.Wireless)
 	var entries []SeatEntry
 	for _, e := range kept {
+		if why, occ := disc.Occupied[e.Address]; occ {
+			entries = append(entries, SeatEntry{Entry: e, Status: StatusStale, Reasons: []string{"player_target_" + why},
+				Position: PositionUnknown, LatencyLevel: "unknown"})
+			continue
+		}
 		entries = append(entries, SeatEntry{Entry: e, Probed: true})
 	}
 	for _, e := range dropped {

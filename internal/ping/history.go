@@ -161,6 +161,15 @@ type HistorySeries struct {
 	Job      string           `json:"job"`
 	Group    string           `json:"group"`
 	Segments []HistorySegment `json:"segments"`
+	// Unattributed are the ranges of the request whose ownership by the
+	// Workspace could not be proven: unavailable, never read (B3-R2-3).
+	Unattributed []TimeRange `json:"unattributed,omitempty"`
+}
+
+// TimeRange is a half-open time range [From, To).
+type TimeRange struct {
+	From string `json:"from"`
+	To   string `json:"to"`
 }
 
 // HistoryResult is a whole history read.
@@ -168,6 +177,11 @@ type HistoryResult struct {
 	Start  string          `json:"start"`
 	End    string          `json:"end"`
 	Series []HistorySeries `json:"series"`
+
+	// effStart and digests are the windows the read used: every caller
+	// (Singleflight waiters included) revalidates them after the read.
+	effStart time.Time
+	digests  map[string]string
 }
 
 // Window is one address window of a target (a generation for custom DNS).
@@ -525,7 +539,10 @@ func (h *Historian) Read(ctx context.Context, ws string, v *View, req HistoryReq
 		h.mu.Lock()
 		h.totalWait--
 		h.mu.Unlock()
-		return fl.res, fl.err
+		if fl.err != nil {
+			return fl.res, fl.err
+		}
+		return fl.res, h.revalidate(ctx, ws, v, req, fl.res)
 	}
 
 	select {
@@ -553,7 +570,50 @@ func (h *Historian) Read(ctx context.Context, ws string, v *View, req HistoryReq
 	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), h.Timeout)
 	defer cancel()
 	fl.res, fl.err = h.readUncached(fctx, ws, v, req, interval)
-	return fl.res, fl.err
+	if fl.err != nil {
+		return fl.res, fl.err
+	}
+	return fl.res, h.revalidate(fctx, ws, v, req, fl.res)
+}
+
+// revalidate recomputes the actual windows of every read target after the
+// Prometheus read and fails the read when any differs from the windows the
+// read used (binding, holder or authorization window changed).
+func (h *Historian) revalidate(ctx context.Context, ws string, v *View, req HistoryRequest, res HistoryResult) error {
+	if len(res.digests) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, h.Timeout)
+	defer cancel()
+	for _, k := range req.Keys {
+		want, ok := res.digests[k]
+		if !ok {
+			continue
+		}
+		meta, err := h.resolveMeta(ctx, ws, v, k)
+		if err != nil {
+			return apperr.New(apperr.CodeConflict, "target attribution changed during history read")
+		}
+		wins, err := h.resolveWindows(ctx, ws, meta, res.effStart, req.End)
+		if err != nil {
+			if apperr.As(err).Code == apperr.CodeUnavailable {
+				return err
+			}
+			return apperr.New(apperr.CodeConflict, "target attribution changed during history read")
+		}
+		if windowsDigest(wins) != want {
+			return apperr.New(apperr.CodeConflict, "target attribution changed during history read")
+		}
+	}
+	return nil
+}
+
+func windowsDigest(wins []Window) string {
+	hs := sha256.New()
+	for _, w := range wins {
+		fmt.Fprintf(hs, "%d|%s|%s|%s|%t|%t\n", w.Generation, w.Address, timefmt.Format(w.From), timefmt.Format(w.To), w.ExcludeFrom, w.EndExclusive)
+	}
+	return hex.EncodeToString(hs.Sum(nil))
 }
 
 func (h *Historian) readUncached(ctx context.Context, ws string, v *View, req HistoryRequest, interval func(job string) time.Duration) (HistoryResult, error) {
@@ -585,7 +645,12 @@ func (h *Historian) readUncached(ctx context.Context, ws string, v *View, req Hi
 		if err != nil {
 			return out, err
 		}
-		hs := HistorySeries{Key: t.Key, Name: t.Name, Job: t.Job, Group: t.Group, Segments: []HistorySegment{}}
+		if out.digests == nil {
+			out.effStart, out.digests = effStart, map[string]string{}
+		}
+		out.digests[k] = windowsDigest(wins)
+		hs := HistorySeries{Key: t.Key, Name: t.Name, Job: t.Job, Group: t.Group, Segments: []HistorySegment{},
+			Unattributed: unattributed(wins, effStart, req.End)}
 		iv := 2 * time.Second
 		if interval != nil {
 			if d := interval(t.Job); d > 0 {
@@ -803,7 +868,7 @@ func (h *Historian) resolveWindows(ctx context.Context, ws string, meta historyT
 			from := maxTime(effStart, ow.from)
 			to := reqEnd
 			endExcl := false
-			if !ow.to.IsZero() && ow.to.Before(reqEnd) {
+			if !ow.to.IsZero() && !ow.to.After(reqEnd) {
 				to = ow.to
 				endExcl = true
 			}
@@ -918,6 +983,18 @@ func (h *Historian) resolveWindows(ctx context.Context, ws string, meta historyT
 			}
 		}
 	}
+	// Persisted authorization (B3-R2-3): seat bindings for a player target,
+	// configured target windows otherwise; other Workspaces' windows on the
+	// same address are subtracted. Without a store (unit tests only) the
+	// legacy whole-range behaviour applies.
+	st := h.store()
+	var authOwn, authOthers []infra.Interval
+	if st != nil {
+		var err error
+		if authOwn, authOthers, err = authWindows(ctx, st, ws, t, effStart, reqEnd); err != nil {
+			return nil, apperr.New(apperr.CodeUnavailable, "attribution unavailable")
+		}
+	}
 	if h.Attributor != nil {
 		b, err := h.Attributor.Resolve(ctx, ws, []infra.Subject{{Key: t.Key, Address: t.Address}}, []string{t.Address}, effStart, reqEnd)
 		if err != nil {
@@ -927,6 +1004,7 @@ func (h *Historian) resolveWindows(ctx context.Context, ws string, meta historyT
 			return nil, apperr.New(apperr.CodeConflict, "workspace is inactive")
 		}
 		bd := b.Get(t.Key)
+		others := append(append([]infra.Interval(nil), bd.Others...), authOthers...)
 		if mayBindB0Device(t.Category) {
 			if bd.State == infra.BindingBound {
 				var out []Window
@@ -937,11 +1015,11 @@ func (h *Historian) resolveWindows(ctx context.Context, ws string, meta historyT
 					from := maxTime(effStart, sg.From)
 					to := reqEnd
 					endExcl := false
-					if !sg.To.IsZero() && sg.To.Before(reqEnd) {
+					if !sg.To.IsZero() && !sg.To.After(reqEnd) {
 						to = sg.To
 						endExcl = true
 					}
-					out = append(out, subtractIntervals(Window{Address: t.Address, From: from, To: to, EndExclusive: endExcl}, bd.Others)...)
+					out = append(out, subtractIntervals(Window{Address: t.Address, From: from, To: to, EndExclusive: endExcl}, others)...)
 				}
 				return out, nil
 			}
@@ -956,11 +1034,17 @@ func (h *Historian) resolveWindows(ctx context.Context, ws string, meta historyT
 		if !queried {
 			return nil, apperr.New(apperr.CodeConflict, "target holder unverified")
 		}
+		if st != nil {
+			return intervalWindows(t.Address, authOwn, others, effStart, reqEnd), nil
+		}
 		wins := subtractIntervals(Window{Address: t.Address, From: effStart, To: reqEnd}, bd.Others)
 		if len(wins) == 0 && postOtherHeld(ws, holders) {
 			return nil, apperr.New(apperr.CodeConflict, "target is not attributable to this workspace")
 		}
 		return wins, nil
+	}
+	if st != nil {
+		return intervalWindows(t.Address, authOwn, authOthers, effStart, reqEnd), nil
 	}
 	return []Window{{Address: t.Address, From: effStart, To: reqEnd}}, nil
 }
@@ -1398,6 +1482,13 @@ func WriteCSV(w io.Writer, r HistoryResult) error {
 			}
 			cw.Flush()
 			if err := cw.Error(); err != nil {
+				return err
+			}
+		}
+		// Ranges whose ownership is not proven: listed, never filled.
+		for _, u := range s.Unattributed {
+			row := []string{csvSafe(s.Key), csvSafe(s.Name), s.Job, "", "", "unattributed", u.From, u.To, "false", "", "", "", "", "", "", "", ""}
+			if err := cw.Write(row); err != nil {
 				return err
 			}
 		}

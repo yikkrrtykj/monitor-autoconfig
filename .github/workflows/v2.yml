@@ -120,6 +120,10 @@ jobs:
             go test -mod=readonly -count=1 -v -run '^TestRealPrometheusB3R01$' ./internal/ping | tee "$RUNNER_TEMP/ping-r01.log"
           grep -qx -- '--- PASS: TestRealPrometheusB3R01 ([0-9.]*s)' "$RUNNER_TEMP/ping-r01.log"
           grep -q 'B3-R01 real Prometheus isolation violations: 0' "$RUNNER_TEMP/ping-r01.log"
+          MONITOR_V2_PROM_RELEASE="$RUNNER_TEMP/prometheus-${PROM_VERSION}.linux-amd64" \
+            go test -mod=readonly -count=1 -v -run '^TestRealPrometheusB3R2PlayerAddressReuse$' ./internal/ping | tee "$RUNNER_TEMP/ping-r2.log"
+          grep -qx -- '--- PASS: TestRealPrometheusB3R2PlayerAddressReuse ([0-9.]*s)' "$RUNNER_TEMP/ping-r2.log"
+          grep -q 'B3-R2 real Prometheus player reuse violations: 0' "$RUNNER_TEMP/ping-r2.log"
       - name: Download pinned Blackbox Exporter (checksum verified)
         if: matrix.version == '2.53.1'
         env:
@@ -228,7 +232,7 @@ jobs:
           bin="$RUNNER_TEMP/monitor"
           printf '{"data_dir":"%s/data","listen":"127.0.0.1:18391"}\n' "$work" > "$work/config.json"
           "$bin" version | grep -Fx "$GITHUB_SHA"
-          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=14'
+          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=15'
           printf 'ci-only-password-%s\n' "$RANDOM$RANDOM" > "$work/pw"
           "$bin" user-create -config "$work/config.json" -username admin < "$work/pw" > /dev/null
           "$bin" user-grant -config "$work/config.json" -username admin -role admin
@@ -291,7 +295,7 @@ jobs:
            "topology":{"enabled":true,"refresh_seconds":5}}}}
           JSON
           printf '{"data_dir":"%s/data","listen":"127.0.0.1:18392","monitor_enabled":true,"monitor_file":"%s/monitor.json","prometheus_url":"http://127.0.0.1:9"}\n' "$work" "$work" > "$work/config.json"
-          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=14'
+          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=15'
           printf 'ci-only-password-%s\n' "$RANDOM$RANDOM" > "$work/pw"
           "$bin" user-create -config "$work/config.json" -username admin < "$work/pw" > /dev/null
           "$bin" user-grant -config "$work/config.json" -username admin -role admin

@@ -416,6 +416,7 @@ func (r *Runtime) Refresh(ctx context.Context) {
 		if r.Validator != nil && len(nextTargets) > 0 {
 			var dropped map[string]string
 			nextTargets, dropped, verr = r.Validator.ValidatePlayerTargets(ctx, j.ws, nextTargets)
+			disc.Occupied = dropped
 			for _, addr := range sortedKeys(dropped) {
 				disc.Warnings = append(disc.Warnings, "player_target_"+dropped[addr]+":"+addr)
 			}

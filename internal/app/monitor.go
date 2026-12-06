@@ -52,6 +52,11 @@ func (a *App) applyMonitorFile(ctx context.Context) {
 	// Players first: the next Ping refresh probes the new player targets.
 	a.Players.Apply(pcfgs)
 	a.Ping.Apply(keep)
+	// Authorization windows of the configured targets (history reads only
+	// inside them); retried on every reload.
+	if err := ping.SyncTargetWindows(ctx, a.Store, keep, time.Now()); err != nil {
+		a.Logger.Warn("ping target windows not persisted", "error", err.Error())
+	}
 	a.Topology.Apply(tcfgs)
 	ids := make([]string, 0, len(keep))
 	activeSet := make(map[string]bool, len(keep))

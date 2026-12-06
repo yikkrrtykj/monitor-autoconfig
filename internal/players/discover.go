@@ -54,6 +54,9 @@ type DiscoverResult struct {
 	// and port identity); PinsUnavailable: they could not be read.
 	Pins            map[SeatKey]SeatPortMeta
 	PinsUnavailable bool
+	// Occupied are discovered addresses the occupancy check refused (held
+	// by another Workspace or domain): never probed, never bound.
+	Occupied map[string]string
 }
 
 // Seat port origins: an operator-configured seat port, or a candidate
