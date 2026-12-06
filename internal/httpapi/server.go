@@ -23,6 +23,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/live"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
@@ -54,6 +55,9 @@ type Route struct {
 	Scope   Scope
 	Action  auth.Action
 	Handler func(w http.ResponseWriter, r *http.Request, rc *requestContext) error
+	// Stream routes (SSE) are not bounded by RequestTimeout; they bound
+	// each write instead and end on revocation or shutdown.
+	Stream bool
 }
 
 // Deps are the services the API uses.
@@ -85,6 +89,10 @@ type Deps struct {
 	Custom  *ping.CustomStore
 	History *ping.Historian
 	Players PlayersView
+	// Live is the unified snapshot composer and event source (B3-7/8);
+	// SSE bounds the streams.
+	Live *live.Composer
+	SSE  SSEOptions
 	// Topology is the published view; TopologyLog its change log and
 	// replay (bounded history reads).
 	Topology    TopologyView
@@ -111,6 +119,7 @@ type Server struct {
 	routes  []Route
 	mux     *http.ServeMux
 	cursors cursorCodec
+	sse     sseLimiter
 }
 
 type requestContext struct {
@@ -182,6 +191,9 @@ func (w *statusWriter) WriteHeader(status int) {
 	w.ResponseWriter.WriteHeader(status)
 }
 
+// Unwrap lets http.ResponseController reach Flush and write deadlines.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func clientAddress(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -197,6 +209,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, route Route) {
 	sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 	rc := &requestContext{id: requestID(r)}
 	ctx, cancel := context.WithTimeout(r.Context(), s.deps.RequestTimeout)
+	if route.Stream {
+		ctx, cancel = context.WithCancel(r.Context())
+	}
 	defer cancel()
 	r = r.WithContext(ctx)
 	defer func() {

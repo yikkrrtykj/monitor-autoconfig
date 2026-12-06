@@ -25,6 +25,8 @@ type Published struct {
 	PingVersion      int64  `json:"ping_version"`
 	ComputedAt       string `json:"computed_at"`
 	ValidUntil       string `json:"valid_until"`
+	// ComputeMs is the derivation's wall time (FDB evidence included).
+	ComputeMs float64 `json:"compute_ms"`
 	View
 
 	validUntil            time.Time
@@ -209,9 +211,10 @@ func (r *Runtime) Refresh(ctx context.Context) {
 			continue
 		}
 		now := r.now()
+		began := time.Now()
 		v := Build(ctx, j.ws, j.cfg, pv.Targets, r.FDB, now)
 		p := &Published{Workspace: j.ws, ConfigGeneration: j.gen, PingVersion: pv.Version, ComputedAt: timefmt.Format(now),
-			View: v, validUntil: pv.ValidUntilTime()}
+			View: v, validUntil: pv.ValidUntilTime(), ComputeMs: float64(time.Since(began).Microseconds()) / 1000}
 		p.ValidUntil = timefmt.Format(p.validUntil)
 		r.mu.Lock()
 		st = r.ws[j.ws]

@@ -78,6 +78,9 @@ type View struct {
 	CustomRevision   int64             `json:"custom_revision"`
 	Publication      string            `json:"publication"`
 	SourceErrors     map[string]string `json:"source_errors"`
+	// ComputeMs is the refresh's wall time (Prometheus, DNS and
+	// computation), measured on the monotonic clock.
+	ComputeMs float64 `json:"compute_ms"`
 
 	validUntil time.Time
 	byKey      map[string]int
@@ -382,6 +385,7 @@ func (r *Runtime) Refresh(ctx context.Context, ws string) {
 		return // a refresh is running; never queue behind it
 	}
 	defer st.run.Unlock()
+	began := time.Now()
 	st.mu.Lock()
 	cfg, gen := st.cfg, st.gen
 	st.mu.Unlock()
@@ -419,7 +423,7 @@ func (r *Runtime) Refresh(ctx context.Context, ws string) {
 	v := &View{Workspace: ws, ConfigGeneration: gen, ComputedAt: timefmt.Format(now), LossPct: cfg.LossPct, RTTMs: cfg.RTTMs,
 		ThresholdSource: cfg.ThresholdSource, Groups: groups, Anomalies: anomalies, Targets: results, Custom: cviews,
 		CustomEnabled: cfg.Custom.Enabled && r.o.Custom != nil, CustomRevision: customRev, SourceErrors: srcErr,
-		validUntil: now.Add(r.o.ValidFor), byKey: map[string]int{}}
+		validUntil: now.Add(r.o.ValidFor), byKey: map[string]int{}, ComputeMs: float64(time.Since(began).Microseconds()) / 1000}
 	if v.Groups == nil {
 		v.Groups = []GroupSummary{}
 	}

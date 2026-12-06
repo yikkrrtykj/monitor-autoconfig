@@ -22,6 +22,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/live"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/players"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
@@ -48,12 +49,15 @@ type App struct {
 	Infra *infra.Runtime
 	// Ping is the B3 Ping runtime and Custom its target store (nil unless
 	// monitor_enabled).
-	Ping            *ping.Runtime
-	Custom          *ping.CustomStore
-	History         *ping.Historian
-	Players         *players.Runtime
-	Topology        *topology.Runtime
-	TopologyLog     *topology.Recorder
+	Ping        *ping.Runtime
+	Custom      *ping.CustomStore
+	History     *ping.Historian
+	Players     *players.Runtime
+	Topology    *topology.Runtime
+	TopologyLog *topology.Recorder
+	// Live composes the unified snapshot and feeds SSE (B3-7/8).
+	Live            *live.Composer
+	health          healthState
 	collectionSched *sched.Scheduler
 	draining        atomic.Bool
 	mode            Mode
@@ -197,6 +201,8 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 		Logger: logger, AllowedOrigins: cfg.AllowedOrigins, AllowedHosts: cfg.AllowedHosts, SecureCookies: cfg.SecureCookies,
 		Ready: a.ready, Collection: collection, Infra: infraView, Ping: pingView, Custom: a.Custom, History: a.History,
 		Players: playersView, Topology: topoView, TopologyLog: topoLog,
+		Live: a.Live, SSE: httpapi.SSEOptions{MaxConnections: cfg.SSEMaxConnections, MaxPerPrincipal: cfg.SSEMaxPerPrincipal,
+			Heartbeat: cfg.SSEHeartbeat.D(), Revalidate: cfg.SSERevalidateInterval.D()},
 	})
 	return a, nil
 }
@@ -326,6 +332,10 @@ func (a *App) Serve(ctx context.Context, ready func(addr string)) error {
 	}
 	a.draining.Store(true)
 	a.Logger.Info("shutting down")
+	if a.Live != nil {
+		// End the event streams first: Shutdown waits for active requests.
+		a.Live.Close()
+	}
 	shutdown, cancel := context.WithTimeout(context.Background(), a.Config.ShutdownTimeout.D())
 	defer cancel()
 	if err := server.Shutdown(shutdown); err != nil {

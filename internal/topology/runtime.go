@@ -74,6 +74,8 @@ type Published struct {
 	Nodes            []NodeView `json:"nodes"`
 	Edges            []Edge     `json:"edges"`
 	PingVersion      int64      `json:"ping_version"`
+	// ComputeMs: load, record and build wall time.
+	ComputeMs float64 `json:"compute_ms"`
 
 	validUntil     time.Time
 	byNode         map[string]int
@@ -267,6 +269,7 @@ func (r *Runtime) RefreshOne(ctx context.Context, ws string) error {
 	cfg, gen := st.cfg, st.gen
 	r.mu.Unlock()
 	now := r.now()
+	began := time.Now()
 	var g Graph
 	err := r.Store.Read(ctx, func(tx *sql.Tx) error {
 		var err error
@@ -323,6 +326,7 @@ func (r *Runtime) RefreshOne(ctx context.Context, ws string) error {
 		p.Nodes = append(p.Nodes, NodeView{Node: n, Status: status, Degree: degree[n.ID]})
 		p.byNode[n.ID] = i
 	}
+	p.ComputeMs = float64(time.Since(began).Microseconds()) / 1000
 	r.mu.Lock()
 	if st = r.ws[ws]; st == nil || st.gen != gen {
 		r.mu.Unlock()

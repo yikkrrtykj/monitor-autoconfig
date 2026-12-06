@@ -8,6 +8,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/live"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/players"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/topology"
@@ -52,6 +53,11 @@ func (a *App) applyMonitorFile(ctx context.Context) {
 	a.Players.Apply(pcfgs)
 	a.Ping.Apply(keep)
 	a.Topology.Apply(tcfgs)
+	ids := make([]string, 0, len(keep))
+	for _, c := range keep {
+		ids = append(ids, c.WorkspaceID)
+	}
+	a.Live.SetWorkspaces(ids)
 }
 
 // runMonitor applies the monitor file at start and every reload interval
@@ -63,6 +69,7 @@ func (a *App) runMonitor(ctx context.Context) {
 	// Topology: each Workspace refreshes on its own period; the tick only
 	// checks which are due.
 	go a.Topology.Run(ctx, time.Second)
+	go a.runLive(ctx)
 	tick := time.NewTicker(a.Config.CollectionReloadInterval.D())
 	defer tick.Stop()
 	for {
@@ -101,5 +108,25 @@ func (a *App) newMonitor() error {
 	a.Players.Ping = a.Ping
 	a.TopologyLog = &topology.Recorder{Store: a.Store}
 	a.Topology = &topology.Runtime{Store: a.Store, Recorder: a.TopologyLog, Ping: a.Ping, Logger: a.Logger}
+	a.Live = live.NewComposer(a.liveSources(), nil)
 	return nil
+}
+
+// LiveComposeInterval is the unified snapshot composition tick: it only
+// compares published versions, so it is cheap.
+const LiveComposeInterval = 500 * time.Millisecond
+
+// runLive composes the unified snapshot until ctx ends.
+func (a *App) runLive(ctx context.Context) {
+	t := time.NewTicker(LiveComposeInterval)
+	defer t.Stop()
+	for {
+		a.Live.Compose()
+		select {
+		case <-ctx.Done():
+			a.Live.Close()
+			return
+		case <-t.C:
+		}
+	}
 }
