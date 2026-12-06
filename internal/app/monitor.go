@@ -151,6 +151,8 @@ func (a *App) newMonitor() error {
 		Logger:          a.Logger,
 	}
 	a.Ping.SetPlayers(a.Players)
+	// Player targets are checked for occupancy before any file write.
+	a.Players.Validator = a.Ping
 	a.Players.Ping = a.Ping
 	a.TopologyLog = &topology.Recorder{Store: a.Store}
 	a.Topology = &topology.Runtime{Store: a.Store, Recorder: a.TopologyLog, Ping: a.Ping, Logger: a.Logger,

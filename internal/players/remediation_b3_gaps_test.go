@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -38,7 +39,7 @@ func TestB3R04UnconfirmedAndStaleARPNotDiscovered(t *testing.T) {
 	}}
 	loc := func(ifIndex int) []collect.FDBEvidenceLocation {
 		return []collect.FDBEvidenceLocation{{
-			FDBLocation: snmp.FDBLocation{Address: "192.0.2.10", IfIndex: ifIndex, ObservedAt: now.Add(-15 * time.Second)},
+			FDBLocation: snmp.FDBLocation{Address: "192.0.2.10", DeviceID: "sw-1", BootEpoch: "ep-1", IfIndex: ifIndex, PortID: "p-" + strconv.Itoa(ifIndex), PortMapped: true, ObservedAt: now.Add(-15 * time.Second)},
 			Evidence:    inventory.FDBEvidence{Level: inventory.FDBConfirmed, PortRole: inventory.PortRoleEdge, IdentityEvidence: "physical_identity"},
 		}}
 	}

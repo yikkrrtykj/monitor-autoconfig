@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -24,7 +25,9 @@ func (f fakeFDB) LookupFDBEvidence(_ context.Context, _, mac string, _ inventory
 }
 
 func loc(dev string, idx int, level, role string) collect.FDBEvidenceLocation {
-	return collect.FDBEvidenceLocation{FDBLocation: snmp.FDBLocation{Address: dev, IfIndex: idx}, Evidence: inventory.FDBEvidence{Level: level, PortRole: role}}
+	// The collector attributes a location to a stable device and port.
+	return collect.FDBEvidenceLocation{FDBLocation: snmp.FDBLocation{Address: dev, DeviceID: "dev-" + dev, IfIndex: idx, PortID: fmt.Sprintf("p-%s-%d", dev, idx), PortMapped: true},
+		Evidence: inventory.FDBEvidence{Level: level, PortRole: role}}
 }
 
 func f64(v float64) *float64 { return &v }

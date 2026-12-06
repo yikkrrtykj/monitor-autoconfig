@@ -64,6 +64,8 @@ type SeatPort struct {
 	Seat    int    `json:"seat"`
 	Device  string `json:"device"` // the stage switch's management address
 	IfIndex int    `json:"if_index"`
+	// Origin is set by discovery (configured or ifalias_candidate).
+	Origin string `json:"origin,omitempty"`
 }
 
 // Config is the validated configuration.
@@ -142,7 +144,7 @@ func Parse(raw json.RawMessage) (Config, error) {
 	ports := map[string]bool{}
 	for _, sp := range f.SeatPorts {
 		a, err := netip.ParseAddr(sp.Device)
-		if err != nil || sp.Team < 1 || sp.Team > MaxTeam || sp.Seat < 1 || sp.Seat > MaxSeat || sp.IfIndex < 1 {
+		if err != nil || sp.Team < 1 || sp.Team > MaxTeam || sp.Seat < 1 || sp.Seat > MaxSeat || sp.IfIndex < 1 || sp.Origin != "" {
 			return c, errors.New("players: invalid seat port")
 		}
 		sp.Device = a.String()

@@ -71,6 +71,24 @@ type SeatEntry struct {
 	LatencyLevel string        `json:"latency_level"`
 	// Probed: the entry is a player-ping target (V1 dedupe kept it).
 	Probed bool `json:"probed"`
+
+	// boundDevice / boundPort: the stable identity of the seat port that
+	// confirmed the position (persisted with the seat binding).
+	boundDevice, boundPort string
+	// keepBinding: the confirmed binding in force stays unchanged (port
+	// replaced under the same name and ifIndex).
+	keepBinding bool
+}
+
+// posInput is the seat evidence context of one entry.
+type posInput struct {
+	meta      SeatPortMeta
+	down      bool
+	arpAt     time.Time
+	pin       SeatPortMeta
+	hasPin    bool
+	pinsUnav  bool
+	seatPorts map[string]bool // device#ifIndex of every seat port
 }
 
 // LocationRef is one classified FDB location of an entry's MAC.
@@ -201,13 +219,21 @@ func BuildWithDiscovery(ctx context.Context, ws string, c Config, disc DiscoverR
 		}
 	}
 	pol := inventory.FDBEvidencePolicy{FDBIDs: c.FDBIDs, MaxAge: c.FDBMaxAge}
+	seatPortSet := make(map[string]bool, len(seatPorts))
+	for _, sp := range seatPorts {
+		seatPortSet[sp.Device+"#"+strconv.Itoa(sp.IfIndex)] = true
+	}
 	for i := range entries {
 		se := &entries[i]
 		if !se.Probed {
 			continue
 		}
-		sp, hasPort := seatPorts[SeatKey{se.Team, se.Seat}]
-		se.position(ctx, ws, sp, hasPort, fdb, pol, now, &v)
+		sk := SeatKey{se.Team, se.Seat}
+		sp, hasPort := seatPorts[sk]
+		pin, hasPin := disc.Pins[sk]
+		in := posInput{meta: disc.SeatPortMeta[sk], down: disc.DownPorts[sk], arpAt: disc.ARPObservedAt[se.Address],
+			pin: pin, hasPin: hasPin && se.Network == NetworkWired, pinsUnav: disc.PinsUnavailable, seatPorts: seatPortSet}
+		se.position(ctx, ws, sp, hasPort, in, fdb, pol, now, &v)
 		se.health(byAddr[se.Address], byAddr)
 		switch {
 		case se.MAC != "" && len(macSeats[se.MAC]) > 1:
@@ -379,9 +405,12 @@ func (se *SeatEntry) health(r ping.Result, _ map[string]ping.Result) {
 
 // position checks the entry's seat with every classified FDB location of
 // its MAC: confirmed only when the MAC is confirmed on the seat's edge port
-// and on no other edge port; LAG, uplink and shared (trunk) ports are never
-// a seat.
-func (se *SeatEntry) position(ctx context.Context, ws string, sp SeatPort, hasPort bool, fdb FDBLookup, pol inventory.FDBEvidencePolicy, now time.Time, v *View) {
+// (stable DeviceID/PortID equal to the collected seat port's, observed
+// within EvidenceSkewMax of the ARP observation) and on no other edge
+// port, with no weak evidence on another seat port, the seat link not
+// known down, and no confirmed binding in force on another port identity;
+// LAG, uplink and shared (trunk) ports are never a seat.
+func (se *SeatEntry) position(ctx context.Context, ws string, sp SeatPort, hasPort bool, in posInput, fdb FDBLookup, pol inventory.FDBEvidencePolicy, now time.Time, v *View) {
 	switch {
 	case se.MAC == "":
 		se.Position, se.PositionReasons = PositionDeclared, []string{"no_mac_binding"}
@@ -407,20 +436,42 @@ func (se *SeatEntry) position(ctx context.Context, ws string, sp SeatPort, hasPo
 		se.Position, se.PositionReasons = PositionUnknown, []string{"fdb_lookup_failed"}
 		return
 	}
-	var onSeat, elsewhere, suspectSeat, nonEdge int
+	var onSeat, elsewhere, suspectSeat, nonEdge, otherSeatWeak int
+	var weak []string
+	var idDev, idPort string
+	seatKey := sp.Device + "#" + strconv.Itoa(sp.IfIndex)
 	for _, l := range locs {
 		on := hasPort && l.Address == sp.Device && l.IfIndex == sp.IfIndex
 		ref := LocationRef{Device: l.Address, IfIndex: l.IfIndex, OnSeat: on, Level: l.Evidence.Level, Role: l.Evidence.PortRole}
 		se.Evidence = append(se.Evidence, ref)
+		pk := l.Address + "#" + strconv.Itoa(l.IfIndex)
 		switch {
+		case on && in.down:
+			weak = append(weak, "seat_port_link_down")
 		case ref.Level == inventory.FDBConfirmed && ref.OnSeat:
-			onSeat++
+			switch {
+			case !l.PortMapped || l.DeviceID == "" || l.PortID == "":
+				suspectSeat++
+				weak = append(weak, "seat_port_identity_unknown")
+			case in.meta.PortID != "" && (in.meta.DeviceID != l.DeviceID || in.meta.PortID != l.PortID):
+				suspectSeat++
+				weak = append(weak, "seat_port_identity_mismatch")
+			case !in.arpAt.IsZero() && absDur(l.ObservedAt.Sub(in.arpAt)) > EvidenceSkewMax:
+				suspectSeat++
+				weak = append(weak, "observation_time_skew")
+			default:
+				onSeat++
+				idDev, idPort = l.DeviceID, l.PortID
+			}
 		case ref.Level == inventory.FDBConfirmed:
 			elsewhere++
 		case ref.Level == inventory.FDBSuspected && ref.OnSeat:
 			suspectSeat++
 		case ref.Level == inventory.FDBSuspected:
 			nonEdge++
+			if in.seatPorts[pk] && pk != seatKey {
+				otherSeatWeak++
+			}
 		}
 	}
 	switch {
@@ -428,10 +479,22 @@ func (se *SeatEntry) position(ctx context.Context, ws string, sp SeatPort, hasPo
 		se.Position, se.PositionReasons = PositionConflict, []string{"mac_confirmed_on_other_edge_port"}
 	case se.Source == "wireless_scan":
 		se.Position, se.PositionReasons = PositionDeclared, []string{"wireless_mac_matched"}
+	case onSeat > 0 && otherSeatWeak > 0:
+		se.Position, se.PositionReasons = PositionSuspected, []string{"conflicting_evidence_on_other_seat_port"}
+	case onSeat > 0 && in.pinsUnav:
+		se.Position, se.PositionReasons = PositionSuspected, []string{"seat_binding_unverified"}
+	case onSeat > 0 && in.hasPin && (in.pin.DeviceID != idDev || in.pin.PortID != idPort):
+		// Same seat, another physical port: the confirmed binding stays
+		// until the player leaves the seat; never silently rebound.
+		se.Position, se.PositionReasons = PositionSuspected, []string{"seat_port_replaced"}
+		se.keepBinding = true
 	case onSeat > 0:
 		se.Position = PositionConfirmed
+		se.boundDevice, se.boundPort = idDev, idPort
 	case suspectSeat > 0:
-		se.Position, se.PositionReasons = PositionSuspected, []string{"weak_evidence_on_seat_port"}
+		se.Position, se.PositionReasons = PositionSuspected, append([]string{"weak_evidence_on_seat_port"}, uniq(weak)...)
+	case len(weak) > 0:
+		se.Position, se.PositionReasons = PositionUnknown, uniq(weak)
 	case nonEdge > 0:
 		se.Position, se.PositionReasons = PositionUnknown, []string{"only_non_edge_locations"}
 	case len(locs) > 0:
@@ -439,4 +502,16 @@ func (se *SeatEntry) position(ctx context.Context, ws string, sp SeatPort, hasPo
 	default:
 		se.Position, se.PositionReasons = PositionUnknown, []string{"mac_not_learned"}
 	}
+}
+
+func uniq(xs []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, x := range xs {
+		if !seen[x] {
+			seen[x] = true
+			out = append(out, x)
+		}
+	}
+	return out
 }

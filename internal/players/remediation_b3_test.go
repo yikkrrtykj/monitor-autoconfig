@@ -116,11 +116,11 @@ func TestB3R04DynamicWiredWirelessBindingsAndTargetDir(t *testing.T) {
 	fdb := fakeFDBEvidence{
 		byMAC: map[string][]collect.FDBEvidenceLocation{
 			"02:00:00:00:01:01": {{
-				FDBLocation: snmp.FDBLocation{Address: "192.0.2.10", IfIndex: 10101, ObservedAt: now.Add(-25 * time.Second)},
+				FDBLocation: snmp.FDBLocation{Address: "192.0.2.10", DeviceID: "sw-1", BootEpoch: "ep-1", IfIndex: 10101, PortID: "p-10101", PortMapped: true, ObservedAt: now.Add(-25 * time.Second)},
 				Evidence:    inventory.FDBEvidence{Level: inventory.FDBConfirmed, PortRole: inventory.PortRoleEdge, IdentityEvidence: "physical_identity"},
 			}},
 			"02:00:00:00:01:02": {{
-				FDBLocation: snmp.FDBLocation{Address: "192.0.2.10", IfIndex: 10102, ObservedAt: now.Add(-25 * time.Second)},
+				FDBLocation: snmp.FDBLocation{Address: "192.0.2.10", DeviceID: "sw-1", BootEpoch: "ep-1", IfIndex: 10102, PortID: "p-10102", PortMapped: true, ObservedAt: now.Add(-25 * time.Second)},
 				Evidence:    inventory.FDBEvidence{Level: inventory.FDBSuspected, PortRole: inventory.PortRoleEdge, IdentityEvidence: "continuity_only"},
 			}},
 		},

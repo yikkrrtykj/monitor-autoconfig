@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -112,6 +113,9 @@ type wsState struct {
 	pubStatus  PublicationStatus
 	pubDigest  string
 	pubAttempt time.Time
+	// pubGen is the generation whose target set the file durably holds
+	// (published or revoked); any other value forces a publish.
+	pubGen int64
 }
 
 // Runtime derives the players view of each Workspace from its published
@@ -126,10 +130,25 @@ type Runtime struct {
 	ActiveWorkspace func(context.Context, string) (bool, error)
 	Now             func() time.Time
 	Logger          *slog.Logger
+	// Validator checks, before a file is written, that no player target is
+	// occupied by another Workspace or another domain (configured or
+	// custom targets, B0 device holders); nil: no occupancy check.
+	Validator PlayerTargetValidator
 
-	mu  sync.Mutex
-	ws  map[string]*wsState
-	gen int64
+	// commit serialises the configuration generation check with every
+	// file write and seat binding write (Apply holds it too).
+	commit        sync.Mutex
+	mu            sync.Mutex
+	ws            map[string]*wsState
+	gen           int64
+	pendingRevoke map[string]string
+	orphanErrs    map[string]string
+}
+
+// PlayerTargetValidator returns the targets free to publish and the
+// dropped ones with their reason; an error means nothing was verified.
+type PlayerTargetValidator interface {
+	ValidatePlayerTargets(ctx context.Context, ws string, ts []ping.Target) ([]ping.Target, map[string]string, error)
 }
 
 func cfgEqual(a, b Config) bool {
@@ -202,26 +221,32 @@ func targetsEqual(a, b []ping.Target) bool {
 }
 
 // Apply replaces the configurations while preserving published views for
-// Workspaces whose players configuration did not change (B3-R06).
+// Workspaces whose players configuration did not change (B3-R06). It runs
+// in the commit section: no refresh writes a file or a seat binding of a
+// replaced or removed configuration once Apply returns, and removal
+// failures are retained and retried (B3-R2-1).
 func (r *Runtime) Apply(cfgs map[string]Config) {
+	r.commit.Lock()
+	defer r.commit.Unlock()
 	r.mu.Lock()
 	if r.ws == nil {
 		r.ws = map[string]*wsState{}
 	}
+	if r.pendingRevoke == nil {
+		r.pendingRevoke = map[string]string{}
+	}
 	r.gen++
-	var removed []string
-	var active []string
 	for ws := range r.ws {
 		if c, ok := cfgs[ws]; !ok || !c.Enabled {
 			delete(r.ws, ws)
-			removed = append(removed, ws)
+			r.pendingRevoke[ws] = ""
 		}
 	}
 	for ws, c := range cfgs {
 		if !c.Enabled {
 			continue
 		}
-		active = append(active, ws)
+		delete(r.pendingRevoke, ws)
 		st := r.ws[ws]
 		if st != nil && cfgEqual(st.cfg, c) {
 			continue
@@ -230,20 +255,74 @@ func (r *Runtime) Apply(cfgs map[string]Config) {
 			st = &wsState{pubStatus: PublicationStatus{State: ping.PublishDisabled}}
 			r.ws[ws] = st
 		}
-		// Configuration changed: invalidate the previous view and reset targets to static.
+		// Configuration changed: invalidate the previous view and reset
+		// targets to static; the file is republished under the new
+		// generation (pubGen differs) even when the target set is equal.
 		st.cfg, st.gen, st.cur, st.built, st.pingGen = c, r.gen, nil, 0, 0
 		st.targets = Targets(c)
 		st.pubDigest = ""
 	}
-	dir := r.TargetDir
 	r.mu.Unlock()
+	r.retryRevokesLocked()
+}
 
-	if dir != nil {
-		for _, ws := range removed {
-			_, _ = dir.Remove(ws)
-		}
-		_ = dir.RevokeOrphans(active)
+// retryRevokesLocked removes the files of removed Workspaces and orphan
+// files; failures stay pending with their error. Caller holds r.commit.
+func (r *Runtime) retryRevokesLocked() {
+	if r.TargetDir == nil {
+		r.mu.Lock()
+		r.pendingRevoke = map[string]string{}
+		r.mu.Unlock()
+		return
 	}
+	r.mu.Lock()
+	var pending, active []string
+	for ws := range r.pendingRevoke {
+		pending = append(pending, ws)
+	}
+	for ws := range r.ws {
+		active = append(active, ws)
+	}
+	r.mu.Unlock()
+	sort.Strings(pending)
+	failed := map[string]string{}
+	for _, ws := range pending {
+		if outcome, err := r.TargetDir.Remove(ws); err != nil || outcome != ping.PublishRevoked {
+			msg := outcome
+			if err != nil {
+				msg = err.Error()
+			}
+			failed[ws] = msg
+			if r.Logger != nil {
+				r.Logger.Warn("revoke player target file failed", "error", msg)
+			}
+		}
+	}
+	orphans := map[string]string{}
+	failedNames := map[string]bool{}
+	for ws := range failed {
+		failedNames[filepath.Base(r.TargetDir.Path(ws))] = true
+	}
+	for name, err := range r.TargetDir.RevokeOrphans(active) {
+		if failedNames[name] {
+			continue // already pending as the removed Workspace's file
+		}
+		orphans[name] = err.Error()
+		if r.Logger != nil {
+			r.Logger.Warn("revoke orphan player target file failed", "file", name, "error", err.Error())
+		}
+	}
+	r.mu.Lock()
+	r.pendingRevoke, r.orphanErrs = failed, orphans
+	r.mu.Unlock()
+}
+
+// PendingRevokes is the number of player target files whose removal failed
+// and is retried on every refresh (removed Workspaces and orphans).
+func (r *Runtime) PendingRevokes() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.pendingRevoke) + len(r.orphanErrs)
 }
 
 // PingTargets implements ping.TargetSource.
@@ -296,6 +375,12 @@ func (r *Runtime) now() time.Time {
 
 // Refresh updates discovery targets and rebuilds Workspaces whose Ping view or targets changed.
 func (r *Runtime) Refresh(ctx context.Context) {
+	r.commit.Lock()
+	if r.PendingRevokes() > 0 {
+		r.retryRevokesLocked()
+	}
+	r.commit.Unlock()
+
 	r.mu.Lock()
 	type job struct {
 		ws  string
@@ -315,24 +400,30 @@ func (r *Runtime) Refresh(ctx context.Context) {
 
 		// Discover active seat ports and dynamic wired/wireless player candidates.
 		disc := Discover(ctx, j.ws, j.cfg, r.ARP, r.SeatPorts, r.FDB, now)
+		if r.Store != nil {
+			pins, err := loadPins(ctx, r.Store, j.ws)
+			if err != nil {
+				disc.Warnings = append(disc.Warnings, "seat_binding_lookup_failed")
+				disc.PinsUnavailable = true
+			}
+			disc.Pins = pins
+		}
 		nextTargets := TargetsFromEntries(disc.Static, disc.Wired, disc.Wireless)
 
-		// Fence against config updates before applying discovered targets and publishing files.
-		r.mu.Lock()
-		st := r.ws[j.ws]
-		if st == nil || st.gen != j.gen {
-			r.mu.Unlock()
-			continue
+		// Occupancy check of every player target before it is offered to
+		// the Ping runtime or written to the file.
+		var verr error
+		if r.Validator != nil && len(nextTargets) > 0 {
+			var dropped map[string]string
+			nextTargets, dropped, verr = r.Validator.ValidatePlayerTargets(ctx, j.ws, nextTargets)
+			for _, addr := range sortedKeys(dropped) {
+				disc.Warnings = append(disc.Warnings, "player_target_"+dropped[addr]+":"+addr)
+			}
 		}
-		targetsChanged := !targetsEqual(st.targets, nextTargets)
-		if targetsChanged {
-			st.targets = nextTargets
-		}
-		needPublish := r.TargetDir != nil && (targetsChanged || st.pubStatus.State != ping.PublishDone && len(nextTargets) > 0)
-		r.mu.Unlock()
 
-		if needPublish && r.TargetDir != nil {
-			r.publishTargets(ctx, j.ws, j.gen, nextTargets, now)
+		targetsChanged, ok := r.commitTargets(ctx, j.ws, j.gen, nextTargets, verr, now)
+		if !ok {
+			continue
 		}
 
 		pv, ok := r.Ping.Get(j.ws)
@@ -341,7 +432,7 @@ func (r *Runtime) Refresh(ctx context.Context) {
 		}
 
 		r.mu.Lock()
-		st = r.ws[j.ws]
+		st := r.ws[j.ws]
 		if st == nil || st.gen != j.gen {
 			r.mu.Unlock()
 			continue
@@ -406,63 +497,128 @@ func (r *Runtime) Refresh(ctx context.Context) {
 		}
 		p.full, p.redacted, p.kiosk = full, red, kiosk
 
-		if r.Store != nil {
-			r.mu.Lock()
-			st = r.ws[j.ws]
-			okGen := st != nil && st.gen == j.gen
-			r.mu.Unlock()
-			if !okGen {
-				continue
-			}
+		// Seat bindings and the published view commit under the
+		// generation fence: a replaced configuration writes neither.
+		r.commit.Lock()
+		r.mu.Lock()
+		st = r.ws[j.ws]
+		okGen := st != nil && st.gen == j.gen
+		r.mu.Unlock()
+		if !okGen {
+			r.commit.Unlock()
+			continue
+		}
+		if r.Store != nil && !disc.PinsUnavailable {
 			if err := syncSeatBindings(ctx, r.Store, j.ws, v, disc.SeatPorts, disc.SeatPortMeta, now); err != nil {
 				if r.Logger != nil {
 					r.Logger.Warn("sync player seat bindings failed", "workspace", j.ws, "error", err.Error())
 				}
 			}
 		}
-
 		r.mu.Lock()
 		if st = r.ws[j.ws]; st != nil && st.gen == j.gen && (st.cur == nil || st.cur.Version < p.Version) {
 			st.cur, st.built, st.pingGen = p, pv.Version, pv.ConfigGeneration
 		}
 		r.mu.Unlock()
+		r.commit.Unlock()
 	}
 }
 
-func (r *Runtime) publishTargets(ctx context.Context, ws string, gen int64, targets []ping.Target, now time.Time) {
-	if r.ActiveWorkspace != nil {
-		if active, err := r.ActiveWorkspace(ctx, ws); err != nil || !active {
-			_, _ = r.TargetDir.Remove(ws)
-			return
-		}
+func sortedKeys(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
 	}
+	sort.Strings(out)
+	return out
+}
+
+// commitTargets applies the validated target set and writes the file in one
+// commit section with the generation check: a replaced or removed
+// configuration never has its targets published after Apply. ok is false
+// when the job is fenced or the Workspace is inactive.
+func (r *Runtime) commitTargets(ctx context.Context, ws string, gen int64, targets []ping.Target, verr error, now time.Time) (changed, ok bool) {
+	r.commit.Lock()
+	defer r.commit.Unlock()
 	r.mu.Lock()
 	st := r.ws[ws]
 	if st == nil || st.gen != gen {
 		r.mu.Unlock()
-		return
+		return false, false
 	}
 	r.mu.Unlock()
 
+	if r.ActiveWorkspace != nil {
+		if active, err := r.ActiveWorkspace(ctx, ws); err != nil || !active {
+			// Inactive (or unknown): offer no target and revoke the file.
+			r.mu.Lock()
+			if st = r.ws[ws]; st != nil && st.gen == gen {
+				st.targets = nil
+			}
+			r.mu.Unlock()
+			if r.TargetDir != nil {
+				r.writeFileLocked(ws, gen, nil, now)
+			}
+			return false, false
+		}
+	}
+	if verr != nil {
+		// Nothing verified: the previously validated set stays; the
+		// failure is observable and the next refresh retries.
+		r.mu.Lock()
+		if st = r.ws[ws]; st != nil && st.gen == gen {
+			nowStr := timefmt.Format(now.UTC())
+			st.pubStatus.State, st.pubStatus.LastError, st.pubStatus.LastAttemptAt = ping.PublishNotWritten, "target validation: "+verr.Error(), nowStr
+			st.pubStatus.FilePublished, st.pubStatus.DurabilityConfirmed = false, false
+			st.pubGen = 0
+		}
+		r.mu.Unlock()
+		return false, true
+	}
+
+	r.mu.Lock()
+	changed = !targetsEqual(st.targets, targets)
+	if changed {
+		st.targets = targets
+	}
+	need := r.TargetDir != nil && (changed || st.pubGen != gen)
+	r.mu.Unlock()
+	if need {
+		r.writeFileLocked(ws, gen, targets, now)
+	}
+	return changed, true
+}
+
+// writeFileLocked publishes (or, for an empty set, revokes) the file and
+// records the outcome. Caller holds r.commit and checked the generation.
+func (r *Runtime) writeFileLocked(ws string, gen int64, targets []ping.Target, now time.Time) {
 	outcome, digest, err := r.TargetDir.Publish(ws, targets)
 	nowStr := timefmt.Format(now.UTC())
+	settled := err == nil && (outcome == ping.PublishDone || outcome == ping.PublishRevoked)
 	ps := PublicationStatus{
 		State:               outcome,
 		FilePublished:       outcome == ping.PublishDone && len(targets) > 0,
-		DurabilityConfirmed: outcome == ping.PublishDone || outcome == ping.PublishRevoked,
+		DurabilityConfirmed: settled,
 		TargetsCount:        len(targets),
 		LastAttemptAt:       nowStr,
 		FileDigest:          digest,
 	}
 	if err != nil {
 		ps.LastError = err.Error()
+		if r.Logger != nil {
+			r.Logger.Warn("player target file not settled", "workspace", ws, "state", outcome, "error", err.Error())
+		}
 	} else {
 		ps.LastSuccessAt = nowStr
 	}
 
 	r.mu.Lock()
-	if st = r.ws[ws]; st != nil && st.gen == gen {
+	if st := r.ws[ws]; st != nil && st.gen == gen {
 		st.pubStatus, st.pubDigest, st.pubAttempt = ps, digest, now
+		st.pubGen = 0
+		if settled {
+			st.pubGen = gen
+		}
 	}
 	r.mu.Unlock()
 }

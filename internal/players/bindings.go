@@ -49,6 +49,7 @@ func syncSeatBindings(ctx context.Context, st *storage.Store, ws string, view Vi
 		return nil
 	}
 	want := map[bindingKey]bindingRow{}
+	keep := map[bindingKey]bool{}
 	collectSeats := func(seats []Seat) {
 		for _, s := range seats {
 			sk := SeatKey{Team: s.Team, Seat: s.Seat}
@@ -65,6 +66,11 @@ func syncSeatBindings(ctx context.Context, st *storage.Store, ws string, view Vi
 					src = "static"
 				}
 				bk := bindingKey{team: e.Team, seat: e.Seat, network: e.Network}
+				if e.keepBinding {
+					// A replaced port: the confirmed binding stays as is.
+					keep[bk] = true
+					continue
+				}
 				row := bindingRow{
 					deviceID:      m.DeviceID,
 					portID:        m.PortID,
@@ -74,6 +80,10 @@ func syncSeatBindings(ctx context.Context, st *storage.Store, ws string, view Vi
 					source:        src,
 					evidenceLevel: dbEvidenceLevel(e.Position),
 					bootEpoch:     m.BootEpoch,
+				}
+				if e.boundPort != "" {
+					// The stable identity that actually confirmed the seat.
+					row.deviceID, row.portID = e.boundDevice, e.boundPort
 				}
 				if row.portName == "" && hasPort && sp.IfIndex > 0 {
 					row.portName = "ifIndex:" + strconv.Itoa(sp.IfIndex)
@@ -118,6 +128,9 @@ func syncSeatBindings(ctx context.Context, st *storage.Store, ws string, view Vi
 
 		nowTS := timefmt.Format(now.UTC())
 		for k, old := range cur {
+			if keep[k] {
+				continue
+			}
 			nw, ok := want[k]
 			if ok && old.deviceID == nw.deviceID && old.portID == nw.portID && old.portName == nw.portName &&
 				old.mac == nw.mac && old.ip == nw.ip && old.source == nw.source &&
@@ -157,4 +170,26 @@ func syncSeatBindings(ctx context.Context, st *storage.Store, ws string, view Vi
 		}
 		return nil
 	})
+}
+
+// loadPins returns the confirmed wired seat bindings in force with a stable
+// port identity: a later confirmation on another identity is a port
+// replacement, never a silent rebind.
+func loadPins(ctx context.Context, st *storage.Store, ws string) (map[SeatKey]SeatPortMeta, error) {
+	rows, err := st.Reader().QueryContext(ctx, `SELECT team, seat, device_id, port_id, port_name, boot_epoch FROM player_seat_bindings
+		WHERE workspace_id=? AND network=? AND valid_to IS NULL AND evidence_level=? AND port_id<>''`, ws, NetworkWired, inventory.FDBConfirmed)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[SeatKey]SeatPortMeta{}
+	for rows.Next() {
+		var k SeatKey
+		var m SeatPortMeta
+		if err := rows.Scan(&k.Team, &k.Seat, &m.DeviceID, &m.PortID, &m.PortName, &m.BootEpoch); err != nil {
+			return nil, err
+		}
+		out[k] = m
+	}
+	return out, rows.Err()
 }

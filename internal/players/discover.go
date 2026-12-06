@@ -44,6 +44,34 @@ type DiscoverResult struct {
 	// SkippedLinkDown counts wired candidates seen only on seat ports whose
 	// link is down (V1 skipped_link_down).
 	SkippedLinkDown int
+	// DownPorts are seat ports whose collected ifOperStatus is known and
+	// not up, configured and ifAlias seat ports alike (B3-R2-1).
+	DownPorts map[SeatKey]bool
+	// ARPObservedAt is the ARP observation time of each discovered address;
+	// FDB evidence observed more than EvidenceSkewMax apart never confirms.
+	ARPObservedAt map[string]time.Time
+	// Pins are the confirmed wired seat bindings in force (stable device
+	// and port identity); PinsUnavailable: they could not be read.
+	Pins            map[SeatKey]SeatPortMeta
+	PinsUnavailable bool
+}
+
+// Seat port origins: an operator-configured seat port, or a candidate
+// parsed from a collected ifAlias (never overrides a configured one).
+const (
+	SeatPortConfigured = "configured"
+	SeatPortIfAlias    = "ifalias_candidate"
+)
+
+// EvidenceSkewMax bounds the distance between the ARP observation of an
+// address and the FDB observation that places its MAC on a seat port.
+const EvidenceSkewMax = 2 * time.Minute
+
+func absDur(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
 }
 
 func minExp(cur, cand time.Time) time.Time {
@@ -61,12 +89,14 @@ func minExp(cur, cand time.Time) time.Time {
 // Static golden behaviour is unchanged when arp == nil && seats == nil.
 func Discover(ctx context.Context, ws string, c Config, arp ARPLookup, seats SeatPortLookup, fdb FDBLookup, now time.Time) DiscoverResult {
 	res := DiscoverResult{
-		Static:       append([]Entry(nil), c.Static...),
-		MACs:         make(map[netip.Addr]string, len(c.MACs)),
-		SeatPorts:    make(map[SeatKey]SeatPort, len(c.SeatPorts)),
-		SeatPortMeta: map[SeatKey]SeatPortMeta{},
-		Discovery:    "static_only",
-		Warnings:     append([]string(nil), c.Warnings...),
+		Static:        append([]Entry(nil), c.Static...),
+		MACs:          make(map[netip.Addr]string, len(c.MACs)),
+		SeatPorts:     make(map[SeatKey]SeatPort, len(c.SeatPorts)),
+		SeatPortMeta:  map[SeatKey]SeatPortMeta{},
+		Discovery:     "static_only",
+		Warnings:      append([]string(nil), c.Warnings...),
+		DownPorts:     map[SeatKey]bool{},
+		ARPObservedAt: map[string]time.Time{},
 	}
 	for k, v := range c.MACs {
 		res.MACs[k] = v
@@ -76,8 +106,15 @@ func Discover(ctx context.Context, ws string, c Config, arp ARPLookup, seats Sea
 	// up: like V1 (require_link_up), their stale MAC / ARP entries are skipped.
 	downPorts := map[string]bool{}
 	for k, sp := range c.SeatPorts {
+		sp.Origin = SeatPortConfigured
 		res.SeatPorts[k] = sp
 		portByDevIf[sp.Device+"#"+strconv.Itoa(sp.IfIndex)] = k
+	}
+	markDown := func(k SeatKey, pk string, oper int) {
+		if oper != 0 && oper != 1 {
+			downPorts[pk] = true
+			res.DownPorts[k] = true
+		}
 	}
 	if seats != nil {
 		dspList, err := seats.LookupDeviceSeatPorts(ctx, ws)
@@ -87,10 +124,13 @@ func Discover(ctx context.Context, ws string, c Config, arp ARPLookup, seats Sea
 			for _, dsp := range dspList {
 				k := SeatKey{Team: dsp.Team, Seat: dsp.Seat}
 				pk := dsp.Address + "#" + strconv.Itoa(dsp.IfIndex)
-				sp := SeatPort{Team: dsp.Team, Seat: dsp.Seat, Device: dsp.Address, IfIndex: dsp.IfIndex}
+				sp := SeatPort{Team: dsp.Team, Seat: dsp.Seat, Device: dsp.Address, IfIndex: dsp.IfIndex, Origin: SeatPortIfAlias}
 				if exist, dupSeat := res.SeatPorts[k]; dupSeat {
 					if exist.Device == sp.Device && exist.IfIndex == sp.IfIndex {
+						// The configured port is collected: same identity and
+						// the same known link-down rule as an ifAlias port.
 						res.SeatPortMeta[k] = SeatPortMeta{DeviceID: dsp.DeviceID, PortID: dsp.PortID, PortName: dsp.PortName, BootEpoch: dsp.BootEpoch}
+						markDown(k, pk, dsp.OperStatus)
 					} else {
 						res.Warnings = append(res.Warnings, fmt.Sprintf("seat_port_conflict:%d-%d", k.Team, k.Seat))
 					}
@@ -102,9 +142,7 @@ func Discover(ctx context.Context, ws string, c Config, arp ARPLookup, seats Sea
 				}
 				res.SeatPorts[k] = sp
 				portByDevIf[pk] = k
-				if dsp.OperStatus != 0 && dsp.OperStatus != 1 {
-					downPorts[pk] = true
-				}
+				markDown(k, pk, dsp.OperStatus)
 				res.SeatPortMeta[k] = SeatPortMeta{DeviceID: dsp.DeviceID, PortID: dsp.PortID, PortName: dsp.PortName, BootEpoch: dsp.BootEpoch}
 			}
 		}
@@ -179,6 +217,9 @@ func Discover(ctx context.Context, ws string, c Config, arp ARPLookup, seats Sea
 			bestByIP[r.IP] = arpCand{ip: a, ipStr: r.IP, mac: r.MAC, obsAt: r.ObservedAt, wireless: isW}
 		}
 	}
+	for ip, cand := range bestByIP {
+		res.ARPObservedAt[ip] = cand.obsAt
+	}
 
 	// Track MACs having multiple wired or multiple wireless IPs.
 	wiredByMAC := map[string][]arpCand{}
@@ -239,7 +280,13 @@ func Discover(ctx context.Context, ws string, c Config, arp ARPLookup, seats Sea
 					linkDown = true
 					continue
 				}
-				switch l.Evidence.Level {
+				level := l.Evidence.Level
+				if onSeat && level == inventory.FDBConfirmed && !stableOnSeat(l, res.SeatPortMeta[sk], cand.obsAt) {
+					// Another port identity on the seat's ifIndex, or
+					// ARP/FDB observed too far apart: weak evidence only.
+					level = inventory.FDBSuspected
+				}
+				switch level {
 				case inventory.FDBConfirmed:
 					if onSeat {
 						confirmedSeats[sk] = minExp(confirmedSeats[sk], l.ObservedAt.Add(c.FDBMaxAge))
@@ -334,4 +381,18 @@ func Discover(ctx context.Context, ws string, c Config, arp ARPLookup, seats Sea
 	sortEntries(res.Wired)
 	sortEntries(res.Wireless)
 	return res
+}
+
+// stableOnSeat: a confirmed FDB location on the seat's address and ifIndex
+// places the MAC on the seat only with a mapped stable port identity equal
+// to the collected seat port's (when known), observed within
+// EvidenceSkewMax of the address's ARP observation (when known).
+func stableOnSeat(l collect.FDBEvidenceLocation, meta SeatPortMeta, arpAt time.Time) bool {
+	if !l.PortMapped || l.DeviceID == "" || l.PortID == "" {
+		return false
+	}
+	if meta.PortID != "" && (meta.DeviceID != l.DeviceID || meta.PortID != l.PortID) {
+		return false
+	}
+	return arpAt.IsZero() || absDur(l.ObservedAt.Sub(arpAt)) <= EvidenceSkewMax
 }

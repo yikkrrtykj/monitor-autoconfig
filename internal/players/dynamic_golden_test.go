@@ -67,7 +67,7 @@ func TestDynamicDiscoveryMatchesV1Golden(t *testing.T) {
 	fdb := fakeFDBEvidence{byMAC: map[string][]collect.FDBEvidenceLocation{}}
 	for mac, ifx := range j.MACIfIndex {
 		fdb.byMAC[mac] = []collect.FDBEvidenceLocation{{
-			FDBLocation: snmp.FDBLocation{Address: j.Switch, IfIndex: ifx, ObservedAt: now.Add(-15 * time.Second)},
+			FDBLocation: snmp.FDBLocation{Address: j.Switch, DeviceID: "sw", BootEpoch: "ep", IfIndex: ifx, PortID: "p-" + strconv.Itoa(ifx), PortMapped: true, ObservedAt: now.Add(-15 * time.Second)},
 			Evidence:    inventory.FDBEvidence{Level: inventory.FDBConfirmed, PortRole: inventory.PortRoleEdge, IdentityEvidence: "physical_identity"},
 		}}
 	}
