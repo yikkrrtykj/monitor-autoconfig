@@ -9,10 +9,12 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/httpapi"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/players"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/topology"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
 )
 
@@ -112,4 +114,53 @@ func TestB3PingAndPlayersRoutes(t *testing.T) {
 	}
 	// Delete with the expected revision.
 	oper.do("DELETE", "/api/v2/workspaces/demo/ping/custom/"+id+"?expected_revision=1", nil, 204, "X-CSRF-Token", oper.csrf)
+}
+
+// B3-6 over HTTP: published topology, Inspector, change log, replay.
+func TestB3TopologyRoutes(t *testing.T) {
+	e := setup(t)
+	rec := &topology.Recorder{Store: e.store}
+	rt := &topology.Runtime{Store: e.store, Recorder: rec}
+	rt.Apply(map[string]topology.Config{"demo": {Enabled: true, RefreshSeconds: 15}})
+	api := httpapi.New(httpapi.Deps{Store: e.store, Auth: e.auth, Workspaces: workspace.New(e.store), Inventory: e.inv, Snapshots: e.hub,
+		Topology: rt, TopologyLog: rec, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Ready: func(context.Context) map[string]string { return map[string]string{"storage": "ok"} }})
+	srv := httptest.NewServer(api.Handler())
+	defer srv.Close()
+	e2 := *e
+	e2.server = srv
+	oper, viewer := e2.login("oper"), e2.login("viewer")
+	oper.do("GET", "/api/v2/workspaces/demo/topology", nil, 503)
+	if err := rt.RefreshOne(context.Background(), "demo"); err != nil {
+		t.Fatal(err)
+	}
+	v := data(oper.do("GET", "/api/v2/workspaces/demo/topology", nil, 200))
+	nodes := v["nodes"].([]any)
+	if len(nodes) == 0 || v["seq"].(float64) < 1 {
+		t.Fatalf("topology: %v", v)
+	}
+	for _, n := range nodes {
+		if n.(map[string]any)["kind"] == "ap" {
+			t.Fatal("AP node")
+		}
+	}
+	id := nodes[0].(map[string]any)["id"].(string)
+	in := data(oper.do("GET", "/api/v2/workspaces/demo/topology/nodes/"+id, nil, 200))
+	if in["node"].(map[string]any)["id"] != id {
+		t.Fatalf("inspector: %v", in)
+	}
+	oper.do("GET", "/api/v2/workspaces/demo/topology/nodes/nope", nil, 404)
+	ch := data(viewer.do("GET", "/api/v2/workspaces/demo/topology/changes?after_seq=0", nil, 200))
+	if len(ch["changes"].([]any)) == 0 {
+		t.Fatal("empty change log")
+	}
+	viewer.do("GET", "/api/v2/workspaces/demo/topology/changes?after_seq=-1", nil, 400)
+	at := data(viewer.do("GET", "/api/v2/workspaces/demo/topology/at?time="+time.Now().UTC().Format(time.RFC3339Nano), nil, 200))
+	raw, _ := json.Marshal(at)
+	if at["seq"].(float64) < 1 || ipv4.Match(raw) {
+		t.Fatalf("replay: %s", raw)
+	}
+	viewer.do("GET", "/api/v2/workspaces/demo/topology/at?time=2000-01-01T00:00:00Z", nil, 404)
+	viewer.do("GET", "/api/v2/workspaces/demo/topology/at?time=x", nil, 400)
+	e2.login("stranger").do("GET", "/api/v2/workspaces/demo/topology", nil, 404)
 }

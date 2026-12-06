@@ -10,6 +10,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/players"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/topology"
 )
 
 // applyMonitorFile re-reads the monitor file and applies it for the active
@@ -29,6 +30,7 @@ func (a *App) applyMonitorFile(ctx context.Context) {
 	active := collect.StoreChecker(a.Store.Reader())
 	var keep []ping.Config
 	pcfgs := map[string]players.Config{}
+	tcfgs := map[string]topology.Config{}
 	for _, c := range cfgs {
 		if ok, err := active(ctx, c.WorkspaceID); err == nil && ok {
 			pc, err := players.Parse(c.Players)
@@ -36,13 +38,20 @@ func (a *App) applyMonitorFile(ctx context.Context) {
 				a.Logger.Warn("monitor file rejected; keeping the current plan", "error", err.Error())
 				return
 			}
+			tc, err := topology.Parse(c.Topology)
+			if err != nil {
+				a.Logger.Warn("monitor file rejected; keeping the current plan", "error", err.Error())
+				return
+			}
 			keep = append(keep, c)
 			pcfgs[c.WorkspaceID] = pc
+			tcfgs[c.WorkspaceID] = tc
 		}
 	}
 	// Players first: the next Ping refresh probes the new player targets.
 	a.Players.Apply(pcfgs)
 	a.Ping.Apply(keep)
+	a.Topology.Apply(tcfgs)
 }
 
 // runMonitor applies the monitor file at start and every reload interval
@@ -51,6 +60,9 @@ func (a *App) runMonitor(ctx context.Context) {
 	a.applyMonitorFile(ctx)
 	go a.Ping.Run(ctx)
 	go a.Players.Run(ctx, a.Config.MonitorRefreshInterval.D())
+	// Topology: each Workspace refreshes on its own period; the tick only
+	// checks which are due.
+	go a.Topology.Run(ctx, time.Second)
 	tick := time.NewTicker(a.Config.CollectionReloadInterval.D())
 	defer tick.Stop()
 	for {
@@ -87,5 +99,7 @@ func (a *App) newMonitor() error {
 	a.Ping = ping.NewRuntime(ping.Options{Reader: client, Custom: a.Custom, TargetDir: dir, Players: a.Players,
 		Interval: a.Config.MonitorRefreshInterval.D(), Logger: a.Logger})
 	a.Players.Ping = a.Ping
+	a.TopologyLog = &topology.Recorder{Store: a.Store}
+	a.Topology = &topology.Runtime{Store: a.Store, Recorder: a.TopologyLog, Ping: a.Ping, Logger: a.Logger}
 	return nil
 }

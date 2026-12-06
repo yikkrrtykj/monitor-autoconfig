@@ -85,6 +85,10 @@ type Deps struct {
 	Custom  *ping.CustomStore
 	History *ping.Historian
 	Players PlayersView
+	// Topology is the published view; TopologyLog its change log and
+	// replay (bounded history reads).
+	Topology    TopologyView
+	TopologyLog TopologyLog
 	// Now is the clock of read-time freshness (default time.Now).
 	Now func() time.Time
 }

@@ -26,6 +26,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/players"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/topology"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
 )
 
@@ -51,6 +52,8 @@ type App struct {
 	Custom          *ping.CustomStore
 	History         *ping.Historian
 	Players         *players.Runtime
+	Topology        *topology.Runtime
+	TopologyLog     *topology.Recorder
 	collectionSched *sched.Scheduler
 	draining        atomic.Bool
 	mode            Mode
@@ -172,6 +175,11 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 	if a.Players != nil {
 		playersView = a.Players
 	}
+	var topoView httpapi.TopologyView
+	var topoLog httpapi.TopologyLog
+	if a.Topology != nil {
+		topoView, topoLog = a.Topology, a.TopologyLog
+	}
 	var infraView httpapi.InfraView
 	if a.Infra != nil {
 		infraView = a.Infra
@@ -188,7 +196,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 		Store: store, Auth: authService, Workspaces: a.Workspaces, Inventory: a.Inventory, Snapshots: a.Snapshots, Metrics: a.Metrics,
 		Logger: logger, AllowedOrigins: cfg.AllowedOrigins, AllowedHosts: cfg.AllowedHosts, SecureCookies: cfg.SecureCookies,
 		Ready: a.ready, Collection: collection, Infra: infraView, Ping: pingView, Custom: a.Custom, History: a.History,
-		Players: playersView,
+		Players: playersView, Topology: topoView, TopologyLog: topoLog,
 	})
 	return a, nil
 }
