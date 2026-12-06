@@ -89,10 +89,38 @@ V2_GO_EXACT = frozenset({
 
 V2_GOLDEN_V1_SOURCES = frozenset({
     "librenms+grafana/platform_config.py",
+    "librenms+grafana/version_info.py",
     "librenms+grafana/discover-isp-targets.py",
     "librenms+grafana/generate-player-targets.py",
+    "librenms+grafana/target_utils.py",
+    "librenms+grafana/librenms_client.py",
+    "librenms+grafana/platform_api/__init__.py",
+    "librenms+grafana/platform_api/traffic_bc.py",
     "librenms+grafana/bigscreen/pages.js",
     "librenms+grafana/prometheus-gen-config.sh",
+})
+
+KNOWN_TOP_LEVEL_DIRS = frozenset({
+    ".github",
+    "api",
+    "cmd",
+    "deploy",
+    "docs",
+    "fixtures",
+    "internal",
+    "librenms+grafana",
+    "tools",
+    "web",
+})
+
+FRONTEND_PACKAGE_FILES = frozenset({
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "pnpm-workspace.yaml",
+    "tsconfig.json",
+    "tsconfig.base.json",
 })
 
 
@@ -139,6 +167,22 @@ def _is_v1_pytest_excluded_js(path: str) -> bool:
     return False
 
 
+def _is_frontend_or_package_path(path: str) -> bool:
+    if path.startswith("web/"):
+        return True
+    if path in FRONTEND_PACKAGE_FILES:
+        return True
+    return (
+        PurePosixPath(path).parent == PurePosixPath(".")
+        and (path.startswith("vite.config.") or path.startswith("playwright.config."))
+    )
+
+
+def _is_unknown_top_level_dir(path: str) -> bool:
+    parts = PurePosixPath(path).parts
+    return len(parts) >= 2 and parts[0] not in KNOWN_TOP_LEVEL_DIRS
+
+
 def classify_paths(paths: list[str], *, force_all: bool = False, reason: str = "paths") -> dict[str, object]:
     if force_all:
         return _all_true_result(reason, paths)
@@ -149,11 +193,14 @@ def classify_paths(paths: list[str], *, force_all: bool = False, reason: str = "
     for path in normalized:
         name = PurePosixPath(path).name
         in_tools_ci = path.startswith("tools/ci/")
+        is_full_qual_wf = path == ".github/workflows/full-qualification.yml"
+        unknown_dir = _is_unknown_top_level_dir(path)
 
-        # Common triggers per workflow
-        common_v1 = in_tools_ci or path == ".github/workflows/ci.yml"
-        common_v2 = in_tools_ci or path == ".github/workflows/v2.yml"
-        common_p0 = in_tools_ci or path == ".github/workflows/phase0.yml"
+        # Common triggers per workflow (fail-closed on unknown new product dirs or full-qualification.yml)
+        common_all = in_tools_ci or is_full_qual_wf or unknown_dir
+        common_v1 = common_all or path == ".github/workflows/ci.yml"
+        common_v2 = common_all or path == ".github/workflows/v2.yml"
+        common_p0 = common_all or path == ".github/workflows/phase0.yml"
 
         if common_v1:
             for k in ALL_FLAGS:
@@ -217,7 +264,7 @@ def classify_paths(paths: list[str], *, force_all: bool = False, reason: str = "
             flags["v1_browser_bilingual"] = True
 
         # --- V2 flags ---
-        v2_go_base = path.startswith(V2_GO_PREFIXES) or path in V2_GO_EXACT
+        v2_go_base = path.startswith(V2_GO_PREFIXES) or path in V2_GO_EXACT or _is_frontend_or_package_path(path)
         if v2_go_base:
             flags["v2_go"] = True
             flags["v2_prometheus"] = True
@@ -320,17 +367,12 @@ def resolve_from_env(env: dict[str, str] | None = None, cwd: Path | None = None)
         try:
             head_sha = _git_rev_parse("HEAD", cwd=cwd)
             main_sha = _git_rev_parse("origin/main", cwd=cwd)
-            if head_sha != main_sha:
-                changed = _git_diff_names(["origin/main...HEAD"], cwd=cwd)
-                return classify_paths(changed, reason="workflow_dispatch(mode=auto:origin/main...HEAD)")
-            changed = _git_diff_names(["HEAD~1", "HEAD"], cwd=cwd)
-            return classify_paths(changed, reason="workflow_dispatch(mode=auto:HEAD~1..HEAD)")
-        except RuntimeError:
-            try:
-                changed = _git_diff_names(["HEAD~1", "HEAD"], cwd=cwd)
-                return classify_paths(changed, reason="workflow_dispatch(mode=auto:HEAD~1..HEAD)")
-            except RuntimeError as exc:
-                return _all_true_result(f"fail-closed(workflow_dispatch auto diff unavailable: {exc})")
+            if head_sha == main_sha:
+                return _all_true_result("fail-closed(workflow_dispatch auto: HEAD equals origin/main)")
+            changed = _git_diff_names(["origin/main...HEAD"], cwd=cwd)
+            return classify_paths(changed, reason="workflow_dispatch(mode=auto:origin/main...HEAD)")
+        except RuntimeError as exc:
+            return _all_true_result(f"fail-closed(workflow_dispatch auto baseline unavailable: {exc})")
 
     if event == "pull_request":
         base_sha = env_map.get("PR_BASE_SHA", "").strip()
@@ -397,13 +439,17 @@ def build_trigger_matrix() -> list[tuple[str, list[str], bool]]:
         ("仅修改 V2 文档 (`docs/v2/RELEASE-GATES.md`, `AGENTS.md`)", ["docs/v2/RELEASE-GATES.md", "AGENTS.md"], False),
         ("仅修改 V1 Python 业务 (`librenms+grafana/platform_api/read_api.py`)", ["librenms+grafana/platform_api/read_api.py"], False),
         ("仅修改 V1 Python Golden 源 (`librenms+grafana/discover-isp-targets.py`)", ["librenms+grafana/discover-isp-targets.py"], False),
+        ("仅修改 V2 Golden 间接依赖 (`librenms+grafana/target_utils.py`)", ["librenms+grafana/target_utils.py"], False),
         ("仅修改 V1 JS 业务 (`librenms+grafana/bigscreen/app.js`)", ["librenms+grafana/bigscreen/app.js"], False),
         ("仅修改 V1 JS 测试 (`librenms+grafana/tests/test_bigscreen_ping_monitor.js`)", ["librenms+grafana/tests/test_bigscreen_ping_monitor.js"], False),
         ("修改共享 V2 Golden (`fixtures/v2/b3-players/static-golden.json`)", ["fixtures/v2/b3-players/static-golden.json"], False),
         ("修改共享 V1 Fixture (`fixtures/v1/v1.0.1/stage-layout.json`)", ["fixtures/v1/v1.0.1/stage-layout.json"], False),
         ("修改共享 V1 SNMP Fixture (`librenms+grafana/tests/fixtures/snmp/cisco-2960x.json`)", ["librenms+grafana/tests/fixtures/snmp/cisco-2960x.json"], False),
+        ("未来前端目录与包配置 (`web/src/App.tsx`, `package.json`)", ["web/src/App.tsx", "package.json"], False),
+        ("新增未知顶层产品目录 (`frontend/src/main.tsx`)", ["frontend/src/main.tsx"], False),
         ("仅修改 V2 Workflow (`.github/workflows/v2.yml`)", [".github/workflows/v2.yml"], False),
         ("仅修改 V1 Workflow (`.github/workflows/ci.yml`)", [".github/workflows/ci.yml"], False),
+        ("仅修改完整验收入口 (`.github/workflows/full-qualification.yml`)", [".github/workflows/full-qualification.yml"], False),
         ("仅修改 Phase 0 SQLite (`tools/phase0/sqlite/wal_test.go`)", ["tools/phase0/sqlite/wal_test.go"], False),
         ("仅修改 Phase 0 Benchmark (`tools/phase0/benchmark.py`)", ["tools/phase0/benchmark.py"], False),
         ("手动完整验收 (`workflow_dispatch` / `workflow_call force_all=true`)", [], True),

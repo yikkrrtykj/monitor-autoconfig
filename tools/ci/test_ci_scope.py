@@ -166,7 +166,124 @@ class TestScopeClassification(unittest.TestCase):
 
     def test_workflow_full_qualification_only(self) -> None:
         res = ci_scope.classify_paths([".github/workflows/full-qualification.yml"])
-        self.assertEqual(active_flags(res), {"v2_contracts"})
+        self.assertEqual(active_flags(res), set(ci_scope.ALL_FLAGS))
+
+    def test_v2_golden_indirect_v1_dependencies(self) -> None:
+        for path in (
+            "librenms+grafana/target_utils.py",
+            "librenms+grafana/librenms_client.py",
+            "librenms+grafana/version_info.py",
+            "librenms+grafana/platform_api/__init__.py",
+            "librenms+grafana/platform_api/traffic_bc.py",
+        ):
+            res = ci_scope.classify_paths([path])
+            self.assertIn("v2_contracts", active_flags(res), f"missing v2_contracts for {path}")
+            self.assertIn("v1_pytest", active_flags(res), f"missing v1_pytest for {path}")
+
+    def test_v2_golden_v1_sources_cover_actual_transitive_imports(self) -> None:
+        import ast
+
+        v1_root = ROOT / "librenms+grafana"
+        v2_tools_dir = ROOT / "tools" / "v2"
+
+        def resolve_module(mod_name: str, base_dir: Path) -> set[Path]:
+            found: set[Path] = set()
+            parts = [p for p in mod_name.split(".") if p]
+            if not parts:
+                return found
+            for i in range(1, len(parts) + 1):
+                init_file = base_dir.joinpath(*parts[:i], "__init__.py")
+                if init_file.is_file():
+                    found.add(init_file)
+            mod_file = base_dir.joinpath(*parts[:-1], f"{parts[-1]}.py")
+            if mod_file.is_file():
+                found.add(mod_file)
+            return found
+
+        def direct_v1_refs(py_file: Path, *, allow_string_filenames: bool) -> set[Path]:
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            refs: set[Path] = set()
+            in_v1 = v1_root in py_file.parents
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        refs.update(resolve_module(alias.name, v1_root))
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level > 0 and in_v1:
+                        base_dir = py_file.parent
+                        for _ in range(node.level - 1):
+                            base_dir = base_dir.parent
+                        if base_dir != v1_root and v1_root not in base_dir.parents:
+                            continue
+                    else:
+                        base_dir = v1_root
+                    if node.module:
+                        refs.update(resolve_module(node.module, base_dir))
+                    for alias in node.names:
+                        if alias.name == "*":
+                            continue
+                        sub_mod = f"{node.module}.{alias.name}" if node.module else alias.name
+                        refs.update(resolve_module(sub_mod, base_dir))
+                elif allow_string_filenames and isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    val = node.value.replace("\\", "/")
+                    if val.endswith(".py"):
+                        candidate = (v1_root / Path(val).name)
+                        if candidate.is_file():
+                            refs.add(candidate)
+                        rel_candidate = ROOT / val.lstrip("./")
+                        if rel_candidate.is_file() and v1_root in rel_candidate.parents:
+                            refs.add(rel_candidate)
+            return refs
+
+        queue = []
+        for tool_py in sorted(v2_tools_dir.glob("*.py")):
+            queue.extend(sorted(direct_v1_refs(tool_py, allow_string_filenames=True)))
+
+        discovered: set[str] = set()
+        seen_files: set[Path] = set()
+        while queue:
+            current = queue.pop(0)
+            if current in seen_files:
+                continue
+            seen_files.add(current)
+            discovered.add(current.relative_to(ROOT).as_posix())
+            for nxt in sorted(direct_v1_refs(current, allow_string_filenames=False)):
+                if nxt not in seen_files:
+                    queue.append(nxt)
+
+        expected_core = {
+            "librenms+grafana/platform_config.py",
+            "librenms+grafana/version_info.py",
+            "librenms+grafana/discover-isp-targets.py",
+            "librenms+grafana/generate-player-targets.py",
+            "librenms+grafana/target_utils.py",
+            "librenms+grafana/librenms_client.py",
+            "librenms+grafana/platform_api/__init__.py",
+            "librenms+grafana/platform_api/traffic_bc.py",
+        }
+        self.assertTrue(expected_core <= discovered, f"unexpectedly missed {expected_core - discovered}")
+        missing_in_scope = discovered - set(ci_scope.V2_GOLDEN_V1_SOURCES)
+        self.assertEqual(missing_in_scope, set(), f"V2_GOLDEN_V1_SOURCES missing transitive deps: {missing_in_scope}")
+        for dep in sorted(discovered):
+            self.assertIn("v2_contracts", active_flags(ci_scope.classify_paths([dep])), dep)
+
+    def test_future_frontend_and_package_configs_trigger_v2(self) -> None:
+        expected_v2 = {"v2_go", "v2_prometheus", "v2_snmp", "v2_contracts"}
+        for path in (
+            "web/src/App.tsx",
+            "web/package.json",
+            "package.json",
+            "pnpm-lock.yaml",
+            "vite.config.ts",
+            "playwright.config.ts",
+        ):
+            res = ci_scope.classify_paths([path])
+            self.assertEqual(active_flags(res), expected_v2, f"unexpected flags for {path}")
+
+    def test_unknown_top_level_product_directory_fails_closed(self) -> None:
+        for path in ("frontend/src/main.tsx", "pkg/collector/x.go"):
+            res = ci_scope.classify_paths([path])
+            self.assertEqual(active_flags(res), set(ci_scope.ALL_FLAGS), f"expected ALL_FLAGS for {path}")
 
     def test_tools_ci_triggers_all(self) -> None:
         res = ci_scope.classify_paths(["tools/ci/ci_scope.py"])
@@ -266,7 +383,28 @@ class TestFailClosedAndGitResolution(unittest.TestCase):
             )
             self.assertEqual(active_flags(push_res), flags)
 
-    def test_workflow_dispatch_auto_on_main_uses_head_parent(self) -> None:
+    def test_workflow_dispatch_auto_branch_aggregates_all_commits_since_origin_main(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            base_sha, _, _ = self._init_repo(tmp)
+            subprocess.check_call(["git", "update-ref", "refs/remotes/origin/main", base_sha], cwd=tmp)
+            doc_path = tmp / "docs" / "v2" / "NOTE.md"
+            doc_path.parent.mkdir(parents=True, exist_ok=True)
+            doc_path.write_text("# note\n", encoding="utf-8")
+            subprocess.check_call(["git", "add", "docs/v2/NOTE.md"], cwd=tmp)
+            subprocess.check_call(["git", "commit", "-m", "v2 doc"], cwd=tmp)
+            res = ci_scope.resolve_from_env(
+                {"GITHUB_EVENT_NAME": "workflow_dispatch", "DISPATCH_MODE": "auto"},
+                cwd=tmp,
+            )
+            self.assertEqual(res["scope_reason"], "workflow_dispatch(mode=auto:origin/main...HEAD)")
+            flags = active_flags(res)
+            self.assertIn("v1_pytest", flags)
+            self.assertIn("v2_go", flags)
+            self.assertIn("v2_contracts", flags)
+            self.assertIn("phase0_contracts", flags)
+
+    def test_workflow_dispatch_auto_on_main_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             _, _, rename_sha = self._init_repo(tmp)
@@ -275,10 +413,19 @@ class TestFailClosedAndGitResolution(unittest.TestCase):
                 {"GITHUB_EVENT_NAME": "workflow_dispatch", "DISPATCH_MODE": "auto"},
                 cwd=tmp,
             )
-            self.assertEqual(res["scope_reason"], "workflow_dispatch(mode=auto:HEAD~1..HEAD)")
-            flags = active_flags(res)
-            self.assertIn("v1_pytest", flags)
-            self.assertIn("v2_go", flags)
+            self.assertEqual(res["scope_reason"], "fail-closed(workflow_dispatch auto: HEAD equals origin/main)")
+            self.assertEqual(active_flags(res), set(ci_scope.ALL_FLAGS))
+
+    def test_workflow_dispatch_auto_missing_origin_main_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            self._init_repo(tmp)
+            res = ci_scope.resolve_from_env(
+                {"GITHUB_EVENT_NAME": "workflow_dispatch", "DISPATCH_MODE": "auto"},
+                cwd=tmp,
+            )
+            self.assertTrue(str(res["scope_reason"]).startswith("fail-closed(workflow_dispatch auto baseline unavailable:"))
+            self.assertEqual(active_flags(res), set(ci_scope.ALL_FLAGS))
 
     def test_fail_closed_cases(self) -> None:
         all_set = set(ci_scope.ALL_FLAGS)
