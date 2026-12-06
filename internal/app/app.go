@@ -20,9 +20,9 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/config"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/httpapi"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
-	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
@@ -43,11 +43,12 @@ type App struct {
 	// Collection is the B1 collection runtime (nil unless enabled).
 	Collection *collect.Engine
 	// Infra is the B2 infrastructure runtime (nil unless enabled).
-	Infra           *infra.Runtime
+	Infra *infra.Runtime
 	// Ping is the B3 Ping runtime and Custom its target store (nil unless
 	// monitor_enabled).
-	Ping    *ping.Runtime
-	Custom  *ping.CustomStore
+	Ping            *ping.Runtime
+	Custom          *ping.CustomStore
+	History         *ping.Historian
 	collectionSched *sched.Scheduler
 	draining        atomic.Bool
 	mode            Mode
@@ -177,7 +178,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 	a.API = httpapi.New(httpapi.Deps{
 		Store: store, Auth: authService, Workspaces: a.Workspaces, Inventory: a.Inventory, Snapshots: a.Snapshots, Metrics: a.Metrics,
 		Logger: logger, AllowedOrigins: cfg.AllowedOrigins, AllowedHosts: cfg.AllowedHosts, SecureCookies: cfg.SecureCookies,
-		Ready: a.ready, Collection: collection, Infra: infraView, Ping: pingView, Custom: a.Custom,
+		Ready: a.ready, Collection: collection, Infra: infraView, Ping: pingView, Custom: a.Custom, History: a.History,
 	})
 	return a, nil
 }

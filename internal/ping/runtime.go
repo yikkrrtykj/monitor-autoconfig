@@ -97,6 +97,23 @@ func (v *View) Body(identityValues bool) json.RawMessage {
 	return v.redacted
 }
 
+// ResolveKey maps a key as the reader sees it (redacted for readers
+// without identity values) to the target key.
+func (v *View) ResolveKey(key string, identityValues bool) (string, bool) {
+	i, ok := v.byKey[key]
+	if !identityValues {
+		i, ok = v.redKeys[key]
+	}
+	if !ok {
+		return "", false
+	}
+	return v.Targets[i].Key, true
+}
+
+// RedactKey is the redaction key of the view (history bodies of readers
+// without identity values use the same tokens as the view).
+func (v *View) RedactKey() []byte { return v.redactKey }
+
 // TargetBody returns one target with its trend, serialised for the
 // reader (a redacted reader addresses it by its redacted key).
 func (v *View) TargetBody(key string, identityValues bool) (json.RawMessage, bool) {
@@ -300,8 +317,8 @@ func (r *Runtime) Config(ws string) (Config, bool) {
 	return st.cfg, true
 }
 
-// Stats are the runtime counters (System Health).
-type Stats struct {
+// RuntimeStats are the runtime counters (System Health).
+type RuntimeStats struct {
 	Workspaces   int   `json:"workspaces"`
 	Refreshes    int64 `json:"refreshes"`
 	Failures     int64 `json:"failures"`
@@ -311,11 +328,11 @@ type Stats struct {
 }
 
 // Stats returns the counters.
-func (r *Runtime) Stats() Stats {
+func (r *Runtime) Stats() RuntimeStats {
 	r.mu.Lock()
 	n := len(r.ws)
 	r.mu.Unlock()
-	return Stats{Workspaces: n, Refreshes: r.refreshes.Load(), Failures: r.failures.Load(), Resolutions: r.resolutions.Load(),
+	return RuntimeStats{Workspaces: n, Refreshes: r.refreshes.Load(), Failures: r.failures.Load(), Resolutions: r.resolutions.Load(),
 		StaleCommits: r.staleCommits.Load(), DNSInFlight: len(r.dnsSem)}
 }
 

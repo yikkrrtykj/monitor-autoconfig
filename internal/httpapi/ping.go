@@ -2,6 +2,9 @@ package httpapi
 
 import (
 	"encoding/json"
+	"time"
+
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -25,6 +28,8 @@ func pingRoutes(s *Server) []Route {
 		{Method: "POST", Path: "/api/v2/workspaces/{ws}/ping/custom", Scope: ScopeWorkspace, Action: auth.ActionConfigWrite, Handler: s.customCreate},
 		{Method: "PATCH", Path: "/api/v2/workspaces/{ws}/ping/custom/{id}", Scope: ScopeWorkspace, Action: auth.ActionConfigWrite, Handler: s.customUpdate},
 		{Method: "DELETE", Path: "/api/v2/workspaces/{ws}/ping/custom/{id}", Scope: ScopeWorkspace, Action: auth.ActionConfigWrite, Handler: s.customDelete},
+		{Method: "GET", Path: "/api/v2/workspaces/{ws}/ping/history", Scope: ScopeWorkspace, Action: auth.ActionMetricsRead, Handler: s.pingHistory},
+		{Method: "GET", Path: "/api/v2/workspaces/{ws}/ping/history.csv", Scope: ScopeWorkspace, Action: auth.ActionMetricsRead, Handler: s.pingHistoryCSV},
 		{Method: "GET", Path: "/api/v2/workspaces/{ws}/ping/custom/{id}/resolutions", Scope: ScopeWorkspace, Action: auth.ActionIdentityValuesRead, Handler: s.customHistory},
 	}
 }
@@ -192,5 +197,80 @@ func (s *Server) customHistory(w http.ResponseWriter, r *http.Request, rc *reque
 		segs = []ping.Segment{}
 	}
 	writeJSON(w, http.StatusOK, envelope{Data: map[string]any{"windows": segs, "more": more}})
+	return nil
+}
+
+// readHistory validates the request and reads the history of the
+// published targets (server-built templates only; no PromQL accepted).
+// For readers without identity values the body is redacted with the
+// view's tokens.
+func (s *Server) readHistory(r *http.Request, rc *requestContext) (ping.HistoryResult, error) {
+	q := r.URL.Query()
+	for key := range q {
+		switch key {
+		case "target", "range", "start", "end":
+		default:
+			return ping.HistoryResult{}, apperr.New(apperr.CodeBadRequest, "unknown query parameter "+key)
+		}
+	}
+	if s.deps.History == nil {
+		return ping.HistoryResult{}, apperr.New(apperr.CodeUnavailable, "ping history is not enabled")
+	}
+	v, err := s.pingPublished(rc)
+	if err != nil {
+		return ping.HistoryResult{}, err
+	}
+	identity := rc.principal.Can(auth.ActionIdentityValuesRead, rc.ws)
+	req, err := ping.ParseHistory(q["target"], q.Get("range"), q.Get("start"), q.Get("end"), s.now())
+	if err != nil {
+		return ping.HistoryResult{}, err
+	}
+	for i, k := range req.Keys {
+		real, ok := v.ResolveKey(k, identity)
+		if !ok {
+			return ping.HistoryResult{}, apperr.New(apperr.CodeNotFound, "ping target not found")
+		}
+		req.Keys[i] = real
+	}
+	cfg, _ := s.deps.Ping.Config(rc.ws)
+	res, err := s.deps.History.Read(r.Context(), rc.ws, v, req, func(job string) time.Duration { return infra.JobInterval(job, cfg.Intervals) })
+	if err != nil || identity {
+		return res, err
+	}
+	body, err := json.Marshal(res)
+	if err != nil {
+		return res, err
+	}
+	if body, err = infra.Redact(body, v.RedactKey()); err != nil {
+		return res, err
+	}
+	var red ping.HistoryResult
+	err = json.Unmarshal(body, &red)
+	return red, err
+}
+
+func (s *Server) pingHistory(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
+	res, err := s.readHistory(r, rc)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: res})
+	return nil
+}
+
+// pingHistoryCSV streams the same rows as CSV (cells that a spreadsheet
+// would evaluate are neutralised).
+func (s *Server) pingHistoryCSV(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
+	res, err := s.readHistory(r, rc)
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="ping-history.csv"`)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	if err := ping.WriteCSV(w, res); err != nil {
+		s.deps.Logger.Warn("history csv aborted", "request_id", rc.id)
+	}
 	return nil
 }

@@ -81,8 +81,9 @@ type Deps struct {
 	Infra InfraView
 	// Ping is the B3 Ping runtime and Custom its target store (nil when
 	// disabled).
-	Ping   PingView
-	Custom *ping.CustomStore
+	Ping    PingView
+	Custom  *ping.CustomStore
+	History *ping.Historian
 	// Now is the clock of read-time freshness (default time.Now).
 	Now func() time.Time
 }

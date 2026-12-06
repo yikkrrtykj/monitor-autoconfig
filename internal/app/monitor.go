@@ -69,6 +69,7 @@ func (a *App) newMonitor() error {
 		dir = &d
 	}
 	a.Custom = &ping.CustomStore{Store: a.Store}
+	a.History = ping.NewHistorian(client, a.Custom)
 	a.Ping = ping.NewRuntime(ping.Options{Reader: client, Custom: a.Custom, TargetDir: dir,
 		Interval: a.Config.MonitorRefreshInterval.D(), Logger: a.Logger})
 	return nil
