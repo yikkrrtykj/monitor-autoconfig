@@ -37,6 +37,9 @@ type DeviceSeatPort struct {
 	IfIndex   int    `json:"if_index"`
 	PortID    string `json:"port_id"`
 	PortName  string `json:"port_name"`
+	// OperStatus is the IF-MIB ifOperStatus of the port at the collection
+	// (1 up; 0 not reported).
+	OperStatus int `json:"oper_status,omitempty"`
 }
 
 type seatDevicePorts struct {
@@ -47,7 +50,24 @@ type seatDevicePorts struct {
 	ports       []DeviceSeatPort
 }
 
-var seatAliasRe = regexp.MustCompile(`(?i)^team\s*0*(\d+)\s*[-_]\s*0*(\d+)$`)
+// seatAliasRe is V1 TEAM_RE (generate-player-targets.py): "team X-Y" anywhere
+// in the alias, first match (re.search), case-insensitive.
+var seatAliasRe = regexp.MustCompile(`(?i)team\s*0*(\d+)\s*[-_]\s*0*(\d+)`)
+
+// parseSeatAlias returns the team and seat an ifAlias names. V2 additionally
+// bounds team to 1..999 and seat to 1..99.
+func parseSeatAlias(alias string) (team, seat int, ok bool) {
+	m := seatAliasRe.FindStringSubmatch(alias)
+	if m == nil {
+		return 0, 0, false
+	}
+	team, err1 := strconv.Atoi(m[1])
+	seat, err2 := strconv.Atoi(m[2])
+	if err1 != nil || err2 != nil || team < 1 || team > 999 || seat < 1 || seat > 99 {
+		return 0, 0, false
+	}
+	return team, seat, true
+}
 
 func (e *Engine) runARP(ctx context.Context, info sched.RunInfo, ws string, t Target) sched.Outcome {
 	s, err := e.session(ctx, t)
@@ -197,18 +217,13 @@ func (e *Engine) updateSeatPorts(ctx context.Context, ws, address string, r snmp
 		if portID == "" {
 			continue
 		}
-		m := seatAliasRe.FindStringSubmatch(strings.TrimSpace(itf.Alias))
-		if m == nil {
-			continue
-		}
-		team, err1 := strconv.Atoi(m[1])
-		seat, err2 := strconv.Atoi(m[2])
-		if err1 != nil || err2 != nil || team < 1 || team > 999 || seat < 1 || seat > 99 {
+		team, seat, ok := parseSeatAlias(itf.Alias)
+		if !ok {
 			continue
 		}
 		found = append(found, DeviceSeatPort{
 			Team: team, Seat: seat, Address: address, DeviceID: attr.DeviceID,
-			BootEpoch: attr.Epoch, IfIndex: itf.IfIndex, PortID: portID, PortName: itf.Name,
+			BootEpoch: attr.Epoch, IfIndex: itf.IfIndex, PortID: portID, PortName: itf.Name, OperStatus: itf.OperStatus,
 		})
 	}
 	e.mu.Lock()

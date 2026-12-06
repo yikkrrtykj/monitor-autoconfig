@@ -41,6 +41,9 @@ type DiscoverResult struct {
 	Discovery    string
 	Warnings     []string
 	EarliestExp  time.Time
+	// SkippedLinkDown counts wired candidates seen only on seat ports whose
+	// link is down (V1 skipped_link_down).
+	SkippedLinkDown int
 }
 
 func minExp(cur, cand time.Time) time.Time {
@@ -69,6 +72,9 @@ func Discover(ctx context.Context, ws string, c Config, arp ARPLookup, seats Sea
 		res.MACs[k] = v
 	}
 	portByDevIf := map[string]SeatKey{}
+	// downPorts are seat ports whose collected ifOperStatus is known and not
+	// up: like V1 (require_link_up), their stale MAC / ARP entries are skipped.
+	downPorts := map[string]bool{}
 	for k, sp := range c.SeatPorts {
 		res.SeatPorts[k] = sp
 		portByDevIf[sp.Device+"#"+strconv.Itoa(sp.IfIndex)] = k
@@ -96,6 +102,9 @@ func Discover(ctx context.Context, ws string, c Config, arp ARPLookup, seats Sea
 				}
 				res.SeatPorts[k] = sp
 				portByDevIf[pk] = k
+				if dsp.OperStatus != 0 && dsp.OperStatus != 1 {
+					downPorts[pk] = true
+				}
 				res.SeatPortMeta[k] = SeatPortMeta{DeviceID: dsp.DeviceID, PortID: dsp.PortID, PortName: dsp.PortName, BootEpoch: dsp.BootEpoch}
 			}
 		}
@@ -222,9 +231,14 @@ func Discover(ctx context.Context, ws string, c Config, arp ARPLookup, seats Sea
 			confirmedSeats := map[SeatKey]time.Time{}
 			suspectedSeats := map[SeatKey]time.Time{}
 			confirmedOther := 0
+			linkDown := false
 			for _, l := range locs {
 				pk := l.Address + "#" + strconv.Itoa(l.IfIndex)
 				sk, onSeat := portByDevIf[pk]
+				if onSeat && downPorts[pk] {
+					linkDown = true
+					continue
+				}
 				switch l.Evidence.Level {
 				case inventory.FDBConfirmed:
 					if onSeat {
@@ -237,6 +251,10 @@ func Discover(ctx context.Context, ws string, c Config, arp ARPLookup, seats Sea
 						suspectedSeats[sk] = minExp(suspectedSeats[sk], l.ObservedAt.Add(c.FDBMaxAge))
 					}
 				}
+			}
+			if linkDown && len(confirmedSeats) == 0 && len(suspectedSeats) == 0 {
+				res.SkippedLinkDown++
+				continue
 			}
 			if len(confirmedSeats) > 1 {
 				res.Warnings = append(res.Warnings, "fdb_mac_multiple_seats:"+cand.mac)
