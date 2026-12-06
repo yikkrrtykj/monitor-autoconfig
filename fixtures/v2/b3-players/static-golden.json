@@ -1,0 +1,261 @@
+{
+  "source": "librenms+grafana/generate-player-targets.py",
+  "wired": [
+    "10.10.0.0/16"
+  ],
+  "wireless": [
+    "192.168.66.0/24"
+  ],
+  "cases": [
+    {
+      "name": "basic",
+      "raw": "1-1=10.10.1.11,team2_3=10.10.2.13:wired,Team 03-04@192.168.66.34",
+      "default_network": "wireless",
+      "parsed": [
+        {
+          "ip": "10.10.1.11",
+          "team": 1,
+          "seat": 1,
+          "network": "wired"
+        },
+        {
+          "ip": "10.10.2.13",
+          "team": 2,
+          "seat": 3,
+          "network": "wired"
+        },
+        {
+          "ip": "192.168.66.34",
+          "team": 3,
+          "seat": 4,
+          "network": "wireless"
+        }
+      ],
+      "deduped": [
+        {
+          "ip": "10.10.1.11",
+          "team": 1,
+          "seat": 1,
+          "network": "wired"
+        },
+        {
+          "ip": "10.10.2.13",
+          "team": 2,
+          "seat": 3,
+          "network": "wired"
+        },
+        {
+          "ip": "192.168.66.34",
+          "team": 3,
+          "seat": 4,
+          "network": "wireless"
+        }
+      ]
+    },
+    {
+      "name": "network_inferred",
+      "raw": "1-1=10.10.1.11,1-2=192.168.66.12,1-3=172.16.0.13",
+      "default_network": "wired",
+      "parsed": [
+        {
+          "ip": "10.10.1.11",
+          "team": 1,
+          "seat": 1,
+          "network": "wired"
+        },
+        {
+          "ip": "192.168.66.12",
+          "team": 1,
+          "seat": 2,
+          "network": "wireless"
+        },
+        {
+          "ip": "172.16.0.13",
+          "team": 1,
+          "seat": 3,
+          "network": "wired"
+        }
+      ],
+      "deduped": [
+        {
+          "ip": "10.10.1.11",
+          "team": 1,
+          "seat": 1,
+          "network": "wired"
+        },
+        {
+          "ip": "192.168.66.12",
+          "team": 1,
+          "seat": 2,
+          "network": "wireless"
+        },
+        {
+          "ip": "172.16.0.13",
+          "team": 1,
+          "seat": 3,
+          "network": "wired"
+        }
+      ]
+    },
+    {
+      "name": "explicit_network_wins",
+      "raw": "1-1=192.168.66.11:wired,1-2=10.10.1.12:wireless",
+      "default_network": "wireless",
+      "parsed": [
+        {
+          "ip": "192.168.66.11",
+          "team": 1,
+          "seat": 1,
+          "network": "wired"
+        },
+        {
+          "ip": "10.10.1.12",
+          "team": 1,
+          "seat": 2,
+          "network": "wireless"
+        }
+      ],
+      "deduped": [
+        {
+          "ip": "192.168.66.11",
+          "team": 1,
+          "seat": 1,
+          "network": "wired"
+        },
+        {
+          "ip": "10.10.1.12",
+          "team": 1,
+          "seat": 2,
+          "network": "wireless"
+        }
+      ]
+    },
+    {
+      "name": "invalid_entries",
+      "raw": "1-1,x-y=10.10.1.1,1-2=10.10.1.300,1-3=10.10.1.13:fiber,,1-4=10.10.1.14: ",
+      "default_network": "wireless",
+      "parsed": [
+        {
+          "ip": "10.10.1.14",
+          "team": 1,
+          "seat": 4,
+          "network": "wired"
+        }
+      ],
+      "deduped": [
+        {
+          "ip": "10.10.1.14",
+          "team": 1,
+          "seat": 4,
+          "network": "wired"
+        }
+      ]
+    },
+    {
+      "name": "leading_zero",
+      "raw": "team 007-02=10.10.7.2,08_1=10.10.8.1",
+      "default_network": "wireless",
+      "parsed": [
+        {
+          "ip": "10.10.7.2",
+          "team": 7,
+          "seat": 2,
+          "network": "wired"
+        },
+        {
+          "ip": "10.10.8.1",
+          "team": 8,
+          "seat": 1,
+          "network": "wired"
+        }
+      ],
+      "deduped": [
+        {
+          "ip": "10.10.7.2",
+          "team": 7,
+          "seat": 2,
+          "network": "wired"
+        },
+        {
+          "ip": "10.10.8.1",
+          "team": 8,
+          "seat": 1,
+          "network": "wired"
+        }
+      ]
+    },
+    {
+      "name": "bad_default_network",
+      "raw": "1-1=172.16.0.1",
+      "default_network": "fiber",
+      "parsed": [
+        {
+          "ip": "172.16.0.1",
+          "team": 1,
+          "seat": 1,
+          "network": "wireless"
+        }
+      ],
+      "deduped": [
+        {
+          "ip": "172.16.0.1",
+          "team": 1,
+          "seat": 1,
+          "network": "wireless"
+        }
+      ]
+    },
+    {
+      "name": "ipv6_refused",
+      "raw": "1-1=2001:db8::1",
+      "default_network": "wireless",
+      "parsed": [],
+      "deduped": []
+    },
+    {
+      "name": "duplicates",
+      "raw": "1-1=10.10.1.11,1-1=10.10.1.12,1-2=10.10.1.11,1-1=192.168.66.11",
+      "default_network": "wireless",
+      "parsed": [
+        {
+          "ip": "10.10.1.11",
+          "team": 1,
+          "seat": 1,
+          "network": "wired"
+        },
+        {
+          "ip": "10.10.1.12",
+          "team": 1,
+          "seat": 1,
+          "network": "wired"
+        },
+        {
+          "ip": "10.10.1.11",
+          "team": 1,
+          "seat": 2,
+          "network": "wired"
+        },
+        {
+          "ip": "192.168.66.11",
+          "team": 1,
+          "seat": 1,
+          "network": "wireless"
+        }
+      ],
+      "deduped": [
+        {
+          "ip": "10.10.1.11",
+          "team": 1,
+          "seat": 1,
+          "network": "wired"
+        },
+        {
+          "ip": "192.168.66.11",
+          "team": 1,
+          "seat": 1,
+          "network": "wireless"
+        }
+      ]
+    }
+  ]
+}

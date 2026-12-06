@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
@@ -23,6 +24,8 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/live"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
@@ -53,6 +56,9 @@ type Route struct {
 	Scope   Scope
 	Action  auth.Action
 	Handler func(w http.ResponseWriter, r *http.Request, rc *requestContext) error
+	// Stream routes (SSE) are not bounded by RequestTimeout; they bound
+	// each write instead and end on revocation or shutdown.
+	Stream bool
 }
 
 // Deps are the services the API uses.
@@ -78,6 +84,25 @@ type Deps struct {
 	Collection CollectionView
 	// Infra is the B2 infrastructure runtime (nil when disabled).
 	Infra InfraView
+	// Ping is the B3 Ping runtime and Custom its target store (nil when
+	// disabled).
+	Ping    PingView
+	Custom  *ping.CustomStore
+	History *ping.Historian
+	Players PlayersView
+	// Live is the unified snapshot composer and event source (B3-7/8);
+	// SSE bounds the streams.
+	Live *live.Composer
+	SSE  SSEOptions
+	// Topology is the published view; TopologyLog its change log and
+	// replay (bounded history reads).
+	Topology    TopologyView
+	TopologyLog TopologyLog
+	// HistoryAfterReadHook is an optional test hook invoked after
+	// History.Read completes and before post-query revalidation runs.
+	HistoryAfterReadHook func()
+	// Now is the clock of read-time freshness (default time.Now).
+	Now func() time.Time
 }
 
 // InfraView is what the API reads from the infra runtime: the published
@@ -92,12 +117,129 @@ type CollectionView interface {
 	Targets(ws string) []sched.TargetStatus
 }
 
+// HTTPRouteStats are the bounded per-route HTTP counters and latencies.
+type HTTPRouteStats struct {
+	Requests  int64   `json:"requests"`
+	Status2xx int64   `json:"status_2xx"`
+	Status4xx int64   `json:"status_4xx"`
+	Status5xx int64   `json:"status_5xx"`
+	LastMs    float64 `json:"last_ms"`
+	MaxMs     float64 `json:"max_ms"`
+	// P50/P95/P99 are the upper bounds of fixed latency buckets
+	// (latencyBounds; streams excluded), null before any request.
+	P50Ms *float64 `json:"p50_ms"`
+	P95Ms *float64 `json:"p95_ms"`
+	P99Ms *float64 `json:"p99_ms"`
+}
+
+// latencyBounds are the bucket upper bounds of route latencies (ms); the
+// last bucket is open. A percentile is the bound of the bucket holding it,
+// so it never understates the latency by more than one bucket.
+var latencyBounds = []float64{0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 30000}
+
+type latencyHist struct {
+	buckets [16]atomic.Int64
+	count   atomic.Int64
+}
+
+func (h *latencyHist) add(ms float64) {
+	i := len(latencyBounds)
+	for j, b := range latencyBounds {
+		if ms <= b {
+			i = j
+			break
+		}
+	}
+	h.buckets[i].Add(1)
+	h.count.Add(1)
+}
+
+// percentiles returns the bucket bounds of p50/p95/p99 (the open bucket
+// reports the observed maximum).
+func (h *latencyHist) percentiles(maxMs float64) (p50, p95, p99 *float64) {
+	n := h.count.Load()
+	if n == 0 {
+		return nil, nil, nil
+	}
+	var counts [16]int64
+	for i := range counts {
+		counts[i] = h.buckets[i].Load()
+	}
+	at := func(q float64) *float64 {
+		rank := int64(q*float64(n) + 0.999999)
+		var acc int64
+		for i, c := range counts {
+			acc += c
+			if acc >= rank {
+				v := maxMs
+				if i < len(latencyBounds) && latencyBounds[i] < maxMs {
+					v = latencyBounds[i]
+				}
+				return &v
+			}
+		}
+		v := maxMs
+		return &v
+	}
+	return at(0.5), at(0.95), at(0.99)
+}
+
+// HTTPStats are the process-wide HTTP counters bounded strictly to registered routes.
+type HTTPStats struct {
+	Requests     int64                     `json:"requests"`
+	Status2xx    int64                     `json:"status_2xx"`
+	Status4xx    int64                     `json:"status_4xx"`
+	Status5xx    int64                     `json:"status_5xx"`
+	Unmatched404 int64                     `json:"unmatched_404"`
+	Routes       map[string]HTTPRouteStats `json:"routes"`
+}
+
+type routeMetric struct {
+	requests, s2xx, s4xx, s5xx, lastNs, maxNs atomic.Int64
+	hist                                      latencyHist
+}
+
+type httpMetrics struct {
+	routes       map[string]*routeMetric
+	unmatched404 atomic.Int64
+}
+
+func (m *httpMetrics) record(key string, status int, dur time.Duration, stream bool) {
+	rm := m.routes[key]
+	if rm == nil {
+		return
+	}
+	rm.requests.Add(1)
+	switch {
+	case status >= 200 && status < 300:
+		rm.s2xx.Add(1)
+	case status >= 400 && status < 500:
+		rm.s4xx.Add(1)
+	case status >= 500:
+		rm.s5xx.Add(1)
+	}
+	if stream {
+		return
+	}
+	ns := dur.Nanoseconds()
+	rm.lastNs.Store(ns)
+	rm.hist.add(float64(ns) / 1e6)
+	for {
+		cur := rm.maxNs.Load()
+		if ns <= cur || rm.maxNs.CompareAndSwap(cur, ns) {
+			return
+		}
+	}
+}
+
 // Server is the HTTP API.
 type Server struct {
-	deps    Deps
-	routes  []Route
-	mux     *http.ServeMux
-	cursors cursorCodec
+	deps      Deps
+	routes    []Route
+	mux       *http.ServeMux
+	cursors   cursorCodec
+	sse       sseLimiter
+	httpStats httpMetrics
 }
 
 type requestContext struct {
@@ -114,14 +256,45 @@ func New(deps Deps) *Server {
 	}
 	s := &Server{deps: deps, mux: http.NewServeMux(), cursors: newCursorCodec(deps.CursorKey)}
 	s.routes = s.routeTable()
+	s.httpStats.routes = make(map[string]*routeMetric, len(s.routes))
 	for _, route := range s.routes {
 		route := route
-		s.mux.HandleFunc(route.Method+" "+route.Path, func(w http.ResponseWriter, r *http.Request) { s.serve(w, r, route) })
+		key := route.Method + " " + route.Path
+		s.httpStats.routes[key] = &routeMetric{}
+		s.mux.HandleFunc(key, func(w http.ResponseWriter, r *http.Request) { s.serve(w, r, route) })
 	}
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		s.httpStats.unmatched404.Add(1)
 		writeError(w, requestID(r), apperr.New(apperr.CodeNotFound, "route not found"))
 	})
 	return s
+}
+
+// HTTPStats returns bounded HTTP route metrics (fixed key cardinality matching Routes()).
+func (s *Server) HTTPStats() HTTPStats {
+	out := HTTPStats{
+		Unmatched404: s.httpStats.unmatched404.Load(),
+		Routes:       make(map[string]HTTPRouteStats, len(s.httpStats.routes)),
+	}
+	out.Requests += out.Unmatched404
+	out.Status4xx += out.Unmatched404
+	for k, rm := range s.httpStats.routes {
+		rs := HTTPRouteStats{
+			Requests:  rm.requests.Load(),
+			Status2xx: rm.s2xx.Load(),
+			Status4xx: rm.s4xx.Load(),
+			Status5xx: rm.s5xx.Load(),
+			LastMs:    float64(rm.lastNs.Load()) / 1e6,
+			MaxMs:     float64(rm.maxNs.Load()) / 1e6,
+		}
+		rs.P50Ms, rs.P95Ms, rs.P99Ms = rm.hist.percentiles(rs.MaxMs)
+		out.Requests += rs.Requests
+		out.Status2xx += rs.Status2xx
+		out.Status4xx += rs.Status4xx
+		out.Status5xx += rs.Status5xx
+		out.Routes[k] = rs
+	}
+	return out
 }
 
 // Routes returns the route table (used by the OpenAPI consistency test).
@@ -169,6 +342,9 @@ func (w *statusWriter) WriteHeader(status int) {
 	w.ResponseWriter.WriteHeader(status)
 }
 
+// Unwrap lets http.ResponseController reach Flush and write deadlines.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func clientAddress(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -184,6 +360,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, route Route) {
 	sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 	rc := &requestContext{id: requestID(r)}
 	ctx, cancel := context.WithTimeout(r.Context(), s.deps.RequestTimeout)
+	if route.Stream {
+		ctx, cancel = context.WithCancel(r.Context())
+	}
 	defer cancel()
 	r = r.WithContext(ctx)
 	defer func() {
@@ -191,6 +370,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, route Route) {
 			s.deps.Logger.Error("handler panic", "request_id", rc.id, "route", route.Path, "panic", recovered)
 			writeError(sw, rc.id, apperr.New(apperr.CodeInternal, "internal error"))
 		}
+		s.httpStats.record(route.Method+" "+route.Path, sw.status, time.Since(started), route.Stream)
 		s.deps.Logger.Info("request", "request_id", rc.id, "method", r.Method, "route", route.Path,
 			"status", sw.status, "duration_ms", time.Since(started).Milliseconds(), "principal", rc.principal.ID)
 	}()
@@ -325,6 +505,13 @@ func writeError(w http.ResponseWriter, id string, err *apperr.Error) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="monitor"`)
 	}
 	writeJSON(w, err.Status(), body)
+}
+
+func (s *Server) now() time.Time {
+	if s.deps.Now != nil {
+		return s.deps.Now()
+	}
+	return time.Now()
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

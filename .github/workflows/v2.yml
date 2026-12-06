@@ -107,6 +107,23 @@ jobs:
           tools/v2/infra_prometheus_isolated.sh "$RUNNER_TEMP/prometheus-${PROM_VERSION}.linux-amd64" "$RUNNER_TEMP/infra.test" | tee "$RUNNER_TEMP/infra.log"
           grep -qx -- '--- PASS: TestRealPrometheusInfra ([0-9.]*s)' "$RUNNER_TEMP/infra.log"
           grep -q 'B2 real Prometheus isolation violations: 0' "$RUNNER_TEMP/infra.log"
+      - name: B3 Ping runtime and history against a real loopback Prometheus
+        env:
+          PROM_VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          MONITOR_V2_PROM_RELEASE="$RUNNER_TEMP/prometheus-${PROM_VERSION}.linux-amd64" \
+            go test -mod=readonly -count=1 -v -run '^TestRealPrometheusPing$' ./internal/ping | tee "$RUNNER_TEMP/ping.log"
+          grep -qx -- '--- PASS: TestRealPrometheusPing ([0-9.]*s)' "$RUNNER_TEMP/ping.log"
+          grep -q 'B3 real Prometheus ping violations: 0' "$RUNNER_TEMP/ping.log"
+          MONITOR_V2_PROM_RELEASE="$RUNNER_TEMP/prometheus-${PROM_VERSION}.linux-amd64" \
+            go test -mod=readonly -count=1 -v -run '^TestRealPrometheusB3R01$' ./internal/ping | tee "$RUNNER_TEMP/ping-r01.log"
+          grep -qx -- '--- PASS: TestRealPrometheusB3R01 ([0-9.]*s)' "$RUNNER_TEMP/ping-r01.log"
+          grep -q 'B3-R01 real Prometheus isolation violations: 0' "$RUNNER_TEMP/ping-r01.log"
+          MONITOR_V2_PROM_RELEASE="$RUNNER_TEMP/prometheus-${PROM_VERSION}.linux-amd64" \
+            go test -mod=readonly -count=1 -v -run '^TestRealPrometheusB3R2PlayerAddressReuse$' ./internal/ping | tee "$RUNNER_TEMP/ping-r2.log"
+          grep -qx -- '--- PASS: TestRealPrometheusB3R2PlayerAddressReuse ([0-9.]*s)' "$RUNNER_TEMP/ping-r2.log"
+          grep -q 'B3-R2 real Prometheus player reuse violations: 0' "$RUNNER_TEMP/ping-r2.log"
       - name: Download pinned Blackbox Exporter (checksum verified)
         if: matrix.version == '2.53.1'
         env:
@@ -215,7 +232,7 @@ jobs:
           bin="$RUNNER_TEMP/monitor"
           printf '{"data_dir":"%s/data","listen":"127.0.0.1:18391"}\n' "$work" > "$work/config.json"
           "$bin" version | grep -Fx "$GITHUB_SHA"
-          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=11'
+          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=15'
           printf 'ci-only-password-%s\n' "$RANDOM$RANDOM" > "$work/pw"
           "$bin" user-create -config "$work/config.json" -username admin < "$work/pw" > /dev/null
           "$bin" user-grant -config "$work/config.json" -username admin -role admin
@@ -265,6 +282,48 @@ jobs:
           if "$bin" review-resolve "${cfg[@]}" -workspace ws-b0 -id "$review" -decision kept_separate -revision 1 -request-key ci-req-0002 -actor op-b0; then exit 1; fi
           "$bin" wal-status "${cfg[@]}" | grep -F '"level":"ok"'
           rm -rf "$work"
+      - name: B3 monitoring runtime on loopback (amd64; Prometheus unreachable)
+        if: matrix.arch == 'amd64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/monitor"
+          work=$(mktemp -d)
+          cat > "$work/monitor.json" <<'JSON'
+          {"workspaces":{"demo":{"targets":[{"job":"infra-core-ping","address":"192.0.2.1","name":"core"}],
+           "players":{"enabled":true,"layout":"tournament-64-233","static":["1-1=10.10.1.11"]},
+           "topology":{"enabled":true,"refresh_seconds":5}}}}
+          JSON
+          printf '{"data_dir":"%s/data","listen":"127.0.0.1:18392","monitor_enabled":true,"monitor_file":"%s/monitor.json","prometheus_url":"http://127.0.0.1:9"}\n' "$work" "$work" > "$work/config.json"
+          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=15'
+          printf 'ci-only-password-%s\n' "$RANDOM$RANDOM" > "$work/pw"
+          "$bin" user-create -config "$work/config.json" -username admin < "$work/pw" > /dev/null
+          "$bin" user-grant -config "$work/config.json" -username admin -role admin
+          "$bin" load-fixture -config "$work/config.json" -file fixtures/v2/demo/workspace.json | grep -Fx demo
+          "$bin" serve -config "$work/config.json" 2> "$work/serve.log" &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in $(seq 50); do curl -sf http://127.0.0.1:18392/healthz > /dev/null && break; sleep 0.1; done
+          password=$(tr -d '\n' < "$work/pw")
+          curl -sf -c "$work/jar" -H 'Content-Type: application/json' -d "{\"username\":\"admin\",\"password\":\"$password\"}" http://127.0.0.1:18392/api/v2/auth/login > /dev/null
+          base=http://127.0.0.1:18392/api/v2/workspaces/demo
+          # Prometheus unreachable: views publish with the source error, never healthy.
+          for i in $(seq 100); do curl -sf -b "$work/jar" "$base/live" | grep -qF '"players":{"available":true' && break; sleep 0.1; done
+          curl -sf -b "$work/jar" "$base/live" | grep -F '"topology":{"available":true' > /dev/null
+          curl -sf -b "$work/jar" "$base/ping" | grep -F '"source_errors":{"' > /dev/null
+          curl -sf -b "$work/jar" "$base/players" | grep -F '"status":"stale"' > /dev/null
+          curl -sf -b "$work/jar" "$base/topology" | grep -F '"nodes":[' > /dev/null
+          test "$(curl -s -o /dev/null -w '%{http_code}' -b "$work/jar" "$base/stream?token=x")" = 400
+          curl -s -N --max-time 2 -b "$work/jar" "$base/stream" > "$work/sse.txt" || true
+          grep -F 'event: snapshot' "$work/sse.txt" > /dev/null
+          grep -F '"system_health"' "$work/sse.txt" > /dev/null
+          kill -TERM "$pid"
+          wait "$pid"
+          trap - EXIT
+          grep -F '"msg":"shutting down"' "$work/serve.log" > /dev/null
+          if grep -F "$password" "$work/serve.log"; then echo 'password in log'; exit 1; fi
+          rm -rf "$work"
+          echo B3 smoke ok
       - name: Real ENOSPC on a private 4 MiB tmpfs (amd64)
         if: matrix.arch == 'amd64'
         shell: bash
@@ -302,6 +361,11 @@ jobs:
       - run: python tools/v2/v1_golden.py --check
       - run: python tools/v2/gen_b2_isp_golden.py --check
       - run: python tools/v2/gen_b2_prom_fixture.py --check
+      - name: B3 V1 player and layout goldens (generated by running the V1 code)
+        run: |
+          python tools/v2/gen_b3_player_golden.py | diff - fixtures/v2/b3-players/static-golden.json
+          python tools/v2/gen_b3_player_dynamic_golden.py | diff - fixtures/v2/b3-players/dynamic-golden.json
+          node tools/v2/gen_b3_layout_golden.js | diff - fixtures/v2/b3-players/layout-golden.json
       - run: python tools/v2/check_action_pins.py .github/workflows/phase0.yml .github/workflows/v2.yml
       - name: Go dependency vulnerability scan
         run: |

@@ -22,8 +22,12 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/live"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/players"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/topology"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
 )
 
@@ -42,7 +46,21 @@ type App struct {
 	// Collection is the B1 collection runtime (nil unless enabled).
 	Collection *collect.Engine
 	// Infra is the B2 infrastructure runtime (nil unless enabled).
-	Infra           *infra.Runtime
+	Infra *infra.Runtime
+	// Ping is the B3 Ping runtime and Custom its target store (nil unless
+	// monitor_enabled).
+	Ping        *ping.Runtime
+	Custom      *ping.CustomStore
+	History     *ping.Historian
+	Players     *players.Runtime
+	Topology    *topology.Runtime
+	TopologyLog *topology.Recorder
+	// Live composes the unified snapshot and feeds SSE (B3-7/8).
+	Live            *live.Composer
+	invCache        versionCache
+	infraCache      versionCache
+	health          healthState
+	healthWake      chan struct{}
 	collectionSched *sched.Scheduler
 	draining        atomic.Bool
 	mode            Mode
@@ -144,6 +162,12 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 				Attributor: infra.StoreAttributor{Store: store}, TargetDir: targetDir,
 				Interval: cfg.InfraRefreshInterval.D(), Logger: logger})
 		}
+		if cfg.MonitorEnabled && mode == ModeServe {
+			if err := a.newMonitor(); err != nil {
+				closeAll()
+				return nil, err
+			}
+		}
 	}
 	if cfg.CollectionEnabled && mode == ModeServe {
 		if a.Collection, a.collectionSched, err = a.newCollection(); err != nil {
@@ -151,9 +175,31 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 			return nil, err
 		}
 	}
+	if a.Players != nil && a.Collection != nil {
+		a.Players.FDB = a.Collection
+		a.Players.ARP = a.Collection
+		a.Players.SeatPorts = a.Collection
+	}
+	if a.Topology != nil && a.Collection != nil {
+		a.Topology.ARP = a.Collection
+		a.Topology.FDB = a.Collection
+	}
+	var playersView httpapi.PlayersView
+	if a.Players != nil {
+		playersView = a.Players
+	}
+	var topoView httpapi.TopologyView
+	var topoLog httpapi.TopologyLog
+	if a.Topology != nil {
+		topoView, topoLog = a.Topology, a.TopologyLog
+	}
 	var infraView httpapi.InfraView
 	if a.Infra != nil {
 		infraView = a.Infra
+	}
+	var pingView httpapi.PingView
+	if a.Ping != nil {
+		pingView = a.Ping
 	}
 	var collection httpapi.CollectionView
 	if a.Collection != nil {
@@ -162,7 +208,12 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 	a.API = httpapi.New(httpapi.Deps{
 		Store: store, Auth: authService, Workspaces: a.Workspaces, Inventory: a.Inventory, Snapshots: a.Snapshots, Metrics: a.Metrics,
 		Logger: logger, AllowedOrigins: cfg.AllowedOrigins, AllowedHosts: cfg.AllowedHosts, SecureCookies: cfg.SecureCookies,
-		Ready: a.ready, Collection: collection, Infra: infraView,
+		Ready: a.ready, Collection: collection, Infra: infraView, Ping: pingView, Custom: a.Custom, History: a.History,
+		Players: playersView, Topology: topoView, TopologyLog: topoLog,
+		Live: a.Live, SSE: httpapi.SSEOptions{
+			MaxConnections: cfg.SSEMaxConnections, MaxPerPrincipal: cfg.SSEMaxPerPrincipal,
+			MaxPerWorkspace: cfg.SSEMaxPerWorkspace, MaxEventBytes: cfg.SSEMaxEventBytes,
+			Heartbeat: cfg.SSEHeartbeat.D(), Revalidate: cfg.SSERevalidateInterval.D()},
 	})
 	return a, nil
 }
@@ -228,6 +279,13 @@ func (a *App) Serve(ctx context.Context, ready func(addr string)) error {
 			a.runInfra(background)
 		}()
 	}
+	if a.Ping != nil {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			a.runMonitor(background)
+		}()
+	}
 	go func() {
 		defer workers.Done()
 		// B0-2: the only checkpointer; commits never checkpoint.
@@ -285,6 +343,10 @@ func (a *App) Serve(ctx context.Context, ready func(addr string)) error {
 	}
 	a.draining.Store(true)
 	a.Logger.Info("shutting down")
+	if a.Live != nil {
+		// End the event streams first: Shutdown waits for active requests.
+		a.Live.Close()
+	}
 	shutdown, cancel := context.WithTimeout(context.Background(), a.Config.ShutdownTimeout.D())
 	defer cancel()
 	if err := server.Shutdown(shutdown); err != nil {

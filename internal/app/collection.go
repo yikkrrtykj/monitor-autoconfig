@@ -23,8 +23,10 @@ func (a *App) newCollection() (*collect.Engine, *sched.Scheduler, error) {
 		return nil, nil, err
 	}
 	e := collect.NewEngine(collect.Deps{Scheduler: s, Intake: intake.New(a.Inventory, intake.DefaultPolicy(), nil), Inventory: a.Inventory,
-		Active: collect.StoreChecker(a.Store.Reader()), Limits: snmp.DefaultLimits(), MaxFDBRows: 50000, MaxNeighbors: 2000,
-		FDB: snmp.NewFDBCache(snmp.DefaultFDBLimits(), 15*time.Minute), Epochs: snmp.NewEpochTracker(4 * collect.MaxTargetsPerWorkspace)})
+		Active: collect.StoreChecker(a.Store.Reader()), Limits: snmp.DefaultLimits(), MaxFDBRows: 50000, MaxNeighbors: 2000, MaxARPRows: 16384,
+		FDB:    snmp.NewFDBCache(snmp.DefaultFDBLimits(), 15*time.Minute),
+		ARP:    snmp.NewARPCache(snmp.DefaultARPLimits(), 15*time.Minute),
+		Epochs: snmp.NewEpochTracker(4 * collect.MaxTargetsPerWorkspace)})
 	if a.Infra != nil {
 		e.SetWANSink(a.Infra)
 	}

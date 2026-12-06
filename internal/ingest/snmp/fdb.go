@@ -109,6 +109,7 @@ type fdbDevice struct {
 	ws, address string
 	attr        FDBAttribution
 	readAt      time.Time
+	complete    bool
 	truncated   bool
 	entries     map[fdbKey]fdbSeen
 	perPort     map[int]int
@@ -262,13 +263,16 @@ func (c *FDBCache) Update(ws, address string, attr FDBAttribution, readAt time.T
 		res.Discarded = c.clear(d)
 		c.stats.AttributionDropped += int64(res.Discarded)
 		d.truncated = false
+		d.complete = complete
 	case complete || !attr.Confirmed:
 		c.clear(d)
 		d.truncated = false
+		d.complete = complete
 	default:
 		// A partial merge in the same device and epoch: an earlier entry
 		// stays only while its ifIndex still maps to the port it was
 		// bound to.
+		d.complete = false
 		for k, v := range d.entries {
 			if v.port != attr.Ports[v.ifIndex] {
 				c.removeEntry(d, k)
@@ -306,6 +310,7 @@ func (c *FDBCache) Update(ws, address string, attr FDBAttribution, readAt time.T
 			continue
 		}
 		d.truncated = true
+		d.complete = false
 	}
 	for k, v := range d.entries {
 		if readAt.Sub(v.seen) > c.maxAge {
@@ -350,6 +355,9 @@ type FDBLocation struct {
 	PortMACs int `json:"port_macs"`
 	// Truncated warns that the switch's table was cut at a bound.
 	Truncated bool `json:"truncated,omitempty"`
+	// Incomplete warns that the switch's FDB walk was partial or truncated
+	// and cannot prove edge-port status or absence from another port.
+	Incomplete bool `json:"incomplete,omitempty"`
 	// Historical is set when a lookup-time check found the confirmed
 	// attribution no longer current: the location is then served as
 	// unconfirmed (identity changed) or without a port (mapping changed),
@@ -384,7 +392,8 @@ func (c *FDBCache) Lookup(ws, mac string, now time.Time) []FDBLocation {
 				continue
 			}
 			loc := FDBLocation{Address: d.address, Attribution: FDBUnconfirmed, IfIndex: v.ifIndex, FDBID: k.fid,
-				ObservedAt: v.seen, Age: now.Sub(v.seen), PortMACs: d.perPort[v.ifIndex], Truncated: d.truncated}
+				ObservedAt: v.seen, Age: now.Sub(v.seen), PortMACs: d.perPort[v.ifIndex], Truncated: d.truncated,
+				Incomplete: !d.complete || d.truncated}
 			if d.attr.Confirmed {
 				loc.Attribution, loc.Evidence, loc.DeviceID, loc.BootEpoch = FDBConfirmed, EvidenceContinuity, d.attr.DeviceID, d.attr.Epoch
 				loc.PortID, loc.PortMapped = v.port, v.port != ""

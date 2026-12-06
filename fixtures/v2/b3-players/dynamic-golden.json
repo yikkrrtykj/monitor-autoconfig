@@ -1,0 +1,137 @@
+{
+  "source": "librenms+grafana/generate-player-targets.py",
+  "alias_cases": [
+    {
+      "alias": "team 1-1",
+      "team": 1,
+      "seat": 1
+    },
+    {
+      "alias": "Team 01_02",
+      "team": 1,
+      "seat": 2
+    },
+    {
+      "alias": "TEAM 007 - 02",
+      "team": 7,
+      "seat": 2
+    },
+    {
+      "alias": "team1-3",
+      "team": 1,
+      "seat": 3
+    },
+    {
+      "alias": "PC team 3-4",
+      "team": 3,
+      "seat": 4
+    },
+    {
+      "alias": "team 2-5 uplink",
+      "team": 2,
+      "seat": 5
+    },
+    {
+      "alias": "steam 5-1",
+      "team": 5,
+      "seat": 1
+    },
+    {
+      "alias": "uplink to core",
+      "team": null,
+      "seat": null
+    },
+    {
+      "alias": "team 0-1",
+      "team": 0,
+      "seat": 1
+    },
+    {
+      "alias": "team 1-100",
+      "team": 1,
+      "seat": 100
+    },
+    {
+      "alias": "team 1000-1",
+      "team": 1000,
+      "seat": 1
+    },
+    {
+      "alias": "team 4-",
+      "team": null,
+      "seat": null
+    },
+    {
+      "alias": "",
+      "team": null,
+      "seat": null
+    }
+  ],
+  "join": {
+    "switch": "192.0.2.10",
+    "wired": "10.10.0.0/16",
+    "wireless": [
+      "10.20.0.0/16"
+    ],
+    "stage_alias": {
+      "101": "team 1-1",
+      "102": "team 1-2",
+      "103": "team 1-3",
+      "104": "PC team 2-1",
+      "199": "uplink"
+    },
+    "mac_to_ifindex": {
+      "02:00:00:00:03:01": 101,
+      "02:00:00:00:03:02": 102,
+      "02:00:00:00:03:03": 103,
+      "02:00:00:00:03:04": 104,
+      "02:00:00:00:03:99": 199
+    },
+    "oper_status": {
+      "101": 1,
+      "102": 2,
+      "104": 1,
+      "199": 1
+    },
+    "gateway_arp": {
+      "10.10.1.11": "02:00:00:00:03:01",
+      "10.10.1.12": "02:00:00:00:03:02",
+      "10.10.1.13": "02:00:00:00:03:03",
+      "10.10.2.1": "02:00:00:00:03:04",
+      "10.10.9.9": "02:00:00:00:03:99",
+      "10.10.9.8": "02:00:00:00:03:88",
+      "10.20.1.11": "02:00:00:00:03:01"
+    },
+    "targets": [
+      {
+        "ip": "10.10.1.11",
+        "team": 1,
+        "seat": 1,
+        "network": "wired"
+      },
+      {
+        "ip": "10.10.1.13",
+        "team": 1,
+        "seat": 3,
+        "network": "wired"
+      },
+      {
+        "ip": "10.10.2.1",
+        "team": 2,
+        "seat": 1,
+        "network": "wired"
+      },
+      {
+        "ip": "10.20.1.11",
+        "team": 1,
+        "seat": 1,
+        "network": "wireless"
+      }
+    ],
+    "stats": {
+      "matched": 4,
+      "unmatched_macs": 2,
+      "skipped_link_down": 1
+    }
+  }
+}

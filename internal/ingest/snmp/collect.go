@@ -142,8 +142,11 @@ type Report struct {
 	FDBStatusMissing int `json:"fdb_status_missing,omitempty"`
 	FDBNotLearned    int `json:"fdb_not_learned,omitempty"`
 	// WAN is the wan section's evidence (nil when not requested).
-	WAN   *WANEvidence `json:"wan,omitempty"`
-	Usage Usage        `json:"usage"`
+	WAN *WANEvidence `json:"wan,omitempty"`
+	// ARP is the IPv4 neighbor cache read when arp capability is requested.
+	ARP        []ARPEntry `json:"arp,omitempty"`
+	ARPInvalid int        `json:"arp_invalid,omitempty"`
+	Usage      Usage      `json:"usage"`
 	// Error is the category of the failure that ended the run early.
 	Error string `json:"error,omitempty"`
 }
@@ -160,6 +163,8 @@ type Collector struct {
 	MaxFDBRows int
 	// MaxNeighbors bounds LLDP/CDP rows per run.
 	MaxNeighbors int
+	// MaxARPRows bounds the ARP table read per run.
+	MaxARPRows int
 }
 
 // Collect runs the capabilities in a fixed order. The identity GET comes
@@ -177,7 +182,7 @@ func (c Collector) Collect(ctx context.Context, s *Session, caps map[string]bool
 		fn  func(context.Context, *Session, *Report)
 	}{
 		{CapIfMIB, c.ifmib}, {CapLAG, c.lag}, {CapEntity, c.entity}, {CapStackWise, c.stackwise},
-		{CapLLDP, c.lldp}, {CapCDP, c.cdp}, {CapFDB, c.fdb},
+		{CapLLDP, c.lldp}, {CapCDP, c.cdp}, {CapFDB, c.fdb}, {CapARP, c.arp},
 		{CapWAN, func(ctx context.Context, s *Session, r *Report) {
 			c.wan(ctx, s, r)
 			r.Sections[CapWAN] = wanSectionStatus(r.WAN)

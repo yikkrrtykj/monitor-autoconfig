@@ -141,6 +141,29 @@ type Config struct {
 	// target files (empty: AP targets are never written). It must not
 	// overlap the V1 topology target directory.
 	InfraAPTargetDir string `json:"infra_ap_target_dir"`
+
+	// B3 monitoring runtime (Ping, custom Ping DNS, players, topology,
+	// unified snapshot, SSE). Off unless enabled; needs prometheus_url.
+	// monitor_file lists the per-Workspace Ping / player configuration.
+	MonitorEnabled bool   `json:"monitor_enabled"`
+	MonitorFile    string `json:"monitor_file"`
+	// MonitorRefreshInterval is the Ping refresh tick (V1 infra interval).
+	MonitorRefreshInterval Duration `json:"monitor_refresh_interval"`
+	// MonitorCustomTargetDir is the controlled directory of the
+	// per-Workspace custom Ping target files (empty: never written). It
+	// must not overlap a V1 target directory.
+	MonitorCustomTargetDir string `json:"monitor_custom_target_dir"`
+	// MonitorPlayerTargetDir is the controlled directory of per-Workspace
+	// player-ping file_sd target files (empty: never written). Must not overlap
+	// MonitorCustomTargetDir, InfraAPTargetDir, or V1 target directories.
+	MonitorPlayerTargetDir string `json:"monitor_player_target_dir"`
+	// SSE bounds (B3-8 / B3-R05).
+	SSEMaxConnections     int      `json:"sse_max_connections"`
+	SSEMaxPerPrincipal    int      `json:"sse_max_per_principal"`
+	SSEMaxPerWorkspace    int      `json:"sse_max_per_workspace"`
+	SSEMaxEventBytes      int      `json:"sse_max_event_bytes"`
+	SSEHeartbeat          Duration `json:"sse_heartbeat"`
+	SSERevalidateInterval Duration `json:"sse_revalidate_interval"`
 }
 
 // Default returns the defaults used for any field the file omits.
@@ -166,7 +189,7 @@ func Default() Config {
 		LoginClientRefill:       Duration(2 * time.Second),
 		BackupMaxBytes:          256 << 20,
 		AuditMaxRows:            1_000_000,
-		AuditMaxAge:             Duration(400 * 24 * time.Hour),
+		AuditMaxAge:             Duration(400 * time.Hour * 24),
 
 		WALCheckpointInterval: Duration(10 * time.Second),
 		WALTruncateBytes:      64 << 20,
@@ -193,7 +216,10 @@ func Default() Config {
 		CollectionQueueLimit:     4096,
 		CollectionReloadInterval: Duration(time.Minute),
 
-		InfraRefreshInterval: Duration(5 * time.Second),
+		InfraRefreshInterval:   Duration(5 * time.Second),
+		MonitorRefreshInterval: Duration(2 * time.Second),
+		SSEMaxConnections:      256, SSEMaxPerPrincipal: 8, SSEMaxPerWorkspace: 64, SSEMaxEventBytes: 2 << 20,
+		SSEHeartbeat: Duration(15 * time.Second), SSERevalidateInterval: Duration(5 * time.Second),
 	}
 }
 
@@ -356,10 +382,47 @@ func (c Config) Validate() error {
 	if c.InfraAPTargetDir != "" && !filepath.IsAbs(c.InfraAPTargetDir) {
 		problems = append(problems, "infra_ap_target_dir must be an absolute path")
 	}
+	if c.MonitorEnabled && (c.MonitorFile == "" || !filepath.IsAbs(c.MonitorFile) || c.PrometheusURL == "") {
+		problems = append(problems, "monitor_file must be an absolute path and prometheus_url set when monitor_enabled is true")
+	}
+	if c.MonitorRefreshInterval.D() < time.Second || c.MonitorRefreshInterval.D() > 30*time.Second {
+		problems = append(problems, "monitor_refresh_interval must be 1s..30s")
+	}
+	if c.MonitorCustomTargetDir != "" && !filepath.IsAbs(c.MonitorCustomTargetDir) {
+		problems = append(problems, "monitor_custom_target_dir must be an absolute path")
+	}
+	if c.MonitorPlayerTargetDir != "" && !filepath.IsAbs(c.MonitorPlayerTargetDir) {
+		problems = append(problems, "monitor_player_target_dir must be an absolute path")
+	}
+	if targetDirsOverlap(c.MonitorPlayerTargetDir, c.MonitorCustomTargetDir) ||
+		targetDirsOverlap(c.MonitorPlayerTargetDir, c.InfraAPTargetDir) ||
+		targetDirsOverlap(c.MonitorCustomTargetDir, c.InfraAPTargetDir) {
+		problems = append(problems, "target directories must not overlap")
+	}
+	if c.SSEMaxConnections < 1 || c.SSEMaxConnections > 10000 || c.SSEMaxPerPrincipal < 1 || c.SSEMaxPerPrincipal > c.SSEMaxConnections ||
+		c.SSEMaxPerWorkspace < 1 || c.SSEMaxPerWorkspace > 4096 ||
+		c.SSEMaxEventBytes < 4096 || c.SSEMaxEventBytes > 16<<20 ||
+		c.SSEHeartbeat.D() < time.Second || c.SSEHeartbeat.D() > time.Minute ||
+		c.SSERevalidateInterval.D() < time.Second || c.SSERevalidateInterval.D() > time.Minute {
+		problems = append(problems, "sse_max_connections 1..10000, sse_max_per_principal 1..max, sse_max_per_workspace 1..4096, sse_max_event_bytes 4096..16MiB, sse_heartbeat and sse_revalidate_interval 1s..1m")
+	}
 	if len(problems) > 0 {
 		return errors.New("invalid config: " + strings.Join(problems, "; "))
 	}
 	return nil
+}
+
+func targetDirsOverlap(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	return subPathOf(ca, cb) || subPathOf(cb, ca)
+}
+
+func subPathOf(p, base string) bool {
+	rel, err := filepath.Rel(base, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // DatabasePath is the primary SQLite database location.

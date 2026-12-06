@@ -510,6 +510,22 @@ func (r *Runtime) anyTargetClaimedByOther(ws string, targets []APTarget) bool {
 	return false
 }
 
+// TargetAddrClaims returns a snapshot copy of bare target address claims per
+// address (address -> set of claiming Workspaces).
+func (r *Runtime) TargetAddrClaims() map[string]map[string]bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[string]map[string]bool, len(r.addrClaims))
+	for addr, set := range r.addrClaims {
+		cp := make(map[string]bool, len(set))
+		for w := range set {
+			cp[w] = true
+		}
+		out[addr] = cp
+	}
+	return out
+}
+
 // scopes records ws's current target keys and returns the scope verdict
 // of each: workspace_inactive when inactive in B0, target_scope_conflict when
 // another Workspace claims the same job and address (or AP target address),
@@ -678,9 +694,22 @@ type Status struct {
 // configuration generation yet. identityValues selects full vs redacted body.
 // Get never performs I/O and never acquires refresh or commit locks.
 func (r *Runtime) Get(ws string, identityValues bool) (View, bool) {
+	full, red, ok := r.GetPair(ws)
+	if !ok {
+		return View{}, false
+	}
+	if identityValues {
+		return full, true
+	}
+	return red, true
+}
+
+// GetPair atomically returns the full and redacted published views of ws from
+// a single published snapshot under st.mu without double-reading or I/O.
+func (r *Runtime) GetPair(ws string) (full View, redacted View, ok bool) {
 	st := r.state(ws)
 	if st == nil {
-		return View{}, false
+		return View{}, View{}, false
 	}
 	st.mu.Lock()
 	removed := st.removed
@@ -692,27 +721,26 @@ func (r *Runtime) Get(ws string, identityValues bool) (View, bool) {
 	}
 	st.mu.Unlock()
 	if removed || p == nil || p.snap.ConfigGeneration != gen {
-		return View{}, false
+		return View{}, View{}, false
 	}
 	s := p.snap
 	now := r.o.Now()
-	v := View{Snapshot: s, Body: p.full, AgeSeconds: now.Sub(parseStamp(s.BuiltAt)).Seconds(), Freshness: "fresh"}
-	if !identityValues {
-		v.Body, v.AddressesRedacted = p.redacted, true
-	}
+	base := View{Snapshot: s, Body: p.full, AgeSeconds: now.Sub(parseStamp(s.BuiltAt)).Seconds(), Freshness: "fresh"}
 	if e := st.lastErr.Load(); e != nil {
-		v.LastError = *e
+		base.LastError = *e
 	}
 	verdict := Evaluate(s.Summary.Domains, now)
-	v.State, v.AllGood, v.Confidence, v.ExpiredDomains = verdict.State, verdict.AllGood, verdict.Confidence, verdict.Expired
+	base.State, base.AllGood, base.Confidence, base.ExpiredDomains = verdict.State, verdict.AllGood, verdict.Confidence, verdict.Expired
 	if len(verdict.Expired) > 0 {
-		v.Freshness = "stale"
+		base.Freshness = "stale"
 	}
 	if verdict.State != s.Summary.State {
-		v.LastKnownState = s.Summary.State
+		base.LastKnownState = s.Summary.State
 	}
-	v.Status = Status{ConfigGeneration: gen, DroppedReports: dropped, BindingChanges: st.bindChanges.Load()}
-	return v, true
+	base.Status = Status{ConfigGeneration: gen, DroppedReports: dropped, BindingChanges: st.bindChanges.Load()}
+	red := base
+	red.Body, red.AddressesRedacted = p.redacted, true
+	return base, red, true
 }
 
 // Counters returns refresh counts.
