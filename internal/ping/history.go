@@ -404,6 +404,27 @@ func (h *Historian) resolveMeta(ctx context.Context, ws string, v *View, key str
 		}
 		return historyTargetMeta{target: t, kind: ct.Kind, deleted: ct.Deleted, reqRev: rev, reqGen: gen}, nil
 	}
+	// A removed configured or player target (<job>|<addr>) keeps the
+	// history of its persisted authorization windows (B3-R3).
+	if job, addr, ok := strings.Cut(key, "|"); ok && !strings.HasPrefix(key, "custom:") && !strings.HasPrefix(key, "device:") {
+		if j, known := JobByName(job); known && j.Category != CategoryCustom {
+			if st := h.store(); st != nil {
+				waddr, found, err := hasTargetWindow(ctx, st, ws, key)
+				if err != nil {
+					return historyTargetMeta{}, apperr.New(apperr.CodeUnavailable, "target metadata unavailable")
+				}
+				if found && waddr == addr {
+					origin := OriginConfigured
+					if j.Category == CategoryPlayer {
+						origin = OriginPlayer
+					}
+					t := Target{Key: key, ID: key, Job: job, Category: j.Category, Group: j.Group, Name: addr,
+						Address: addr, Origin: origin, Scope: "ok"}
+					return historyTargetMeta{target: t, deleted: true}, nil
+				}
+			}
+		}
+	}
 	if devID, job, ok := parseHistoricalDeviceKey(key); ok {
 		st := h.store()
 		if st == nil {

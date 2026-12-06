@@ -15,7 +15,7 @@ import (
 // isolated Prometheus (MONITOR_V2_PROM_RELEASE) where the same player-ping
 // address served three events: ws-a (event 1), ws-b (event 2) and ws-a
 // again (event 3), with the next holder's first sample exactly on each
-// binding end. Every returned sample outside the reader's seat binding
+// window end. Every returned sample outside the reader's probe
 // windows, and every in-window sample lost, counts as a violation.
 func TestRealPrometheusB3R2PlayerAddressReuse(t *testing.T) {
 	rel := os.Getenv("MONITOR_V2_PROM_RELEASE")
@@ -29,9 +29,9 @@ func TestRealPrometheusB3R2PlayerAddressReuse(t *testing.T) {
 	base := time.Date(2026, 11, 3, 9, 0, 0, 0, time.UTC)
 	m := time.Minute
 	e1End, e2End := base.Add(20*m), base.Add(40*m)
-	seedSeatBinding(t, st, "ws-a", 1, "10.10.7.7", base, &e1End)
-	seedSeatBinding(t, st, "ws-b", 3, "10.10.7.7", e1End, &e2End)
-	seedSeatBinding(t, st, "ws-a", 2, "10.10.7.7", e2End, nil)
+	seedPlayerWindow(t, st, "ws-a", "10.10.7.7", base, &e1End)
+	seedPlayerWindow(t, st, "ws-b", "10.10.7.7", e1End, &e2End)
+	seedPlayerWindow(t, st, "ws-a", "10.10.7.7", e2End, nil)
 	l := map[string]string{"job": "player-ping", "instance": "10.10.7.7"}
 	series := mergeSeries(
 		probes(l, base, e1End.Add(-10*time.Second), 10*time.Second, always(1), nil, 3),
@@ -66,7 +66,7 @@ func TestRealPrometheusB3R2PlayerAddressReuse(t *testing.T) {
 			}
 			if !inside {
 				violations++
-				t.Errorf("%s: segment %s..%s outside its bindings", c.ws, sg.From, sg.To)
+				t.Errorf("%s: segment %s..%s outside its probe windows", c.ws, sg.From, sg.To)
 			}
 			for _, p := range sg.Points {
 				if p.RTTms != nil && (c.ws == "ws-b") != (*p.RTTms == 90) {
@@ -76,7 +76,7 @@ func TestRealPrometheusB3R2PlayerAddressReuse(t *testing.T) {
 			}
 			got += sg.Stats.Probes
 		}
-		// 120 samples per 20 min binding at 10 s; ws-a holds two bindings
+		// 120 samples per 20 min window at 10 s; ws-a holds two windows
 		// (event 3 ends at 59 min: 115 samples + the open end).
 		want := 120
 		if c.ws == "ws-a" {

@@ -33,15 +33,17 @@ func (h *hookRange) QueryRange(ctx context.Context, q string, s, e time.Time, st
 	return h.inner.QueryRange(ctx, q, s, e, step)
 }
 
-func seedSeatBinding(t *testing.T, st *storage.Store, ws string, seat int, ip string, from time.Time, to *time.Time) {
+// seedPlayerWindow persists a player probe authorization window (B3-R3:
+// the probe window, not the physical seat binding, authorizes history).
+func seedPlayerWindow(t *testing.T, st *storage.Store, ws string, ip string, from time.Time, to *time.Time) {
 	t.Helper()
 	var vTo sql.NullString
 	if to != nil {
 		vTo = sql.NullString{String: timefmt.Format(*to), Valid: true}
 	}
 	if err := st.Write(context.Background(), func(tx *sql.Tx) error {
-		_, err := tx.Exec(`INSERT INTO player_seat_bindings (workspace_id, team, seat, network, ip, source, evidence_level, bound_at, valid_from, valid_to)
-			VALUES (?, 1, ?, 'wired', ?, 'static', 'declared', ?, ?, ?)`, ws, seat, ip, timefmt.Format(from), timefmt.Format(from), vTo)
+		_, err := tx.Exec(`INSERT INTO ping_target_windows (workspace_id, target_key, address, valid_from, valid_to)
+			VALUES (?, ?, ?, ?, ?)`, ws, "player-ping|"+ip, ip, timefmt.Format(from), vTo)
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -59,7 +61,7 @@ func segMaxRTT(t *testing.T, res HistoryResult) []float64 {
 	return out
 }
 
-// B3-R2-3: a player target's history covers only its seat binding windows,
+// B3-R2-3 / B3-R3: a player target's history covers only its probe windows,
 // never the whole range because of its current address.
 func TestB3R2PlayerHistoryLimitedToBindingWindows(t *testing.T) {
 	st := testutil.Store(t)
@@ -68,8 +70,8 @@ func TestB3R2PlayerHistoryLimitedToBindingWindows(t *testing.T) {
 	base := time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)
 	m := time.Minute
 	aTo := base.Add(20 * m)
-	seedSeatBinding(t, st, "ws-a", 1, "10.10.1.21", base.Add(10*m), &aTo)
-	seedSeatBinding(t, st, "ws-b", 2, "10.10.1.21", aTo, nil)
+	seedPlayerWindow(t, st, "ws-a", "10.10.1.21", base.Add(10*m), &aTo)
+	seedPlayerWindow(t, st, "ws-b", "10.10.1.21", aTo, nil)
 	l := map[string]string{"job": "player-ping", "instance": "10.10.1.21"}
 	rd := &rangeFake{series: mergeSeries(
 		probes(l, base.Add(m), base.Add(9*m), m, always(1), nil, 50),
@@ -91,7 +93,7 @@ func TestB3R2PlayerHistoryLimitedToBindingWindows(t *testing.T) {
 	}
 	for _, v := range rtts {
 		if v != 3 {
-			t.Fatalf("samples outside the seat binding (another event or holder) read: %v", rtts)
+			t.Fatalf("samples outside the probe window (another event or holder) read: %v", rtts)
 		}
 	}
 	if len(res.Series[0].Unattributed) == 0 {
@@ -135,7 +137,7 @@ func TestB3R2DeviceHistoryExclusiveEndAtRequestEnd(t *testing.T) {
 	seedDeviceB0(t, st, "ws-a", "dev-x", "router", "core", "verified", "active", "198.51.100.70", base, &end)
 	// The next holder is not a B0 device: only the exclusive end of the
 	// binding keeps its sample out.
-	seedSeatBinding(t, st, "ws-b", 1, "198.51.100.70", end, nil)
+	seedPlayerWindow(t, st, "ws-b", "198.51.100.70", end, nil)
 	l := map[string]string{"job": "infra-core-ping", "target_ip": "198.51.100.70", "instance": "198.51.100.70"}
 	rd := &rangeFake{series: mergeSeries(
 		probes(l, base.Add(m), base.Add(9*m), m, always(1), nil, 3),
@@ -164,12 +166,12 @@ func TestB3R2HistoryWindowsRevalidatedAfterRead(t *testing.T) {
 	testutil.Workspace(t, st, "ws-a")
 	base := time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)
 	m := time.Minute
-	seedSeatBinding(t, st, "ws-a", 1, "10.10.1.22", base, nil)
+	seedPlayerWindow(t, st, "ws-a", "10.10.1.22", base, nil)
 	l := map[string]string{"job": "player-ping", "instance": "10.10.1.22"}
 	inner := &rangeFake{series: probes(l, base.Add(m), base.Add(29*m), m, always(1), nil, 3)}
 	rd := &hookRange{inner: inner, hook: func() {
 		if err := st.Write(context.Background(), func(tx *sql.Tx) error {
-			_, err := tx.Exec(`UPDATE player_seat_bindings SET valid_to=? WHERE workspace_id='ws-a' AND valid_to IS NULL`, timefmt.Format(base.Add(5*m)))
+			_, err := tx.Exec(`UPDATE ping_target_windows SET valid_to=? WHERE workspace_id='ws-a' AND valid_to IS NULL`, timefmt.Format(base.Add(5*m)))
 			return err
 		}); err != nil {
 			t.Error(err)
@@ -253,7 +255,7 @@ func TestB3R2SingleflightWaiterRevalidates(t *testing.T) {
 	testutil.Workspace(t, st, "ws-a")
 	base := time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)
 	m := time.Minute
-	seedSeatBinding(t, st, "ws-a", 1, "10.10.1.23", base, nil)
+	seedPlayerWindow(t, st, "ws-a", "10.10.1.23", base, nil)
 	l := map[string]string{"job": "player-ping", "instance": "10.10.1.23"}
 	inner := &rangeFake{series: probes(l, base.Add(m), base.Add(29*m), m, always(1), nil, 3)}
 	started, release := make(chan struct{}), make(chan struct{})
@@ -261,7 +263,7 @@ func TestB3R2SingleflightWaiterRevalidates(t *testing.T) {
 		close(started)
 		<-release
 		if err := st.Write(context.Background(), func(tx *sql.Tx) error {
-			_, err := tx.Exec(`UPDATE player_seat_bindings SET valid_to=? WHERE workspace_id='ws-a' AND valid_to IS NULL`, timefmt.Format(base.Add(5*m)))
+			_, err := tx.Exec(`UPDATE ping_target_windows SET valid_to=? WHERE workspace_id='ws-a' AND valid_to IS NULL`, timefmt.Format(base.Add(5*m)))
 			return err
 		}); err != nil {
 			t.Error(err)

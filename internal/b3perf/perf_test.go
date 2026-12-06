@@ -231,7 +231,11 @@ func TestB3Performance(t *testing.T) {
 func run(t *testing.T, n int) report {
 	const W = 3
 	now := time.Now().UTC()
-	clock := func() time.Time { return now }
+	// The configuration is applied (and the probe authorization windows
+	// opened, B3-R3) an hour before the measured run, as in a running event.
+	var clockAt atomic.Int64
+	clockAt.Store(now.Add(-time.Hour).UnixNano())
+	clock := func() time.Time { return time.Unix(0, clockAt.Load()).UTC() }
 	store := testutil.Store(t)
 	authSvc, err := auth.NewService(store, auth.Options{IdleTimeout: time.Hour, AbsoluteTimeout: 12 * time.Hour,
 		KioskMaxTTL: 24 * time.Hour, KioskSessionTTL: time.Hour, MaxFailures: 50, Lockout: time.Minute, PasswordIterations: 1000})
@@ -239,8 +243,8 @@ func run(t *testing.T, n int) report {
 		t.Fatal(err)
 	}
 	mp := &memProm{at: now}
-	pl := &players.Runtime{Now: clock}
-	rt := ping.NewRuntime(ping.Options{Reader: mp, Players: pl, Now: clock, ValidFor: time.Hour})
+	pl := &players.Runtime{Now: clock, Store: store}
+	rt := ping.NewRuntime(ping.Options{Reader: mp, Players: pl, Store: store, Now: clock, ValidFor: time.Hour})
 	pl.Ping = rt
 	rec := &topology.Recorder{Store: store}
 	topo := &topology.Runtime{Store: store, Recorder: rec, Ping: rt, Now: clock}
@@ -285,6 +289,10 @@ func run(t *testing.T, n int) report {
 	}
 	pl.Apply(plc)
 	rt.Apply(pcfgs)
+	if err := ping.SyncTargetWindows(ctx, store, pcfgs, clock()); err != nil {
+		t.Fatal(err)
+	}
+	clockAt.Store(now.UnixNano())
 	topo.Apply(tc)
 	hub := snapshot.NewHub(snapshot.NewBuilder(store, 2*time.Minute, nil), store, 30*time.Second, nil)
 	srcs := map[string]live.Source{
@@ -356,6 +364,19 @@ func run(t *testing.T, n int) report {
 		compD = append(compD, time.Since(s))
 	}
 	refreshAll()
+	// The measured workload computes windowed results: no target may be
+	// left without its probe authorization window (B3-R3).
+	for _, ws := range wss {
+		v, ok := rt.Get(ws)
+		if !ok {
+			t.Fatalf("no ping view for %s", ws)
+		}
+		for _, r := range v.Targets {
+			if strings.HasPrefix(r.Scope, "authorization_") {
+				t.Fatalf("target %s not authorized in the perf setup: %s", r.Key, r.Scope)
+			}
+		}
+	}
 
 	// SSE: two reading and two slow (never reading) clients per Workspace.
 	sseCtx, sseCancel := context.WithCancel(ctx)

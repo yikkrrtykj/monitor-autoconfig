@@ -123,6 +123,7 @@ func (a *App) newMonitor() error {
 		Attributor:      infra.StoreAttributor{Store: a.Store},
 		ActiveWorkspace: collect.StoreChecker(a.Store.Reader()),
 		ExtraClaims:     extraClaims,
+		Store:           a.Store,
 		Interval:        a.Config.MonitorRefreshInterval.D(),
 		Logger:          a.Logger,
 	})

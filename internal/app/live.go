@@ -413,6 +413,7 @@ func (a *App) computeHealth(ws string, now time.Time, sh sharedHealth) healthBod
 		hb.Components["player_publication"] = a.Players.PublicationStatuses()
 		// Failed removals of player target files, retried every refresh.
 		hb.Components["player_pending_revokes"] = a.Players.PendingRevokes()
+		hb.Components["player_window_sync_pending"] = a.Players.WindowSyncPending()
 	}
 	if a.Topology != nil {
 		if p, ok := a.Topology.Get(ws); ok {

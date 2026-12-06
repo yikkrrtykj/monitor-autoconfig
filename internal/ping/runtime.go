@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
 )
 
@@ -40,6 +41,10 @@ type Options struct {
 	// -> set of Workspace IDs (e.g. discovered ISP gateways).
 	ExtraClaims      func() map[string]map[string]bool
 	HistoryRetention time.Duration
+	// Store holds the persisted probe authorization windows (B3-R3): the
+	// live result of a non-device target reads only samples of its current
+	// window. Nil (unit tests only) keeps the unwindowed behaviour.
+	Store *storage.Store
 	// Interval is the refresh tick (default 2 s, the V1 infra interval).
 	Interval       time.Duration
 	RequestTimeout time.Duration // default 5 s
@@ -277,13 +282,45 @@ func (r *Runtime) Apply(cfgs []Config) {
 	var toRevoke []revokeItem
 	var keepPublish []string
 
+	// Apply and the refresh's final section share st.commit (B3-R3): every
+	// existing Workspace's section is held while its configuration and
+	// generation change and its file is revoked, so a refresh that passed
+	// its fence finishes its publication before Apply returns, and none
+	// publishes the replaced configuration afterwards (also when publish
+	// stays enabled and only the policy or thresholds change). Lock order:
+	// applyMu -> st.commit (sorted by Workspace) -> r.mu -> st.mu.
+	// r.ws only changes under applyMu, which is held.
+	r.mu.Lock()
+	ids := make([]string, 0, len(r.ws))
+	for id := range r.ws {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	held := make([]*wsPing, 0, len(ids))
+	for _, id := range ids {
+		held = append(held, r.ws[id])
+	}
+	r.mu.Unlock()
+	for _, st := range held {
+		st.commit.Lock()
+	}
+	defer func() {
+		for _, st := range held {
+			st.commit.Unlock()
+		}
+	}()
+
 	r.mu.Lock()
 	keep := map[string]bool{}
 	for _, c := range cfgs {
 		keep[c.WorkspaceID] = true
 		st := r.ws[c.WorkspaceID]
 		if st == nil {
+			// New: no refresh can reach it before r.mu is released, so
+			// taking its section here keeps the lock order.
 			st = &wsPing{leases: map[string]int64{}, endpointSeen: map[string]time.Time{}}
+			st.commit.Lock()
+			held = append(held, st)
 			r.ws[c.WorkspaceID] = st
 		}
 		st.mu.Lock()
@@ -333,10 +370,9 @@ func (r *Runtime) Apply(cfgs []Config) {
 	}
 	r.mu.Unlock()
 
-	// File revocation runs outside r.mu under st.commit (preserves applyMu -> st.commit -> r.mu -> st.mu).
+	// File revocation runs outside r.mu under st.commit, already held.
 	if r.o.TargetDir != nil {
 		for _, item := range toRevoke {
-			item.st.commit.Lock()
 			r.mu.Lock()
 			curSt := r.ws[item.ws]
 			var need bool
@@ -351,7 +387,6 @@ func (r *Runtime) Apply(cfgs []Config) {
 			if need {
 				r.revokeFileLocked(item.ws, item.st)
 			}
-			item.st.commit.Unlock()
 		}
 		if errs := r.o.TargetDir.RevokeOrphans(keepPublish); len(errs) > 0 {
 			r.mu.Lock()
@@ -772,6 +807,7 @@ func (r *Runtime) Refresh(ctx context.Context, ws string) {
 	cviews, ctargets, pubTargets := r.customTargets(st, cfg, customs, states, targets, extra, preBind, hasAttr && srcErr["attribution"] == "", now)
 	targets = append(targets, ctargets...)
 	r.scope(ws, targets, extra, preBind, hasAttr, srcErr["attribution"], now)
+	winPre := r.applyLiveWindows(ctx, ws, targets, now)
 
 	rawSeries := r.fetch(ctx, targets, srcErr, now)
 	filtered := filterAttributedSeries(targets, rawSeries, preBind, hasAttr && srcErr["attribution"] == "", now)
@@ -858,6 +894,18 @@ func (r *Runtime) Refresh(ctx context.Context, ws string) {
 						degradeResult(&results[i], "binding_changed")
 					}
 				}
+			}
+		}
+	}
+	// Authorization windows may close or change during the query (a player
+	// target revoked, a configured target removed): the window each result
+	// was computed in must still be the current one.
+	if r.o.Store != nil {
+		winPost := r.applyLiveWindows(ctx, ws, append([]Target(nil), targets...), now)
+		for i := range results {
+			k := results[i].Key
+			if pre, ok := winPre[k]; ok && results[i].Scope == "ok" && winPost[k] != pre {
+				degradeResult(&results[i], "authorization_changed")
 			}
 		}
 	}
@@ -952,6 +1000,49 @@ func mergeHolders(b, more infra.Bindings) infra.Bindings {
 	}
 	return out
 }
+
+// applyLiveWindows applies the current probe authorization window (B3-R3) to
+// every non-device, non-custom target still in scope: samples at or before
+// the window start, or before another Workspace's window on the address
+// ended, are never read (NotBefore); no open window is
+// authorization_pending, another Workspace's open window is
+// held_by_other_workspace, a read failure authorization_unavailable. It
+// returns the decision per key (the final section compares it again).
+func (r *Runtime) applyLiveWindows(ctx context.Context, ws string, ts []Target, now time.Time) map[string]string {
+	if r.o.Store == nil {
+		return nil
+	}
+	out := map[string]string{}
+	own, others, err := liveWindows(ctx, r.o.Store, ws, now.Add(-liveWindowLookback))
+	for i := range ts {
+		t := &ts[i]
+		if t.Origin == OriginCustom || t.DeviceID != "" || (t.Scope != "ok" && t.Scope != "") {
+			continue
+		}
+		switch w, ok := own[t.Key+"\x00"+t.Address]; {
+		case err != nil:
+			t.Scope = "authorization_unavailable"
+		case !ok:
+			t.Scope = "authorization_pending"
+		case others[t.Address].otherOpen:
+			t.Scope = "held_by_other_workspace"
+		default:
+			nb := w.from.Add(-time.Nanosecond)
+			if o := others[t.Address].otherTo; o.After(nb) {
+				nb = o
+			}
+			if nb.After(t.NotBefore) {
+				t.NotBefore = nb
+			}
+		}
+		out[t.Key] = t.Scope + "|" + timefmt.Format(t.NotBefore)
+	}
+	return out
+}
+
+// liveWindowLookback bounds the other Workspaces' closed windows the live
+// computation considers: older ones end before any live sample window.
+const liveWindowLookback = time.Hour
 
 // resultValidity sets each result's ValidUntil (B3-R2-4) to the earliest
 // of the view cap, its binding validity or DNS TTL and, when it has a
@@ -1219,6 +1310,17 @@ func filterAttributedSeries(ts []Target, all []infra.Series, b infra.Bindings, h
 			continue
 		}
 		if matched.Origin != OriginCustom && (!hasAttr || matched.DeviceID == "") {
+			if matched.DeviceID == "" && !matched.NotBefore.IsZero() {
+				// Non-device target: only samples of its current
+				// authorization window (B3-R3).
+				clipped := infra.Series{Labels: s.Labels}
+				for _, x := range s.Samples {
+					if x.At.After(matched.NotBefore) {
+						clipped.Samples = append(clipped.Samples, x)
+					}
+				}
+				s = clipped
+			}
 			out = append(out, s)
 			continue
 		}

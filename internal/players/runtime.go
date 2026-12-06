@@ -143,6 +143,64 @@ type Runtime struct {
 	gen           int64
 	pendingRevoke map[string]string
 	orphanErrs    map[string]string
+	// winDirty: the probe authorization windows (B3-R3) could not be
+	// synchronised; every refresh retries a full synchronisation.
+	winDirty bool
+}
+
+// windowSyncTimeout bounds one probe window synchronisation.
+const windowSyncTimeout = 5 * time.Second
+
+func targetAddrs(ts []ping.Target) []string {
+	out := make([]string, 0, len(ts))
+	for _, t := range ts {
+		out = append(out, t.Address)
+	}
+	return out
+}
+
+// syncWindowsLocked persists the probe authorization windows of the
+// offered player targets (B3-R3): ws empty synchronises every Workspace
+// (closing those of removed or disabled ones), otherwise only ws, to
+// addrs. The window follows the target offered to the Ping runtime,
+// independent of the physical seat binding and of any sample. A failure
+// leaves winDirty set and the next refresh retries. Caller holds r.commit.
+func (r *Runtime) syncWindowsLocked(ws string, addrs []string) {
+	if r.Store == nil {
+		return
+	}
+	want := map[string][]string{}
+	var scope map[string]bool
+	r.mu.Lock()
+	if ws == "" || r.winDirty {
+		for id, st := range r.ws {
+			want[id] = targetAddrs(st.targets)
+		}
+		if ws != "" {
+			want[ws] = addrs
+		}
+	} else {
+		want[ws] = addrs
+		scope = map[string]bool{ws: true}
+	}
+	r.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), windowSyncTimeout)
+	defer cancel()
+	err := ping.SyncPlayerWindows(ctx, r.Store, want, scope, r.now())
+	r.mu.Lock()
+	r.winDirty = err != nil
+	r.mu.Unlock()
+	if err != nil && r.Logger != nil {
+		r.Logger.Warn("player probe window sync failed", "error", err.Error())
+	}
+}
+
+// WindowSyncPending reports whether the last probe window synchronisation
+// failed (retried on every refresh).
+func (r *Runtime) WindowSyncPending() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.winDirty
 }
 
 // PlayerTargetValidator returns the targets free to publish and the
@@ -264,6 +322,9 @@ func (r *Runtime) Apply(cfgs map[string]Config) {
 	}
 	r.mu.Unlock()
 	r.retryRevokesLocked()
+	// Disabled, removed and changed configurations: the probe windows follow
+	// the targets offered now.
+	r.syncWindowsLocked("", nil)
 }
 
 // retryRevokesLocked removes the files of removed Workspaces and orphan
@@ -378,6 +439,9 @@ func (r *Runtime) Refresh(ctx context.Context) {
 	r.commit.Lock()
 	if r.PendingRevokes() > 0 {
 		r.retryRevokesLocked()
+	}
+	if r.WindowSyncPending() {
+		r.syncWindowsLocked("", nil)
 	}
 	r.commit.Unlock()
 
@@ -553,10 +617,15 @@ func (r *Runtime) commitTargets(ctx context.Context, ws string, gen int64, targe
 		if active, err := r.ActiveWorkspace(ctx, ws); err != nil || !active {
 			// Inactive (or unknown): offer no target and revoke the file.
 			r.mu.Lock()
+			had := r.winDirty
 			if st = r.ws[ws]; st != nil && st.gen == gen {
+				had = had || len(st.targets) > 0
 				st.targets = nil
 			}
 			r.mu.Unlock()
+			if had {
+				r.syncWindowsLocked(ws, nil)
+			}
 			if r.TargetDir != nil {
 				r.writeFileLocked(ws, gen, nil, now)
 			}
@@ -579,6 +648,13 @@ func (r *Runtime) commitTargets(ctx context.Context, ws string, gen int64, targe
 
 	r.mu.Lock()
 	changed = !targetsEqual(st.targets, targets)
+	r.mu.Unlock()
+	if changed {
+		// Windows first: a target is never offered without its window
+		// (a removed one may be pending for one refresh, never read).
+		r.syncWindowsLocked(ws, targetAddrs(targets))
+	}
+	r.mu.Lock()
 	if changed {
 		st.targets = targets
 	}
