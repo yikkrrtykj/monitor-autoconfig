@@ -173,20 +173,68 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 | `monitor_file` | — | 绝对路径 | 每个 Workspace 的 Ping / 选手 / 拓扑配置 |
 | `monitor_refresh_interval` | 2 s | 1–30 s | Ping 刷新节拍（V1 infra 间隔） |
 | `monitor_custom_target_dir` | 空（从不写） | 绝对路径；不得与 V1 目标目录重叠 | V2 自定义 Ping file_sd 目录；还需该 Workspace `custom.publish=true` |
+| `monitor_player_target_dir` | 空（从不写） | 绝对路径；不得与自定义 Ping、`infra_ap_target_dir` 或 V1 目标目录重叠 | 选手 Ping file_sd 目录（B3-R04）；只写 `player-ping` 目标（静态、有线 ARP+FDB、无线 ARP），从不写 AP 目标；无线选手不做 AP 定位，B2 无线 / AP 目标发布门禁不变 |
 | `sse_max_connections` | 256 | 1–10000 | 进程级 SSE 连接上限（超出 429） |
 | `sse_max_per_principal` | 8 | 1–max | 每主体 SSE 连接上限 |
+| `sse_max_per_workspace` | 64 | 1–4096 | 每 Workspace SSE 连接上限（超出 429，B3-R05） |
+| `sse_max_event_bytes` | 2 MiB | 4 KiB–16 MiB | 单个事件编码上限；超出只发 `resync`（`event_too_large`），不发截断数据 |
 | `sse_heartbeat` | 15 s | 1 s–1 m | 心跳注释 |
 | `sse_revalidate_interval` | 5 s | 1 s–1 m | 重新校验会话与权限；登出或权限变化发送 `revoked` 并断开 |
 
 `monitor_file` 每个 Workspace 的段：
 - `targets`：最多 1000 个（job、地址、名称）；`stage_terms`（≤ 16）；`loss_pct` / `rtt_ms` 阈值（未配置为 Unknown）与 `intervals` 同 B2。
 - `custom`：`enabled`、`publish`（默认 false）、`allowed_cidrs` / `reserved_cidrs`（各 ≤ 64）、`nameservers`（≤ 4）。
-- `players`：`enabled`、`layout`（默认 `tournament-64-2layer`）、`team_order`、`static`、`static_network`、`wired_cidrs` / `wireless_cidrs`、`macs`（IP→MAC）、`seat_ports`、`fdb_ids`、`fdb_max_age_seconds`（30–3600，默认 300）；静态条目最多 1024。
+- `players`：`enabled`、`layout`（默认 `tournament-64-2layer`）、`team_order`、`static`、`static_network`、`wired_cidrs` / `wireless_cidrs`、`macs`（IP→MAC）、`seat_ports`、`fdb_ids`、`fdb_max_age_seconds`（30–3600，默认 300）、`arp_max_age_seconds`（30–3600，默认 300）；静态条目最多 1024。
 - `topology`：`enabled`、`refresh_seconds`（5–300，默认 15）。
 
 **发布与读取**：
 - 每个域（inventory、infra、ping、players、tournament、topology、system_health）发布不可变视图，带 `version`、`config_generation`、`computed_at` 与发布时固定的 `valid_until`；GET 不做任何 Prometheus / DNS / SQLite 业务读取，也不续期。
 - 无身份值权限的读者拿到按视图密钥脱敏的地址/MAC 令牌；历史读取复用同一令牌。
-- `GET /workspaces/{ws}/live` 为统一快照；`GET /workspaces/{ws}/stream` 为 SSE：事件 ID `<epoch>-<n>` 单调，`Last-Event-ID` 在 1024 条环内重放（按域合并），否则 `resync`；每连接有界队列（64），溢出即 resync；拒绝任何查询参数（不接受 URL 令牌）；Kiosk 只收 `tournament`。域事件携带该域当前状态，客户端按 `version` 幂等处理。
+- `GET /workspaces/{ws}/live` 为统一快照；`GET /workspaces/{ws}/stream` 为 SSE：事件 ID `<epoch>-<wsDigest8>-<wsGen>-<seq>`（进程纪元、Workspace 摘要、Workspace 生命周期代次与单调序号）；`Last-Event-ID` 仅在纪元、Workspace 与代次一致且仍在环内时按域合并重放，否则 `resync`。环按条数（1024）与负载字节（每 Workspace 32 MiB，完整 + 脱敏）双重限界，最旧事件先淘汰、最新事件始终保留。每连接有界队列（64），溢出即 resync 并以实际发送的快照序号作为 `lastSent`；每次发送前重新校验会话与权限（失败发 `revoked` 并断开）；单事件超过 `sse_max_event_bytes` 只发 `resync`（`event_too_large`）；Workspace 移出合成集合（停用或删除）或服务停止时发 `close`。拒绝任何查询参数（不接受 URL 令牌）；Kiosk 只收 `tournament`。域事件携带该域当前状态，客户端按 `version` 幂等处理；域消失以 `available=false` 事件告知。
 - 拓扑：变更日志单条 ≤ 4 KiB、检查点 ≤ 8 MiB 且带 sha256；每 500 条变更或 1 h 一个检查点；保留 7 d（保留最新检查点及其覆盖的变更）；回放校验摘要与序号缺口。
-- System Health 每 10 s 重算，四个时延分开：`source_lag_ms`、`compute_ms`、`publication_age_ms`、SSE 投递；能力项只报告实际具备的（`player_discovery=static_only`、`arp_source=false`、`ap_target_publication_v2=false`）。
+- System Health 每 10 s 在后台重算（`RefreshHealth`），读取只编码内存结果；四个时延分开：`source_lag_ms`、`compute_ms`、`publication_age_ms`、SSE 投递。能力项只报告实际具备的：B1 采集运行时开启时 `player_discovery=arp_fdb`、`arp_source=true`、`fdb_evidence=true`，否则 `static_only` / `false`；`player_target_publication` 仅在配置选手目标目录时为 true；`ap_target_publication_v2` 恒为 false。指标见下文“System Health 指标”。
+
+**归属与有效窗口（B3-R01）**：实时与历史共用同一合同，JSON 与 CSV 相同。
+- 基础设施目标只归属到已验证、活动、地址窗口覆盖样本时刻的 B0 设备；未验证设备、被其他 Workspace 持有（含 AP / ISP / 动态声明）的地址返回 `unknown` 且不带趋势。
+- 刷新在 Prometheus 读取后重新校验 B0 绑定与 Workspace 活动状态；期间绑定变化记为 `binding_changed`，Workspace 停用则撤下视图。
+- 历史键：`<job>|<addr>`（当前目标）、`custom:<id>`（全部端点修订）、`custom:<id>:r<N>`（单一修订）、`device:<id>:<job>`（含已退役设备）。每个窗口扣除其他 Workspace 持有同一地址的时段；DNS 每代次带 `sample_not_before`，晚到的旧代次样本不计入。目标删除后的时段返回 404；超过保留期不报告历史目标。
+- 原始与聚合使用同一有效性定义（`up=1` 且 `probe_success∈{0,1}`；RTT 0 ms 有效）；聚合按 ≤ 15000 个探测分块读取原始样本，块边界样本只计一次；P95 需 ≥ 20 个 RTT 样本、P99 需 ≥ 100 个，否则为 N/A。相同（Workspace、配置代次、自定义修订、请求）的并发历史读取合并为一次（singleflight，等待者有上限）。
+
+**动态选手发现（B3-R04）**：仅当 B1 采集运行时开启时运行。有线：网关 IP-MIB ARP（已确认、完整、非未来、不超过 `arp_max_age_seconds`）→ MAC → FDB 证据（确认 / 疑似，按观测时刻判定身份与端口角色）→ ifAlias `team X-Y` 座位端口；同一 MAC 多个有线 IP、同一 IP 多个 MAC、多个确认座位均告警且不发现；已知非 up 的座位端口跳过。无线：`wireless_cidrs` 内的 ARP 只与已确认座位（静态或有线确认）的 MAC 配对，位置为 `declared`，从不做 AP 定位。静态条目优先；座位端口与静态配置冲突只告警不覆盖。座位绑定写入 `player_seat_bindings`（变化时关闭旧窗口）。视图有效期取 ARP / FDB 证据最早过期时刻。
+
+**目标文件发布状态（B3-R02）**：自定义 Ping 与选手 Ping 目标文件各自报告 `publication`：
+
+| 字段 | 含义 |
+| --- | --- |
+| `state` | `published` / `revoked` / `revoke_failed` / `not_written`（旧文件完好）/ `durability_unconfirmed`（已改名或删除但目录 sync 失败）/ `disabled` / `fenced`（被更新配置取代） |
+| `resolution_accepted` | 至少一个目标已有可用地址（DNS 提交通过 Workspace 活动与配置代次栅栏） |
+| `file_published` / `durability_confirmed` | 文件已原子替换 / 目录已 sync |
+| `prometheus_consumed` | `confirmed`（全部目标出现新样本）/ `pending` / `unknown`（外部发布）/ `disabled` |
+| `new_generation_sampled` | 新代次已有有效样本 |
+| `retry_pending` | 发布或撤销失败，下一刷新重试；撤销遇到非普通文件即 `revoke_failed`，不删除该路径 |
+
+**Inspector 字段（B3-R06）**：刷新时在同一读事务内载入，读取只序列化；无可信来源的字段写 `unknown` 与原因，不推测。
+
+| 范围 | 字段 | 来源 |
+| --- | --- | --- |
+| 端口 | `members`（LAG 成员）、`if_index`（ifIndex、boot_epoch、since）、`component`（堆叠成员 / 模块）、`bindings`（业务服务、角色、来源） | `port_index_map`、`port_components`、`port_bindings` + `business_services`（仅当前窗口） |
+| 端口 | `operational`（状态、采样时刻、速率、错误、丢弃） | SVI / Tunnel 端口取 B2 接口状态（`b2_interface_state`）；其他端口为 `unknown`（`port_operational_values_not_published_by_b3`），历史见 `history` |
+| 端口 | `history` | 服务端模板 `interface_traffic`、`interface_errors` 的只读查询路径（仍需 `metrics.read`） |
+| 设备 | `components`（类别、槽位、型号、角色、序列号、来源、since） | `device_components`；无身份值权限时序列号置空 |
+| 设备 | `freshness`（来源、观测时刻、最近成功、boot_epoch、连续性、接口完整） | `device_live_view` |
+| 设备 | `infra`（资源、WAN 线路、Tunnel、SVI） | 内存中的 B2 快照，值与状态同 `/infra`；B2 关闭时 `available=false` |
+| 设备 | `infra.history`（WAN 线路、Tunnel、SVI 各自的接口历史） | 有端口的条目链接服务端模板：WAN / Tunnel 为 `firewall_interface_traffic`、`firewall_interface_raw`，SVI 为 `switch_port_traffic`、`switch_port_health`；无端口不给链接；读取时由指标 API 校验归属与权限 |
+| 设备 | `history` | `device_scrape_up` 与每个 Ping 目标的 `/ping/history` 路径 |
+
+**System Health 指标（B3-R06）**：
+
+| 组 | 指标 | 无数据时 |
+| --- | --- | --- |
+| 域 | 每域 `source_lag_ms`、`compute_ms`、`publication_age_ms`、`expired`、`available`；`component_states`：`ok` / `stale` / `degraded` / `unknown`（`not_yet_published`）/ `disabled` | `unknown` / null，不写 0 |
+| HTTP | 每路由请求数、错误、最大时延与 P50 / P95 / P99（固定桶直方图，取桶上界并以观测最大值封顶；流式路由不计） | 无请求时 null |
+| 进程 | heap、heap_sys、GC 次数、goroutines、RSS（`/proc/self/status`）、用户 / 系统 CPU 秒、CPU%（两次采样之差） | 不可读项列入 `unavailable`；首次采样 CPU% 为 null |
+| SQLite | 文件大小、WAL 字节 / 峰值 / 级别与风险说明、最近检查点与截断、提交 / 失败写入计数 | WAL 超阈值时 `sqlite=degraded` |
+| 缓存 / 预算 | Prometheus 查询计数、Ping 历史（singleflight 合并、等待者）、SNMP 调度、FDB / ARP 缓存、composer（事件、溢出、环条数 / 字节 / 淘汰）、SSE（打开、拒绝、撤销、resync、超大、慢客户端） | 组件未启用时不出现 |
+| 发布 | 自定义 Ping 与选手目标文件 `publication`（见上表） | `disabled` |
+
+**迁移 0014（B3-R）**：`custom_ping_endpoint_windows`（自定义目标端点修订窗口，按现有目标回填一条窗口）与 `player_seat_bindings`（选手座位绑定，按 Workspace、座位与端口索引）。回滚使用迁移前一致性备份；旧版本不读取这两张表。
