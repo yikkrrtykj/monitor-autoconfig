@@ -32,6 +32,7 @@
 
 - 实施入口为 [V2 Master Roadmap](docs/v2/MASTER-ROADMAP.md) 和 [Release Gates](docs/v2/RELEASE-GATES.md)。Owner 授权前不得合并、启动 V2.0 或部署。V1 运行时与 UI 继续使用现有合同。
 - [六视图 Prototype Gate](docs/v2/FRONTEND-CONTRACT.md) 经 Owner 确认后才可批量实施 UI；按 [V1 兼容矩阵](docs/v2/V1-COMPATIBILITY-MATRIX.md) 保护无线采集、独立 AP ICMP、告警、纳管和共享 FDB。仅在 V2 退役已经批准的定位和页面。
+- CI 采用按变更范围分层门禁（详见 [Release Gates](docs/v2/RELEASE-GATES.md)）：各工作流通过常驻汇总检查（`V1 CI Gate`、`V2 CI Gate`、`Phase 0 CI Gate`）明确区分 `passed`、`failed`、`cancelled` 与 `not applicable`；**不再机械要求每个 V2 PR 运行全部 23 项检查，而是要求所有适用 CI 与汇总门禁通过**。不得降低 V2 安全与正确性门槛，不删 V1 源码；C/D 新增前端目录（如 `web/`）及 package 配置等新产品目录时，须同步纳入相应 CI scope，禁止新增产品目录默认全部跳过。里程碑及最终发布前须手动触发 `Full Compatibility Qualification` 完成全量对等验收。PR 并发仅可自动取消已被新提交替代的过时运行，不得取消最终 HEAD 或 `main` 推送验证。
 
 ## Git 协议
 
@@ -47,7 +48,7 @@
 1. 完成范围内实现和自查；运行与风险匹配的验证。缺少 Linux Python 3.13、Node 20、ShellCheck 等环境时记录未验证项，不仅因缺工具阻止 push；已发现的真实阻断必须处理。
 2. 将进度、关键决策、原因、证据、失败/未测项和下一步写到对应 Issue/PR；仅在稳定行为或操作变化时更新相应文档，不重复维护 `todo.md`、STATUS 或迭代记录。
 3. 执行 `git diff --check`，检查文档链接、命令路径和敏感信息；审查精确暂存内容，普通提交并 push 工作分支，创建/更新 PR 并关联 Issue。验证远端分支包含目标提交；失败则记录实际状态，不声称成功。
-4. 严格区分“本地验证”“已提交”“已推送”“CI 通过”“已部署”“生产验收通过”。生产验收只能据用户反馈或实际授权执行结果记录；待验收可结束本地交付，不能标记业务批次已收口。
+4. 严格区分“本地验证”“已提交”“已推送”“CI 通过”“已部署”“生产验收通过”。生产验收只能据用户反馈或实际授权执行结果记录；待验收可结束本地交付，不能标记业务批次已收口。其中“CI 通过”指当轮全部适用 CI 与对应汇总门禁（`V1 CI Gate`、`V2 CI Gate`、`Phase 0 CI Gate`）均通过，并如实区分 `passed` 与 `not applicable`、首次失败与重跑。
 5. 涉及运行行为/部署的交付，在 PR 或对应 Issue 中一次给齐 fetch/pull、部署、configured、源码/容器/HTTP 一致性、四开关和网页验收步骤；可链接必要的稳定操作手册。纯流程或文档迭代明确不需要重启服务，已有待部署事项继续保留。
 6. **先把交接写到 Issue/PR 并提交本轮必要文件，再压缩上下文。** 若当前工具可调用上下文压缩则执行；否则明确报告“交接已持久化，未执行客户端压缩”。不得把普通摘要当作实际压缩。
 7. 最终回复给出结果、提交/推送/PR/CI 状态、验证及限制、Issue/PR 链接与唯一下一步。恢复时按本文件开头顺序读取，不依赖长聊天历史。

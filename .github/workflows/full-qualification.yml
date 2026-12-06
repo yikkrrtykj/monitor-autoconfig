@@ -1,0 +1,54 @@
+name: Full Compatibility Qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: "Reason for full compatibility qualification (e.g., milestone exit or release)"
+        required: false
+        type: string
+        default: "manual full compatibility qualification"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: full-qualification-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  v1:
+    name: Full V1 Qualification
+    uses: ./.github/workflows/ci.yml
+    with:
+      force_all: true
+
+  v2:
+    name: Full V2 Qualification
+    uses: ./.github/workflows/v2.yml
+    with:
+      force_all: true
+
+  phase0:
+    name: Full Phase 0 Qualification
+    uses: ./.github/workflows/phase0.yml
+    with:
+      force_all: true
+
+  qualification-gate:
+    name: Full Compatibility Qualification Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [v1, v2, phase0]
+    if: always()
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Evaluate full qualification suites
+        env:
+          GATE_NAME: Full Compatibility Qualification Gate
+          QUALIFICATION_REASON: ${{ inputs.reason }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          SPEC_JSON: '[{"job":"v1","label":"V1 CI Suite"},{"job":"v2","label":"Monitor V2 Suite"},{"job":"phase0","label":"Monitor V2 Phase 0 Suite"}]'
+        run: python3 tools/ci/ci_gate.py --mode suites

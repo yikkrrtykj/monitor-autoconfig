@@ -13,7 +13,7 @@
 | `librenms+grafana/*targets*.py`、发现脚本 | 设备发现、采集目标和拓扑生成 |
 | `librenms+grafana/docker-compose.yml`、部署脚本 | 服务组装、配置生成、部署与健康验收 |
 | `librenms+grafana/tests/` | Python/JavaScript 回归测试与脱敏样例 |
-| `.github/workflows/ci.yml` | 已启用的自动验证，具体版本和命令以此为准 |
+| `.github/workflows/` 与 `tools/ci/` | 分层自动验证与汇总门禁，具体触发规则见 [发布门禁](v2/RELEASE-GATES.md) |
 
 新增逻辑优先放入对应领域模块，入口只做编排。不要把业务逻辑堆进大屏入口或新增一套重复配置模型。
 配置/API/持久化格式修改必须说明旧数据如何读取、何时写回、失败如何保留原数据；必要时提供迁移及恢复步骤。
@@ -54,8 +54,7 @@
 | Compose/配置 | 隔离测试目录使用 example 配置执行 `docker compose config --quiet`；禁止覆盖真实 `.env` 或 `event-config.yml` |
 | 纯文档/编辑器规范 | diff 检查、相对链接存在性、命令/源码路径核对、规则冲突及敏感内容检查 |
 
-需要全量验证时，CI 当前采用 Ubuntu、Python 3.13、Node 20，覆盖 pytest、Python/JS/Shell 语法、ShellCheck error、Compose、Linux static smoke 和 dashboard JSON。
-开发依赖入口为 `librenms+grafana/requirements-dev.txt`；Python 全量为 `python -m pytest -q`。
+GitHub CI 按变更范围分层执行适用工作流，并由常驻汇总检查 `V1 CI Gate`、`V2 CI Gate`、`Phase 0 CI Gate` 判定全部适用任务通过（不再要求纯 V2 修改重复执行完整 V1 Python、Chromium 与 Phase 0 历史基准）；需要跨栈全量验证时可通过 `Full Compatibility Qualification` 手动触发完整 V1/V2/Phase 0 对等验收。V1 回归采用 Ubuntu、Python 3.13、Node 20，覆盖 pytest、Python/JS/Shell 语法、ShellCheck warning、Compose、Linux static smoke 和 dashboard JSON；开发依赖入口为 `librenms+grafana/requirements-dev.txt`，Python 全量为 `python -m pytest -q`。
 已有 CI 保留；不得为了“变绿”删除断言或降低门槛。测试契约确已改变时先确认需求和行为，再更新过期断言。
 
 本地缺工具/版本不符：记录“未运行/非目标环境”，继续可做的验证和普通 push，随后核对 CI。

@@ -1,10 +1,10 @@
 """Verify every third-party GitHub Action is pinned to a full commit SHA that
-is the commit of a released tag matching its "# vN" comment.
+is the commit of a released tag matching its "# vN" comment, and allow verified
+local reusable workflows under ./.github/workflows/.
 
 Runs in CI (network to github.com) for the workflow files given on the
-command line (the Phase 0 and V2 workflows). Exits non-zero on any unpinned
-action, missing comment, or SHA that no matching tag points to. V1 ci.yml
-still uses version tags; re-pinning it is tracked separately (#162).
+command line. Exits non-zero on any unpinned third-party action, missing
+comment, SHA that no matching tag points to, or missing local workflow.
 """
 from pathlib import Path
 import re
@@ -12,7 +12,9 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW_ROOT = (ROOT / ".github" / "workflows").resolve()
 USES = re.compile(r"uses:\s*([\w.-]+/[\w.-]+)(?:/[\w./-]+)?@([0-9a-f]{40})\s*#\s*(v[\w.]+)\s*$")
+LOCAL_WORKFLOW = re.compile(r"uses:\s*\./(\.github/workflows/[\w.-]+\.ya?ml)\s*$")
 
 
 def tag_commits(repo):
@@ -41,6 +43,16 @@ def main():
             if "uses:" not in line or line.strip().startswith("#"):
                 continue
             where = f"{workflow.name}:{number}"
+            local = LOCAL_WORKFLOW.search(line)
+            if local:
+                rel = local.group(1)
+                target = (ROOT / rel).resolve()
+                if target.parent != WORKFLOW_ROOT or not target.is_file():
+                    problems.append(f"{where}: missing or invalid local workflow {rel}")
+                else:
+                    print(f"{where}: local reusable workflow {rel}")
+                checked += 1
+                continue
             match = USES.search(line)
             if not match:
                 problems.append(f"{where}: action not pinned to a full SHA with a '# vN' comment")

@@ -2,7 +2,7 @@
 
 * **文档路径**：`docs/v2/MASTER-ROADMAP.md`
 * **目标项目**：`monitor-autoconfig`
-* **文档状态**：`OWNER-CONFIRMED ARCHITECTURE / PHASE 0 EXIT APPROVED WITH DEFERRALS`（历史结果 PARTIAL_PASS，见 [#160 Owner 决定](https://github.com/yikkrrtykj/monitor-autoconfig/issues/160#issuecomment-7290640663)；V2.0-A 已合并（#163，审查记录 [#162](https://github.com/yikkrrtykj/monitor-autoconfig/issues/162)）；V2.0-B0 已合并（#165，跟踪 [#164](https://github.com/yikkrrtykj/monitor-autoconfig/issues/164)，PASS WITH DEFERRALS）；V2.0-B1 跟踪 [#167](https://github.com/yikkrrtykj/monitor-autoconfig/issues/167)）
+* **文档状态**：`OWNER-CONFIRMED ARCHITECTURE / V2.0-B EXIT APPROVED WITH DEFERRALS`（Phase 0 [#160](https://github.com/yikkrrtykj/monitor-autoconfig/issues/160)；V2.0-A #163 已合并；V2.0-B0 #165 / B1 #168,#171 / B2 #173 / B3 #175 已合并，详见 [Release Gates](RELEASE-GATES.md)）
 * **架构基线**：Go 模块化单体 + React + TypeScript + SQLite（WAL）+ 现有 Prometheus 采集生态
 * **范围锁定**：固定 30 项总体需求，外加 Owner 于 2026-12 明确新增的第 31 项（中英文双语前端），不再新增产品功能；本文件作为后续 AI 分阶段开发、独立审查与生产验收的总合同
 
@@ -391,11 +391,10 @@ V2.0 切换为主监控前，必须与 V1 并行完成 ≥ 72 小时隔离影子
 
 1. **大阶段 Goal 推进，模块边界清晰**：允许以完整里程碑或子系统作为单次大目标交付，但内部每个模块必须遵守 `internal/` 单向依赖方向与 `docs/v2/` 对应技术合同，严禁跨阶段顺手重构或悄悄引入 Non-Goals 功能。
 2. **按需更新契约**：**仅当 API 接口或持久化存储结构发生变化时**，才同步更新 `api/openapi/` 与 SQLite Migration 文件，避免无意义变更噪音。
-3. **强制 CI 门禁体系**：
-* **Go 静态构建 Job**：验证 `amd64/arm64` 交叉编译与 `web/embed.go` 离线内嵌打包。
-* **Go 竞态检测 Job（CGO 启用）**：独立执行 `go test -race ./...` 与 `golangci-lint`。
-* **前端与离线验收 Job**：执行 `tsc --noEmit`、Playwright 核心页面 0 闪烁与断外网零外部请求断言。
-* **回放夹具语义回归 Job**：基于 `fixtures/` 自动验证 6 条 V1 业务铁律与快照/告警输出一致性。
+3. **强制 CI 门禁体系**（按变更范围分层执行适用 CI，并通过常驻汇总门禁 `V1 CI Gate`、`V2 CI Gate`、`Phase 0 CI Gate` 区分 `passed` / `failed` / `not applicable`；里程碑与最终发布前须手动运行 [full-qualification.yml](../../.github/workflows/full-qualification.yml) 完成全量对等验收）：
+* **V2 Go 测试、竞态、静态构建与漏洞扫描 Jobs**：保留 `go test`、`go test -race ./...`（CGO 启用，与静态构建隔离）、`govulncheck`、真实 Prometheus（2.53.1/3.5.0）+ Blackbox、真实 SNMP 与 `amd64/arm64` 静态构建（`web/embed.go` 离线内嵌打包、loopback smoke 与 ENOSPC）。
+* **前端与离线验收 Job**：执行 `tsc --noEmit`、Playwright 核心页面 0 闪烁与断外网零外部请求断言（D/E 阶段引入）。
+* **合同与回放夹具语义回归 Jobs**：基于 `fixtures/` 自动验证 6 条 V1 业务铁律、V1→V2 Golden 对等与合同一致性；历史 V1 性能基准与已完成的 SQLite 原型测试仅在对应工具/目录变更或手动全量验收时运行。
 
 
 4. **独立代码与安全审查**：每个大阶段合并前必须执行独立审查，重点核查凭据防泄露、大屏只读越界、SQLite 写锁竞争与 WAL 恢复、SSE 慢客户端隔离、Goroutine 泄漏及设备负载预算。
