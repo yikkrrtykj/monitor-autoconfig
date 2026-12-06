@@ -718,3 +718,7 @@ func (r *Runtime) publish(st *wsPing, cfg Config, ws string, ts []PublishTarget)
 	}
 	return out
 }
+
+// ValidUntilTime is the fixed validity of the view (derived views, such
+// as players, inherit it and never extend it).
+func (v *View) ValidUntilTime() time.Time { return v.validUntil }

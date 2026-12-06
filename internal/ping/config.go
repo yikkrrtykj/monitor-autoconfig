@@ -65,6 +65,10 @@ type WorkspaceFile struct {
 	RTTMs      *float64                   `json:"rtt_ms,omitempty"`
 	Intervals  map[string]config.Duration `json:"intervals,omitempty"`
 	Custom     CustomFile                 `json:"custom"`
+	// Players and Topology are owned by their domains (B3-5, B3-6); the
+	// Ping file only carries them, bounded by MaxFileBytes.
+	Players  json.RawMessage `json:"players,omitempty"`
+	Topology json.RawMessage `json:"topology,omitempty"`
 }
 
 // Config is the validated Ping configuration of one Workspace.
@@ -77,6 +81,8 @@ type Config struct {
 	ThresholdSource string
 	Intervals       map[string]time.Duration
 	Custom          CustomConfig
+	// Players / Topology: the raw sections, validated by their domains.
+	Players, Topology json.RawMessage
 }
 
 // CustomConfig is the validated custom Ping configuration.
@@ -132,7 +138,7 @@ func prefixes(in []string, field string) ([]netip.Prefix, error) {
 // Validate turns a Workspace section into a Config.
 func Validate(ws string, f WorkspaceFile) (Config, error) {
 	c := Config{WorkspaceID: ws, LossPct: V1DefaultLossPct, RTTMs: V1DefaultRTTMs,
-		ThresholdSource: "v1_default", Intervals: map[string]time.Duration{}}
+		ThresholdSource: "v1_default", Intervals: map[string]time.Duration{}, Players: f.Players, Topology: f.Topology}
 	if len(f.Targets) > MaxConfiguredTargets {
 		return c, fmt.Errorf("at most %d ping targets", MaxConfiguredTargets)
 	}

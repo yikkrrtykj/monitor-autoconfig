@@ -1,5 +1,9 @@
 package httpapi
 
-// b3Routes are the remaining B3 routes (history, players, topology,
-// unified snapshot, SSE, system health).
-func b3Routes(s *Server) []Route { return nil }
+// b3Routes are the B3 routes after Ping (players, topology, unified
+// snapshot, SSE, system health).
+func b3Routes(s *Server) []Route {
+	var out []Route
+	out = append(out, playerRoutes(s)...)
+	return out
+}

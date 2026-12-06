@@ -23,6 +23,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/players"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
@@ -49,6 +50,7 @@ type App struct {
 	Ping            *ping.Runtime
 	Custom          *ping.CustomStore
 	History         *ping.Historian
+	Players         *players.Runtime
 	collectionSched *sched.Scheduler
 	draining        atomic.Bool
 	mode            Mode
@@ -163,6 +165,13 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 			return nil, err
 		}
 	}
+	if a.Players != nil && a.Collection != nil {
+		a.Players.FDB = a.Collection
+	}
+	var playersView httpapi.PlayersView
+	if a.Players != nil {
+		playersView = a.Players
+	}
 	var infraView httpapi.InfraView
 	if a.Infra != nil {
 		infraView = a.Infra
@@ -179,6 +188,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 		Store: store, Auth: authService, Workspaces: a.Workspaces, Inventory: a.Inventory, Snapshots: a.Snapshots, Metrics: a.Metrics,
 		Logger: logger, AllowedOrigins: cfg.AllowedOrigins, AllowedHosts: cfg.AllowedHosts, SecureCookies: cfg.SecureCookies,
 		Ready: a.ready, Collection: collection, Infra: infraView, Ping: pingView, Custom: a.Custom, History: a.History,
+		Players: playersView,
 	})
 	return a, nil
 }

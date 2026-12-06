@@ -9,6 +9,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/players"
 )
 
 // applyMonitorFile re-reads the monitor file and applies it for the active
@@ -27,11 +28,20 @@ func (a *App) applyMonitorFile(ctx context.Context) {
 	}
 	active := collect.StoreChecker(a.Store.Reader())
 	var keep []ping.Config
+	pcfgs := map[string]players.Config{}
 	for _, c := range cfgs {
 		if ok, err := active(ctx, c.WorkspaceID); err == nil && ok {
+			pc, err := players.Parse(c.Players)
+			if err != nil {
+				a.Logger.Warn("monitor file rejected; keeping the current plan", "error", err.Error())
+				return
+			}
 			keep = append(keep, c)
+			pcfgs[c.WorkspaceID] = pc
 		}
 	}
+	// Players first: the next Ping refresh probes the new player targets.
+	a.Players.Apply(pcfgs)
 	a.Ping.Apply(keep)
 }
 
@@ -40,6 +50,7 @@ func (a *App) applyMonitorFile(ctx context.Context) {
 func (a *App) runMonitor(ctx context.Context) {
 	a.applyMonitorFile(ctx)
 	go a.Ping.Run(ctx)
+	go a.Players.Run(ctx, a.Config.MonitorRefreshInterval.D())
 	tick := time.NewTicker(a.Config.CollectionReloadInterval.D())
 	defer tick.Stop()
 	for {
@@ -70,7 +81,11 @@ func (a *App) newMonitor() error {
 	}
 	a.Custom = &ping.CustomStore{Store: a.Store}
 	a.History = ping.NewHistorian(client, a.Custom)
-	a.Ping = ping.NewRuntime(ping.Options{Reader: client, Custom: a.Custom, TargetDir: dir,
+	// Players derive from the published Ping view; the FDB lookup is
+	// attached once collection runs (attachFDB).
+	a.Players = &players.Runtime{Logger: a.Logger}
+	a.Ping = ping.NewRuntime(ping.Options{Reader: client, Custom: a.Custom, TargetDir: dir, Players: a.Players,
 		Interval: a.Config.MonitorRefreshInterval.D(), Logger: a.Logger})
+	a.Players.Ping = a.Ping
 	return nil
 }

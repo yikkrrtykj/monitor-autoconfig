@@ -84,6 +84,7 @@ type Deps struct {
 	Ping    PingView
 	Custom  *ping.CustomStore
 	History *ping.Historian
+	Players PlayersView
 	// Now is the clock of read-time freshness (default time.Now).
 	Now func() time.Time
 }
