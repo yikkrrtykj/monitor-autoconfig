@@ -36,6 +36,8 @@ func (a *App) newCollection() (*collect.Engine, *sched.Scheduler, error) {
 // applyCollectionFile re-reads the collection file and applies it. A file
 // that does not parse keeps the current plan (its error names no secret).
 func (a *App) applyCollectionFile(ctx context.Context) {
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
 	f, err := os.Open(a.Config.CollectionFile)
 	if err != nil {
 		a.Logger.Warn("collection file unreadable; keeping the current plan", "error", err.Error())

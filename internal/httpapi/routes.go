@@ -33,7 +33,9 @@ type envelope struct {
 func now() string { return timefmt.Format(time.Now()) }
 
 func (s *Server) routeTable() []Route {
-	return append(s.baseRoutes(), append(pingRoutes(s), b3Routes(s)...)...)
+	out := append(s.baseRoutes(), pingRoutes(s)...)
+	out = append(out, b3Routes(s)...)
+	return append(out, lifecycleRoutes(s)...)
 }
 
 func (s *Server) baseRoutes() []Route {

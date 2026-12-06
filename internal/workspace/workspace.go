@@ -28,6 +28,10 @@ type Workspace struct {
 	Status         string `json:"status"`
 	ConfigRevision int    `json:"config_revision"`
 	CreatedAt      string `json:"created_at"`
+	// Lifecycle is the lifecycle state (C1) and Generation its counter;
+	// both are separate from the config revision.
+	Lifecycle  string `json:"lifecycle"`
+	Generation int64  `json:"lifecycle_generation"`
 }
 
 // Mapping is one configured Remote OB tunnel or Business VLAN interface.
@@ -77,7 +81,10 @@ func DefaultSettings() Settings {
 }
 
 // Service is the Workspace repository.
-type Service struct{ store *storage.Store }
+type Service struct {
+	store *storage.Store
+	hooks lifecycleHooks
+}
 
 // New returns a Workspace service.
 func New(store *storage.Store) *Service { return &Service{store: store} }
@@ -131,17 +138,24 @@ func CreateTx(ctx context.Context, tx *sql.Tx, id, name string, settings Setting
 func (s *Service) Get(ctx context.Context, id string) (Workspace, error) {
 	s.store.Note("workspace.read")
 	var w Workspace
-	err := s.store.Reader().QueryRowContext(ctx, `SELECT id, name, mode, status, config_revision, created_at FROM workspaces WHERE id=?`, id).
-		Scan(&w.ID, &w.Name, &w.Mode, &w.Status, &w.ConfigRevision, &w.CreatedAt)
+	err := s.store.Reader().QueryRowContext(ctx, `SELECT w.id, w.name, w.mode, w.status, w.config_revision, w.created_at, l.state, l.generation FROM workspaces w JOIN workspace_lifecycle l ON l.workspace_id=w.id WHERE w.id=?`, id).
+		Scan(&w.ID, &w.Name, &w.Mode, &w.Status, &w.ConfigRevision, &w.CreatedAt, &w.Lifecycle, &w.Generation)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Workspace{}, apperr.New(apperr.CodeNotFound, "workspace not found")
 	}
 	return w, err
 }
 
-// List returns all Workspaces, or only ids when ids is non-nil.
+// List returns all Workspaces except deleted ones, or only ids when ids is
+// non-nil.
 func (s *Service) List(ctx context.Context, ids map[string]bool) ([]Workspace, error) {
-	rows, err := s.store.Reader().QueryContext(ctx, `SELECT id, name, mode, status, config_revision, created_at FROM workspaces ORDER BY id`)
+	return s.ListAll(ctx, ids, false)
+}
+
+// ListAll is List that can include deleted (tombstoned) Workspaces.
+func (s *Service) ListAll(ctx context.Context, ids map[string]bool, deleted bool) ([]Workspace, error) {
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT w.id, w.name, w.mode, w.status, w.config_revision, w.created_at, l.state, l.generation
+		FROM workspaces w JOIN workspace_lifecycle l ON l.workspace_id=w.id WHERE ? OR l.state <> 'deleted' ORDER BY w.id`, deleted)
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +163,7 @@ func (s *Service) List(ctx context.Context, ids map[string]bool) ([]Workspace, e
 	out := []Workspace{}
 	for rows.Next() {
 		var w Workspace
-		if err := rows.Scan(&w.ID, &w.Name, &w.Mode, &w.Status, &w.ConfigRevision, &w.CreatedAt); err != nil {
+		if err := rows.Scan(&w.ID, &w.Name, &w.Mode, &w.Status, &w.ConfigRevision, &w.CreatedAt, &w.Lifecycle, &w.Generation); err != nil {
 			return nil, err
 		}
 		if ids == nil || ids[w.ID] {

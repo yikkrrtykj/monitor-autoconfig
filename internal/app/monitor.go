@@ -17,6 +17,8 @@ import (
 // applyMonitorFile re-reads the monitor file and applies it for the active
 // Workspaces it names. A file that does not parse keeps the current plan.
 func (a *App) applyMonitorFile(ctx context.Context) {
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
 	f, err := os.Open(a.Config.MonitorFile)
 	if err != nil {
 		a.Logger.Warn("monitor file unreadable; keeping the current plan")

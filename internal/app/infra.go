@@ -12,6 +12,8 @@ import (
 // applyInfraFile re-reads the infra file and applies it for the active
 // Workspaces it names. A file that does not parse keeps the current plan.
 func (a *App) applyInfraFile(ctx context.Context) {
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
 	f, err := os.Open(a.Config.InfraFile)
 	if err != nil {
 		a.Logger.Warn("infra file unreadable; keeping the current plan")

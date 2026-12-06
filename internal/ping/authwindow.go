@@ -3,6 +3,7 @@ package ping
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"sort"
 	"strings"
 	"time"
@@ -173,6 +174,15 @@ func SyncPlayerWindows(ctx context.Context, st *storage.Store, want map[string][
 		sort.Strings(wss)
 		for _, ws := range wss {
 			if scope != nil && !scope[ws] {
+				continue
+			}
+			// V2.0-C C5: an old players task never re-opens a window of a
+			// Workspace that left active after it computed its targets.
+			var status string
+			if err := tx.QueryRowContext(ctx, `SELECT status FROM workspaces WHERE id=?`, ws).Scan(&status); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if status != "active" {
 				continue
 			}
 			addrs := append([]string(nil), want[ws]...)

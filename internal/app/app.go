@@ -33,6 +33,9 @@ import (
 
 // App is a running instance.
 type App struct {
+	// applyMu serialises plan re-applies (periodic reload and the
+	// lifecycle hook).
+	applyMu    sync.Mutex
 	Config     config.Config
 	Logger     *slog.Logger
 	Store      *storage.Store
@@ -263,6 +266,7 @@ func (a *App) Serve(ctx context.Context, ready func(addr string)) error {
 		a.Logger.Warn("initial snapshot refresh failed", "error", err.Error())
 	}
 	background, stopBackground := context.WithCancel(ctx)
+	a.Workspaces.OnLifecycle(func(_ context.Context, lc workspace.Lifecycle) { a.withdrawLifecycle(background, lc) })
 	var workers sync.WaitGroup
 	workers.Add(3)
 	if a.Collection != nil {

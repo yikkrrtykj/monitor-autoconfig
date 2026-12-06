@@ -421,8 +421,14 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request, route Route, rc 
 			s.deny(r, rc, route, "action not granted")
 			return apperr.New(apperr.CodeForbidden, "not allowed")
 		}
-		if _, err := s.deps.Workspaces.Get(r.Context(), rc.ws); err != nil {
+		wsRow, err := s.deps.Workspaces.Get(r.Context(), rc.ws)
+		if err != nil {
 			return err
+		}
+		// A deleted (tombstoned) Workspace is visible to Admins only, for
+		// its preserved history; every write is refused in its transaction.
+		if wsRow.Lifecycle == workspace.StateDeleted && !principal.IsAdmin() {
+			return apperr.New(apperr.CodeNotFound, "workspace not found")
 		}
 	case ScopeInstance:
 		if !principal.Can(route.Action, "") {
@@ -492,15 +498,19 @@ func (s *Server) authenticate(r *http.Request) (auth.Principal, bool, error) {
 
 type errorBody struct {
 	Error struct {
-		Code      apperr.Code `json:"code"`
-		Message   string      `json:"message"`
-		RequestID string      `json:"request_id"`
+		Code      apperr.Code    `json:"code"`
+		Reason    string         `json:"reason,omitempty"`
+		Params    map[string]any `json:"params,omitempty"`
+		Detail    any            `json:"detail,omitempty"`
+		Message   string         `json:"message"`
+		RequestID string         `json:"request_id"`
 	} `json:"error"`
 }
 
 func writeError(w http.ResponseWriter, id string, err *apperr.Error) {
 	var body errorBody
 	body.Error.Code, body.Error.Message, body.Error.RequestID = err.Code, err.Message, id
+	body.Error.Reason, body.Error.Params, body.Error.Detail = err.Reason, err.Params, err.Detail
 	if err.Code == apperr.CodeUnauthenticated {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="monitor"`)
 	}
