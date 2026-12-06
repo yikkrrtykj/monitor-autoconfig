@@ -34,7 +34,7 @@ V2.0-A：**COMPLETE WITH DEFERRALS**，PR #163 已合并（`9393d43`），审查
 
 V2.0-B0（B 入口资格与底座加固，[#164](https://github.com/yikkrrtykj/monitor-autoconfig/issues/164)）已合并（#165，独立复审 PASS WITH DEFERRALS）：**V2.0-B0 MERGED / B ENTRY QUALIFIED WITH DEFERRALS**。B0 关闭了 [路线图](MASTER-ROADMAP.md) 所列 B 前置门禁；延期项（Stack/模块现场能力 Unknown、真实采集标签核验、观测归属时间差、ABA 边界）保留。正式 B 第一批次 B1（采集运行时与真实协议接入，[#167](https://github.com/yikkrrtykj/monitor-autoconfig/issues/167)）已授权隔离开发：**V2.0-B1 MERGE HOLD / V2.0-B2 IMPLEMENTATION HOLD / PRODUCTION HOLD**。生产门禁（恢复目录安全约束、swap、core dump、备份容量预警）与 D1–D5 维持原状。开发代理的自审不算独立审查。Owner 于 2026-12 将中英文双语前端（zh-CN / en-US）列为 V2.0 正式需求：B0 冻结国际化合同（[Frontend Contract 4.4](FRONTEND-CONTRACT.md)），C 建立基础，D 覆盖六视图与大屏，E 双语发布验收；B0 不开发 React 页面。
 
-V2.0-B1 / B2 已按各自 PR 合并（#171、#173）。V2.0-B3（Ping/DNS、历史、FDB 证据、选手与赛事、骨干拓扑、统一快照、SSE、System Health，[#174](https://github.com/yikkrrtykj/monitor-autoconfig/issues/174)，Draft PR #175）在隔离环境开发；独立复审结论 PARTIAL_PASS，R01–R06 整改已在 PR #175 交付；定向复审的四项收口（B3-R2-1…4）以追加提交交付，待 CI 与独立复审：**V2.0-B3 MERGE HOLD / V2.0-B EXIT QUALIFICATION HOLD / V2.0-C IMPLEMENTATION HOLD / PRODUCTION HOLD**。B3 运行时生产默认关闭，V2 AP 自动目标发布保持关闭，D1–D5 保持 OPEN。
+V2.0-B1 / B2 已按各自 PR 合并（#171、#173）。V2.0-B3（Ping/DNS、历史、FDB 证据、选手与赛事、骨干拓扑、统一快照、SSE、System Health，[#174](https://github.com/yikkrrtykj/monitor-autoconfig/issues/174)，Draft PR #175）在隔离环境开发；独立复审结论 PARTIAL_PASS，R01–R06 整改已在 PR #175 交付；定向复审的四项收口（B3-R2-1…4）及授权窗口生命周期收口（B3-R3）以追加提交交付，待 CI 与独立复审：**V2.0-B3 MERGE HOLD / V2.0-B EXIT QUALIFICATION HOLD / V2.0-C IMPLEMENTATION HOLD / PRODUCTION HOLD**。B3 运行时生产默认关闭，V2 AP 自动目标发布保持关闭，D1–D5 保持 OPEN。
 
 ### V2.0-B 退出资格矩阵
 
@@ -55,8 +55,9 @@ V2.0-B1 / B2 已按各自 PR 合并（#171、#173）。V2.0-B3（Ping/DNS、历�
 | B3-R2-2 自定义修订与归属失败 | 最终发布同时核对配置代次、自定义修订、Workspace 活动与归属；`Custom.Load` 后删除不被旧刷新发布；查询后归属失败降级；动态声明重查；DNS 新候选持有者校验。ABA 与 Prometheus 消费延迟为声明边界 | 隔离验证；待复审 |
 | B3-R2-3 非设备目标历史 | 迁移 0015；可信窗口授权、`unattributed` 区间、读取前后窗口摘要重校验、开区间终点；真实 Prometheus 2.53.1 / 3.5.0 `TestRealPrometheusB3R2PlayerAddressReuse` 违规数 0；JSON / CSV / singleflight 同一合同 | 隔离验证；待复审 |
 | B3-R2-4 Ping 实际有效期 | 结果与视图 `valid_until` 按真实样本时刻、FreshAge、绑定与 DNS TTL；重建不续期；Players / Topology / Live 不把过期 Ping 当作当前健康；GET 不查询、不重算 | 隔离验证；待复审 |
+| B3-R3 授权窗口生命周期 | 非设备目标实时读取只用当前探测窗口；选手运行时按提供的目标集开关窗口（与物理座位 Pin 分离、不依赖样本）；Apply 与最终发布同一栅栏；真实运行时端到端 A→撤销→B 复用（无新样本 unknown，双方历史各按自身窗口）；均先在 `4f50f25` 复现 | 隔离验证；待复审 |
 | 变异测试（R01–R06） | 23 个变异，22 个被测试杀死；存活：溢出 resync 后 `e.N <= lastSent` 改为 `<`（排水与快照之间的竞态窗口，无确定性注入手段） | 残留风险已记录 |
-| 性能 | [性能合同](PERFORMANCE-CONTRACT.md) B3-R2 复测：1000 设备 / WS 读取 P95 48.5 ms、历史 33.2 ms、Ping 刷新 281.4 ms，零错误零违规 | 合成数据，非现场 |
+| 性能 | [性能合同](PERFORMANCE-CONTRACT.md) B3-R3 复测（启用窗口存储）：1000 设备 / WS 读取 P95 44.7–53.9 ms、历史 36.1–37.3 ms、Ping 刷新 300–322 ms，零错误零违规 | 合成数据，非现场 |
 | 现场证据 | D1–D5 | OPEN |
 
 ### V2.0-C 交接（实施仍 HOLD）
