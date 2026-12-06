@@ -450,7 +450,7 @@ func (r *Runtime) Refresh(ctx context.Context) {
 		}
 
 		// Merge discovered seat ports and seat entries into BuildWithDiscovery.
-		v := BuildWithDiscovery(ctx, j.ws, j.cfg, disc, pv.Targets, r.FDB, now)
+		v := BuildWithDiscovery(ctx, j.ws, j.cfg, disc, ping.ExpireResults(pv.Targets, pv.ValidUntilTime(), now), r.FDB, now)
 		vu := pv.ValidUntilTime()
 		if !disc.EarliestExp.IsZero() && disc.EarliestExp.Before(vu) {
 			vu = disc.EarliestExp

@@ -66,12 +66,15 @@ type NodeView struct {
 
 // Published is one immutable topology view.
 type Published struct {
-	Workspace        string     `json:"workspace_id"`
-	Version          int64      `json:"version"`
-	ConfigGeneration int64      `json:"config_generation"`
-	Seq              int64      `json:"seq"`
-	ComputedAt       string     `json:"computed_at"`
-	ValidUntil       string     `json:"valid_until"`
+	Workspace        string `json:"workspace_id"`
+	Version          int64  `json:"version"`
+	ConfigGeneration int64  `json:"config_generation"`
+	Seq              int64  `json:"seq"`
+	ComputedAt       string `json:"computed_at"`
+	ValidUntil       string `json:"valid_until"`
+	// StatusValidUntil: node statuses from Ping are current trusted health
+	// only until this time (B3-R2-4); later they are stale.
+	StatusValidUntil *string    `json:"status_valid_until,omitempty"`
 	Nodes            []NodeView `json:"nodes"`
 	Edges            []Edge     `json:"edges"`
 	PingVersion      int64      `json:"ping_version"`
@@ -79,6 +82,7 @@ type Published struct {
 	ComputeMs float64 `json:"compute_ms"`
 
 	validUntil     time.Time
+	statusUntil    time.Time
 	byNode         map[string]int
 	pingTargets    map[string][]ping.Result
 	meta           map[string]nodeMeta
@@ -95,10 +99,18 @@ func (p *Published) Body(identityValues bool) json.RawMessage {
 }
 
 // Expired compares the fixed validity with now.
-func (p *Published) Expired(now time.Time) bool { return !now.Before(p.validUntil) }
+//
+// The node statuses taken from Ping expire at StatusValidUntil (B3-R2-4),
+// possibly before the structure: the view as a whole is then expired.
+func (p *Published) Expired(now time.Time) bool { return !now.Before(p.ValidUntilTime()) }
 
 // ValidUntilTime is the fixed validity.
-func (p *Published) ValidUntilTime() time.Time { return p.validUntil }
+func (p *Published) ValidUntilTime() time.Time {
+	if !p.statusUntil.IsZero() && p.statusUntil.Before(p.validUntil) {
+		return p.statusUntil
+	}
+	return p.validUntil
+}
 
 // RedactKey is the token key of the view.
 func (p *Published) RedactKey() []byte { return p.redactKey }
@@ -515,10 +527,27 @@ func (r *Runtime) RefreshOne(ctx context.Context, ws string) error {
 			p.PingVersion = pv.Version
 			// Same tokens as the Ping view the overlay comes from.
 			p.redactKey = pv.RedactKey()
-			for _, t := range pv.Targets {
+			// Results past their validity are not current health
+			// (B3-R2-4); node status validity is the earliest
+			// validity of the results still current.
+			var statusVU time.Time
+			for _, t := range ping.ExpireResults(pv.Targets, pv.ValidUntilTime(), now) {
+				if t.DeviceID != "" && t.State != ping.StateExpired && t.ValidUntil != nil {
+					if vu, err := timefmt.Parse(*t.ValidUntil); err == nil && (statusVU.IsZero() || vu.Before(statusVU)) {
+						statusVU = vu
+					}
+				}
+				if t.State == ping.StateExpired {
+					t.State, t.Reason = "stale", "ping_expired"
+				}
 				if t.DeviceID != "" {
 					p.pingTargets[t.DeviceID] = append(p.pingTargets[t.DeviceID], t)
 				}
+			}
+			if !statusVU.IsZero() {
+				p.statusUntil = statusVU
+				vs := timefmt.Format(statusVU)
+				p.StatusValidUntil = &vs
 			}
 		}
 	}

@@ -174,6 +174,9 @@ func BuildWithDiscovery(ctx context.Context, ws string, c Config, disc DiscoverR
 	byAddr := map[string]ping.Result{}
 	for _, r := range results {
 		if r.Job == infra.PlayerPingJob {
+			if r.Expired(now) {
+				r.State = ping.StateExpired
+			}
 			byAddr[r.Address] = r
 		}
 	}
@@ -384,7 +387,7 @@ func (se *SeatEntry) health(r ping.Result, _ map[string]ping.Result) {
 	case "down":
 		se.Status, se.LatencyLevel = StatusOffline, "offline"
 		return
-	case "stale", "unknown":
+	case "stale", "unknown", ping.StateExpired:
 		se.Status, se.Reasons = StatusStale, append(se.Reasons, "ping_"+r.State)
 		return
 	}

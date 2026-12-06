@@ -83,9 +83,12 @@ type Result struct {
 	WindowSeconds       int      `json:"window_seconds"`
 	IntervalSeconds     float64  `json:"interval_seconds"`
 	SampleAt            *string  `json:"sample_at"`
-	Source              string   `json:"source"`
-	InfraCounted        bool     `json:"infra_counted"`
-	Trend               []Point  `json:"-"`
+	// ValidUntil: the result is current trusted health only until this
+	// time (newest sample + fresh age, binding validity, DNS TTL).
+	ValidUntil   *string `json:"valid_until,omitempty"`
+	Source       string  `json:"source"`
+	InfraCounted bool    `json:"infra_counted"`
+	Trend        []Point `json:"-"`
 }
 
 // Input is everything one computation needs.
@@ -280,4 +283,33 @@ func Summarize(rs []Result) ([]GroupSummary, []Anomaly) {
 	}
 	sort.SliceStable(an, func(i, j int) bool { return rank[an[i].State] < rank[an[j].State] })
 	return groups, an
+}
+
+// StateExpired marks a Ping result consumed after its ValidUntil
+// (B3-R2-4): it is never current trusted health, whatever its last state.
+const StateExpired = "expired"
+
+// Expired reports whether the result is past its validity at now.
+func (r Result) Expired(now time.Time) bool {
+	if r.ValidUntil == nil {
+		return false
+	}
+	vu, err := timefmt.Parse(*r.ValidUntil)
+	return err != nil || !vu.After(now)
+}
+
+// ExpireResults returns the results of a Ping view consumed at now with
+// every result past its own validity, or all of them when the view itself
+// is past its validity, marked StateExpired (a copy; the published view is
+// immutable).
+func ExpireResults(results []Result, viewValidUntil, now time.Time) []Result {
+	out := make([]Result, len(results))
+	all := !viewValidUntil.After(now)
+	for i, r := range results {
+		if all || r.Expired(now) {
+			r.State = StateExpired
+		}
+		out[i] = r
+	}
+	return out
 }

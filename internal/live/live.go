@@ -70,6 +70,7 @@ type Unified struct {
 
 	states map[string]State
 	wsGen  uint64
+	at     time.Time
 }
 
 // State returns one domain's state of this snapshot.
@@ -355,14 +356,17 @@ func (c *Composer) ComposeOne(ws string) bool {
 		if w.cur != nil {
 			prev, had = w.cur.states[d]
 		}
-		if ok != had || ok && (st.Version != prev.Version || st.ConfigGeneration != prev.ConfigGeneration) {
+		// A domain crossing its validity since the last snapshot is an
+		// event too (B3-R2-4): the expired flag is part of its state.
+		crossed := ok && had && w.cur.at.Before(prev.ValidUntil) && !now.Before(st.ValidUntil)
+		if ok != had || ok && (st.Version != prev.Version || st.ConfigGeneration != prev.ConfigGeneration) || crossed {
 			changed = append(changed, d)
 		}
 	}
 	if w.cur != nil && len(changed) == 0 {
 		return false
 	}
-	u := &Unified{Workspace: ws, ComposedAt: timefmt.Format(now), Domains: map[string]DomainRef{}, states: states, wsGen: w.gen}
+	u := &Unified{Workspace: ws, ComposedAt: timefmt.Format(now), Domains: map[string]DomainRef{}, states: states, wsGen: w.gen, at: now}
 	if w.cur != nil {
 		u.Seq = w.cur.Seq
 	}

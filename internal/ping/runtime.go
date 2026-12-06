@@ -815,6 +815,9 @@ func (r *Runtime) Refresh(ctx context.Context, ws string) {
 
 	// Post-fetch B0 revalidation: catch binding/holder changes or workspace deactivation during Prometheus fetch.
 	validUntil := now.Add(r.o.ValidFor)
+	// Per-target validity limits (B3-R2-4): binding validity of bound
+	// devices and DNS TTL of custom targets.
+	limits := map[string]time.Time{}
 	attribDigests := map[string]string{}
 	if hasAttr && srcErr["attribution"] == "" && r.o.Attributor != nil {
 		// Include any newly resolved DNS IPs in addrs as well.
@@ -844,8 +847,8 @@ func (r *Runtime) Refresh(ctx context.Context, ws string) {
 						degradeResult(&results[i], "binding_changed")
 					} else if bPost.State == infra.BindingBound {
 						attribDigests[k] = bPost.Fingerprint
-						if vu := bPost.ValidUntil(now); !vu.IsZero() && vu.Before(validUntil) {
-							validUntil = vu
+						if vu := bPost.ValidUntil(now); !vu.IsZero() {
+							limits[k] = vu
 						}
 					}
 				} else if results[i].Scope == "ok" {
@@ -869,14 +872,14 @@ func (r *Runtime) Refresh(ctx context.Context, ws string) {
 	r.mu.Unlock()
 	for _, cv := range cviews {
 		if cv.Key != "" && cv.ExpiresAt != nil {
-			if exp, err := timefmt.Parse(*cv.ExpiresAt); err == nil && exp.Before(validUntil) {
-				validUntil = exp
+			if exp, err := timefmt.Parse(*cv.ExpiresAt); err == nil {
+				if l, ok := limits[cv.Key]; !ok || exp.Before(l) {
+					limits[cv.Key] = exp
+				}
 			}
 		}
 	}
-	if validUntil.Before(now) {
-		validUntil = now
-	}
+	validUntil = resultValidity(results, limits, validUntil, now)
 
 	// Revalidate pubTargets against post-fetch result scopes before writing TargetDir.
 	scopeOK := map[string]bool{}
@@ -948,6 +951,38 @@ func mergeHolders(b, more infra.Bindings) infra.Bindings {
 		out.Holders[a] = h
 	}
 	return out
+}
+
+// resultValidity sets each result's ValidUntil (B3-R2-4) to the earliest
+// of the view cap, its binding validity or DNS TTL and, when it has a
+// sample, the newest sample time plus the target's fresh age; a rebuilt
+// view never renews an old sample. The view is valid until the earliest
+// limit of a result that is still valid now (a result already past its
+// limit is reported stale by the computation and does not shorten the
+// view), and never before now.
+func resultValidity(results []Result, limits map[string]time.Time, cap, now time.Time) time.Time {
+	view := cap
+	for i := range results {
+		vu := cap
+		if l, ok := limits[results[i].Key]; ok && l.Before(vu) {
+			vu = l
+		}
+		if results[i].SampleAt != nil && results[i].IntervalSeconds > 0 {
+			if at, err := timefmt.Parse(*results[i].SampleAt); err == nil {
+				if f := at.Add(infra.FreshAge(time.Duration(results[i].IntervalSeconds * float64(time.Second)))); f.Before(vu) {
+					vu = f
+				}
+			}
+		}
+		if vu.Before(now) {
+			vu = now
+		} else if vu.Before(view) {
+			view = vu
+		}
+		s := timefmt.Format(vu)
+		results[i].ValidUntil = &s
+	}
+	return view
 }
 
 // fenced reports whether the Workspace was removed or reconfigured.
