@@ -78,3 +78,25 @@ B2 只新增 V2 代码，不修改 V1 运行时；V2 读取的 job、标签位�
 | AP 目标发布 | Collector 原子写 `ap-ping-targets.json` | 受控目录内每 Workspace 一个文件；控制器 / 站点 / AP 网段限定；代际、去重；读取失败保留上一组，1 h 过期；大幅下降需两次相同集合确认；重启恢复为 stale | **更严格**；不得写 V1 文件或目录 | `wireless_test.go`、`TestTargetDirRejectsV1Overlap` |
 | LibreNMS 驱动的发现 | V1 依赖 LibreNMS | 未迁移 | 差异（B3 之后评估） | — |
 | 仅有名称的手工线路 | 显示名称 | `manual_unbound`，无流量归属 | **更严格** | `isp_inventory_test.go` |
+
+## B3 监控域对照（V1 → V2）
+
+B3 只新增 V2 代码，不修改 V1 运行时与双语补丁；V1 继续是生产口径。B3 运行时默认关闭（`monitor_enabled=false`），V2 自定义 Ping 目标文件默认不写（`publish=false`，V1 在切换前拥有 `custom-ping`）。
+
+| 功能 | V1 行为 | V2（B3）行为 | 关系 | 证据 |
+| --- | --- | --- | --- | --- |
+| Ping 分组与排序 | `bigscreen/ping/model.js` jobOrder，custom-ping 最后；各 job 地址标签不同（player-ping 用 `instance`，custom-ping 用 `target_ip` + `instance=custom_id`） | 同 job、同顺序、同标签位置；ICMP 判定复用 B2 网关计算（最新抓取决定可达、抓取失败为 Unknown 而非丢包、丢包需 80 % 覆盖、均值/标准差需 30 个 RTT） | 一致；抓取失败 **更保守** | `internal/ping` 测试、真实 Prometheus 2.53.1 / 3.5.0（`B3 real Prometheus ping violations: 0`） |
+| 基础设施分母 | AP 与 player 不计入基础设施统计（铁律 1/2） | 同 | 一致 | `compute_test.go`、`runtime_test.go` |
+| 质量阈值 | `.env` 5 % / 50 ms；越界回退默认 | 未配置为 Unknown；越界值拒绝（不静默回退） | **更严格** | `runtime_test.go` |
+| 自定义 Ping 存储 | `custom_ping_store`：最多 300 个、启用 100 个、私有网段 16、保留 7 d、分段 100 000、保留地址与重复地址拒绝 | 同界限与错误码；写入经授权守卫与审计、乐观修订号 | 一致；修订号 **更严格** | `custom_test.go`、`TestB3PingAndPlayersRoutes` |
+| 自定义 Ping DNS | `custom_ping_dns.py`：仅 A 记录、不用缓存、最多 64 个应答、私有网段策略、成功刷新 max(30, min(300, ttl×0.8))、失败退避 30/60/120/300 s、票据摘要围栏 | 同规则；NXDOMAIN 与解析器错误分开；每次解析结果是新代次（generation），旧代次的应答不覆盖新状态 | 一致；代次 **更严格** | `dns_test.go`（回环 UDP DNS 服务器） |
+| Ping 历史 | `model.js`：最多对比 4 个、原始 ≤ 1 h、最长 7 d、240 个桶 | 同界限；预设 5m–24h；原始模式给 P50/P95，聚合模式不给百分位（`unavailable`）；代次切换处分段，不继承旧代次失败；CSV 公式单元格中和 | 一致；分段 **更严格** | `history_test.go`、真实 Prometheus 测试 |
+| Ping 历史边界 | — | Prometheus 2.x `*_over_time` 在桶边界两侧各算一次（3.x 左开），聚合计数在 2.x 可略高；第一个不完整的聚合桶省略 | 已知差异（标注） | 真实 Prometheus 2.53.1 / 3.5.0 对照 |
+| 选手布局 | `pages.js` 五种布局与 team_order 置换规则 | 同五种布局与置换规则 | 一致（V1 golden 对拍） | `fixtures/v2/b3-players/layout-golden.json`（CI 重新生成比对） |
+| 选手静态目标 | `parse_static_player_targets` / `dedupe_player_targets` | 同解析与去重语义 | 一致（V1 golden 对拍，8 例） | `fixtures/v2/b3-players/static-golden.json` |
+| 选手发现 | `generate-player-targets.py` ARP + BRIDGE/Q-BRIDGE FDB 扫描 | 仅静态目标（`discovery=static_only`）；IP→MAC 来自配置；FDB 只用于座位位置，并经 B3-4 证据分级 | **范围受限**（ARP 来源未迁移，System Health 报 `arp_source=false`） | `seats_test.go` |
+| 座位位置 | FDB 命中即显示端口 | 只有 Confirmed 的边缘端口可确认位置；共享/LAG/上联口为 suspected；同一 MAC 在另一边缘口确认为 conflict；VLAN 范围外、陈旧、身份变化为 unknown/historical | **更严格** | `fdb_evidence_test.go`、`seats_test.go` |
+| 赛事大屏投影 | 大屏读取选手状态 | Kiosk 只能读 `projections/tournament`（无地址、无 MAC） | **更严格** | `TestB3LiveSnapshotAndSSE` |
+| 骨干拓扑 | Collector `generate-topology-edges.py` 每次全量生成 | 来自 B0/B1 已确认的链路与证据；排除 AP 与 retired 设备；变更日志 + 检查点（摘要校验）可回放任意时刻；Inspector 按节点 | **更严格**；AP 拓扑退役 | `topology_test.go`、`TestB3TopologyRoutes` |
+| 实时更新 | 页面轮询 | 统一不可变快照 + SSE（单调 ID、`Last-Event-ID` 有界重放，超出则 resync；URL 不带令牌） | 新能力 | `live_test.go`、`sse_test.go` |
+| AP 自动目标发布 | Collector 写 `ap-ping-targets.json` | 继续关闭；统一快照与选手模块不发布 AP 目标（`ap_target_publication_v2=false`） | 维持关闭 | System Health 能力项 |

@@ -33,3 +33,5 @@ Phase 0：Owner 已批准 **PHASE 0 EXIT APPROVED WITH DEFERRALS**，PR #161 已
 V2.0-A：**COMPLETE WITH DEFERRALS**，PR #163 已合并（`9393d43`），审查与整改记录见 [#162](https://github.com/yikkrrtykj/monitor-autoconfig/issues/162)。
 
 V2.0-B0（B 入口资格与底座加固，[#164](https://github.com/yikkrrtykj/monitor-autoconfig/issues/164)）已合并（#165，独立复审 PASS WITH DEFERRALS）：**V2.0-B0 MERGED / B ENTRY QUALIFIED WITH DEFERRALS**。B0 关闭了 [路线图](MASTER-ROADMAP.md) 所列 B 前置门禁；延期项（Stack/模块现场能力 Unknown、真实采集标签核验、观测归属时间差、ABA 边界）保留。正式 B 第一批次 B1（采集运行时与真实协议接入，[#167](https://github.com/yikkrrtykj/monitor-autoconfig/issues/167)）已授权隔离开发：**V2.0-B1 MERGE HOLD / V2.0-B2 IMPLEMENTATION HOLD / PRODUCTION HOLD**。生产门禁（恢复目录安全约束、swap、core dump、备份容量预警）与 D1–D5 维持原状。开发代理的自审不算独立审查。Owner 于 2026-12 将中英文双语前端（zh-CN / en-US）列为 V2.0 正式需求：B0 冻结国际化合同（[Frontend Contract 4.4](FRONTEND-CONTRACT.md)），C 建立基础，D 覆盖六视图与大屏，E 双语发布验收；B0 不开发 React 页面。
+
+V2.0-B1 / B2 已按各自 PR 合并（#171、#173）。V2.0-B3（Ping/DNS、历史、FDB 证据、选手与赛事、骨干拓扑、统一快照、SSE、System Health，[#174](https://github.com/yikkrrtykj/monitor-autoconfig/issues/174)，Draft PR #175）在隔离环境开发：**V2.0-B3 MERGE HOLD / V2.0-C IMPLEMENTATION HOLD / PRODUCTION HOLD**。B3 运行时生产默认关闭，V2 AP 自动目标发布保持关闭，D1–D5 保持 OPEN。

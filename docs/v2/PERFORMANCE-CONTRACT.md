@@ -112,3 +112,18 @@ B2-R 起，刷新路径包含真实 SQLite 上的 B0 归属读取（`StoreAttrib
 - 慢 Workspace 不阻塞其他 Workspace（`TestRuntimeSlowWorkspaceDoesNotBlockOthers`）；全局并发 8，保留样本同时受单 Workspace 上限 `1e6` 与进程级全局总预算 `2e6`（`MaxGlobalRetainedSamples`）约束。
 - 端到端年龄上界约为该域节奏（网关 5 s、WAN 10 s、其余 30 s）加构建时间。
 - 本表不替代 D1 现场性能证据。
+
+## B3 监控运行时（合成数据，非现场证据）
+
+`MONITOR_V2_B3_PERF_OUT=<json> go test ./internal/b3perf -run TestB3Performance`（`MONITOR_V2_B3_PERF_SIZES` 选择规模）。每个规模 3 个 Workspace，每个 Workspace N 台交换机（链式骨干链路与 LLDP 证据）、N 个基础设施 Ping 目标、64 个静态选手（16×4）；真实 SQLite、真实 Ping / 选手 / 拓扑 / 统一快照运行时与 HTTP API；内存 Prometheus（每目标 300 个样本，不含网络时延）。混合负载：后台每 200 ms 刷新全部域并合成；16 个并发读者共 2400 次读取（Ping、目标、选手、赛事投影、拓扑、Inspector、统一快照、24 h 历史）；每 Workspace 2 个正常 SSE 客户端与 2 个从不读取的慢客户端。目标：读取 P95 ≤ 100 ms，历史 P95 ≤ 1 s，零错误，合成不被慢客户端阻塞。
+
+| 设备/WS | 读取 P95（最大类） | 历史 P95 | Ping 刷新 P95 | 拓扑刷新 P95 | 合成最大 | Heap | 违规 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 50 | 6.7 ms（ping） | 6.8 ms | 33.1 ms | 7.2 ms | 0.03 ms | 9 MiB | 0 |
+| 200 | 14.8 ms（live） | 19.7 ms | 62.0 ms | 21.7 ms | 0.04 ms | 14 MiB | 0 |
+| 1000 | 38.8 ms（live） | 48.3 ms | 202.5 ms | 94.0 ms | 0.07 ms | 54 MiB | 0 |
+
+- 读取时延含后台刷新并发占用 CPU 的影响（同机运行）；读取本身只编码已发布视图。
+- 合成只比较版本并入环，不等待订阅者；慢客户端只导致其自身 resync 或断开。
+- Ping 刷新时间随目标数线性增长（1000 目标 × 3 个 job 读取），在 2 s 节拍内。
+- 本表不替代 D1 现场性能证据。

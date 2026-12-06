@@ -101,3 +101,14 @@ B1 的 SNMP 采集按能力分节（`system`、`ifmib`、`lag`、`entity`、`sta
 | 任何真实现场型号 | Unknown | Unknown | Unknown | Unknown | Unknown | Unknown | Unknown | Unknown | 待证（D1 现场证据） |
 
 SNMPv3：UNVERIFIED，B1 配置只接受 v2c。合成夹具使用 sysObjectID `.65535`、文档 MAC 块 `00:00:5e:00:53:xx` 与 TEST-NET 地址，不代表任何真实设备。
+
+## 7. B3 监控域来源对照
+
+| V1 源码 | V2 消费者 | 读取方式 | 状态 |
+| --- | --- | --- | --- |
+| Blackbox ICMP job（`infra-*-ping`、`infra-ap-ping`、`player-ping`、`custom-ping`） | `internal/ping`（B3-1） | 每个 job 一次原始样本读取（按地址正则集合，服务端模板），结果按 job 的地址标签归属 | B3 实现 |
+| `platform_api/custom_ping_store.py` + `custom_ping_dns.py` | `internal/ping` 自定义目标与 DNS 代次（B3-2，迁移 0012） | SQLite 保存目标与解析窗口；DNS 直接查询配置的解析器 | B3 实现 |
+| `bigscreen/ping/model.js` 历史 | `ping.Historian`（B3-3） | 原始模式 `QueryRawSamples`，聚合模式 `QueryRange`（`sum/min/max/count_over_time`），模板绑定 job + 地址 | B3 实现 |
+| 共享 FDB 缓存（B1） | `inventory.ClassifyFDB`（B3-4） | 一次读事务按观测时刻判定身份、ifIndex 窗口、端口角色、VLAN、连续性强度 | B3 实现 |
+| `generate-player-targets.py`、`bigscreen/pages.js` | `internal/players`（B3-5） | 静态目标 + `player-ping` 结果 + FDB 证据；ARP 发现未迁移 | B3 实现（static_only） |
+| `generate-topology-edges.py` | `internal/topology`（B3-6，迁移 0013） | SQLite `links` / `link_evidence`；变更日志与检查点 | B3 实现（骨干；AP 退役） |

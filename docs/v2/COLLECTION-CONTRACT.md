@@ -162,3 +162,31 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 - 写入：清单只在内容变化时写入，生成号 +1；并发变化被拒绝，不覆盖。未变化的刷新只用读事务判定。
 
 **比 V1 更严格的规则（已标注）**：见 [V1 兼容矩阵](V1-COMPATIBILITY-MATRIX.md) 的 B2 对照表。
+
+## B3 监控运行时
+
+**开启与配置**：默认关闭（`monitor_enabled=false`）。开启时必须给出绝对路径的 `monitor_file` 与 `prometheus_url`。
+
+| 键 | 默认 | 范围 | 说明 |
+| --- | --- | --- | --- |
+| `monitor_enabled` | false | — | B3 运行时总开关；生产保持关闭或受既有显式门禁控制 |
+| `monitor_file` | — | 绝对路径 | 每个 Workspace 的 Ping / 选手 / 拓扑配置 |
+| `monitor_refresh_interval` | 2 s | 1–30 s | Ping 刷新节拍（V1 infra 间隔） |
+| `monitor_custom_target_dir` | 空（从不写） | 绝对路径；不得与 V1 目标目录重叠 | V2 自定义 Ping file_sd 目录；还需该 Workspace `custom.publish=true` |
+| `sse_max_connections` | 256 | 1–10000 | 进程级 SSE 连接上限（超出 429） |
+| `sse_max_per_principal` | 8 | 1–max | 每主体 SSE 连接上限 |
+| `sse_heartbeat` | 15 s | 1 s–1 m | 心跳注释 |
+| `sse_revalidate_interval` | 5 s | 1 s–1 m | 重新校验会话与权限；登出或权限变化发送 `revoked` 并断开 |
+
+`monitor_file` 每个 Workspace 的段：
+- `targets`：最多 1000 个（job、地址、名称）；`stage_terms`（≤ 16）；`loss_pct` / `rtt_ms` 阈值（未配置为 Unknown）与 `intervals` 同 B2。
+- `custom`：`enabled`、`publish`（默认 false）、`allowed_cidrs` / `reserved_cidrs`（各 ≤ 64）、`nameservers`（≤ 4）。
+- `players`：`enabled`、`layout`（默认 `tournament-64-2layer`）、`team_order`、`static`、`static_network`、`wired_cidrs` / `wireless_cidrs`、`macs`（IP→MAC）、`seat_ports`、`fdb_ids`、`fdb_max_age_seconds`（30–3600，默认 300）；静态条目最多 1024。
+- `topology`：`enabled`、`refresh_seconds`（5–300，默认 15）。
+
+**发布与读取**：
+- 每个域（inventory、infra、ping、players、tournament、topology、system_health）发布不可变视图，带 `version`、`config_generation`、`computed_at` 与发布时固定的 `valid_until`；GET 不做任何 Prometheus / DNS / SQLite 业务读取，也不续期。
+- 无身份值权限的读者拿到按视图密钥脱敏的地址/MAC 令牌；历史读取复用同一令牌。
+- `GET /workspaces/{ws}/live` 为统一快照；`GET /workspaces/{ws}/stream` 为 SSE：事件 ID `<epoch>-<n>` 单调，`Last-Event-ID` 在 1024 条环内重放（按域合并），否则 `resync`；每连接有界队列（64），溢出即 resync；拒绝任何查询参数（不接受 URL 令牌）；Kiosk 只收 `tournament`。域事件携带该域当前状态，客户端按 `version` 幂等处理。
+- 拓扑：变更日志单条 ≤ 4 KiB、检查点 ≤ 8 MiB 且带 sha256；每 500 条变更或 1 h 一个检查点；保留 7 d（保留最新检查点及其覆盖的变更）；回放校验摘要与序号缺口。
+- System Health 每 10 s 重算，四个时延分开：`source_lag_ms`、`compute_ms`、`publication_age_ms`、SSE 投递；能力项只报告实际具备的（`player_discovery=static_only`、`arp_source=false`、`ap_target_publication_v2=false`）。
