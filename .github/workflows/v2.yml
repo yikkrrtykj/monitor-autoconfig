@@ -106,6 +106,7 @@ jobs:
           go test -mod=readonly -c -o "$RUNNER_TEMP/infra.test" ./internal/infra
           tools/v2/infra_prometheus_isolated.sh "$RUNNER_TEMP/prometheus-${PROM_VERSION}.linux-amd64" "$RUNNER_TEMP/infra.test" | tee "$RUNNER_TEMP/infra.log"
           grep -qx -- '--- PASS: TestRealPrometheusInfra ([0-9.]*s)' "$RUNNER_TEMP/infra.log"
+          grep -q 'B2 real Prometheus isolation violations: 0' "$RUNNER_TEMP/infra.log"
       - name: Download pinned Blackbox Exporter (checksum verified)
         if: matrix.version == '2.53.1'
         env:

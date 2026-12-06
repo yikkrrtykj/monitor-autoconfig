@@ -399,8 +399,12 @@ func Build(in BuildInput, now time.Time) *Snapshot {
 	}
 	s.VLANs = ComputeBC(DomainBusinessVLAN, vlanItems(cfg.VLANs), f.Series[DomainBusinessVLAN], f.Errors[DomainBusinessVLAN], b, cfg.SwitchIfmibInterval, f.at(DomainBusinessVLAN), f.at(DomainBusinessVLAN))
 	var resSeries []Series
+	byTarget := map[string][]Series{}
+	for _, x := range f.Series["resource"] {
+		byTarget[x.Labels["target_ip"]] = append(byTarget[x.Labels["target_ip"]], x)
+	}
 	for _, r := range cfg.Resources {
-		resSeries = append(resSeries, filterAttributed(pick(f.Series["resource"], map[string]string{"target_ip": r.Address}), b.Get(r.ID))...)
+		resSeries = append(resSeries, filterAttributed(byTarget[r.Address], b.Get(r.ID))...)
 	}
 	s.Resources = ComputeResources(cfg.Resources, resSeries, f.ByJob, f.at("resource"))
 	for i, r := range cfg.Resources {

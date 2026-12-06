@@ -147,6 +147,36 @@ type Attributor interface {
 	Resolve(ctx context.Context, ws string, subjects []Subject, addresses []string, from, to time.Time) (Bindings, error)
 }
 
+// querier is the read side of a transaction.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// stmtCache prepares each distinct query once per resolution (one read
+// transaction): the per-subject reads differ only in their arguments.
+type stmtCache struct {
+	tx    *sql.Tx
+	stmts map[string]*sql.Stmt
+}
+
+func (c *stmtCache) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	st, ok := c.stmts[query]
+	if !ok {
+		var err error
+		if st, err = c.tx.PrepareContext(ctx, query); err != nil {
+			return nil, err
+		}
+		c.stmts[query] = st
+	}
+	return st.QueryContext(ctx, args...)
+}
+
+func (c *stmtCache) close() {
+	for _, st := range c.stmts {
+		_ = st.Close()
+	}
+}
+
 // MaxBindingWindows bounds the history rows read per subject (B0-R05).
 const MaxBindingWindows = 64
 
@@ -169,23 +199,25 @@ func (a StoreAttributor) Resolve(ctx context.Context, ws string, subjects []Subj
 		if out.Active = status == "active"; !out.Active {
 			return nil
 		}
+		q := &stmtCache{tx: tx, stmts: map[string]*sql.Stmt{}}
+		defer q.close()
 		devices := map[string]deviceWindows{}
 		for _, s := range subjects {
 			dw, ok := devices[s.Address]
 			if !ok {
-				if dw, err = readDeviceWindows(ctx, tx, ws, s.Address, from, to); err != nil {
+				if dw, err = readDeviceWindows(ctx, q, ws, s.Address, from, to); err != nil {
 					return err
 				}
 				devices[s.Address] = dw
 			}
-			b, err := resolveSubject(ctx, tx, ws, s, dw, from, to)
+			b, err := resolveSubject(ctx, q, ws, s, dw, from, to)
 			if err != nil {
 				return err
 			}
 			out.By[s.Key] = b
 		}
 		for _, addr := range uniqueStrings(addresses) {
-			ws, err := holders(ctx, tx, addr, from, to)
+			ws, err := holders(ctx, q, addr, from, to)
 			if err != nil {
 				return err
 			}
@@ -216,7 +248,7 @@ func parseOpt(s sql.NullString) (time.Time, error) {
 	return timefmt.Parse(s.String)
 }
 
-func readDeviceWindows(ctx context.Context, tx *sql.Tx, ws, address string, from, to time.Time) (deviceWindows, error) {
+func readDeviceWindows(ctx context.Context, tx querier, ws, address string, from, to time.Time) (deviceWindows, error) {
 	var dw deviceWindows
 	rows, err := tx.QueryContext(ctx, `SELECT m.workspace_id, m.device_id, m.valid_from, m.valid_to, d.identity_state, d.lifecycle
 		FROM management_addresses m JOIN devices d ON d.workspace_id = m.workspace_id AND d.id = m.device_id
@@ -253,7 +285,7 @@ func readDeviceWindows(ctx context.Context, tx *sql.Tx, ws, address string, from
 }
 
 // holders returns the Workspaces whose devices held address in the window.
-func holders(ctx context.Context, tx *sql.Tx, address string, from, to time.Time) ([]string, error) {
+func holders(ctx context.Context, tx querier, address string, from, to time.Time) ([]string, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT workspace_id FROM management_addresses
 		WHERE address = ? AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?) LIMIT ?`, address, timefmt.Format(to), timefmt.Format(from), MaxBindingWindows)
 	if err != nil {
@@ -272,7 +304,7 @@ func holders(ctx context.Context, tx *sql.Tx, address string, from, to time.Time
 	return out, rows.Err()
 }
 
-func resolveSubject(ctx context.Context, tx *sql.Tx, ws string, s Subject, dw deviceWindows, from, to time.Time) (Binding, error) {
+func resolveSubject(ctx context.Context, tx querier, ws string, s Subject, dw deviceWindows, from, to time.Time) (Binding, error) {
 	b := Binding{State: BindingBound}
 	if dw.tooMany {
 		b.State = BindingFragmented
@@ -352,7 +384,7 @@ func resolveSubject(ctx context.Context, tx *sql.Tx, ws string, s Subject, dw de
 // portWindows returns the ifIndex windows of the subject's port on device
 // (by ifIndex, or by name intersected with the name windows). nil means
 // too many rows.
-func portWindows(ctx context.Context, tx *sql.Tx, ws, device string, s Subject, from, to time.Time) ([]Seg, error) {
+func portWindows(ctx context.Context, tx querier, ws, device string, s Subject, from, to time.Time) ([]Seg, error) {
 	lo, hi := timefmt.Format(from), timefmt.Format(to)
 	read := func(query string, args ...any) ([]Seg, bool, error) {
 		rows, err := tx.QueryContext(ctx, query, args...)

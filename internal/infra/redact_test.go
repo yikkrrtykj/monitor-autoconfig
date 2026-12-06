@@ -59,3 +59,18 @@ func TestRedactAllIdentityForms(t *testing.T) {
 		t.Errorf("dotted quad left: %s", s)
 	}
 }
+
+// The fast path never skips a string holding an identity form.
+func TestRedactFastPathKeepsCoverage(t *testing.T) {
+	for _, s := range []string{"192.0.2.1", "2001:db8::1", "aa-bb-cc-dd-ee-ff", "aabb.ccdd.eeff", "xaabbccddeeffx", "aabbccddeeff",
+		"2026-11-20T11:00:00.000000000Z 192.0.2.1"} {
+		if !mayHoldIdentity(s) {
+			t.Errorf("fast path skips %q", s)
+		}
+	}
+	for _, s := range []string{"2026-11-20T11:00:00.000000000Z", "healthy", "wan_line"} {
+		if mayHoldIdentity(s) {
+			t.Errorf("fast path scans %q", s)
+		}
+	}
+}

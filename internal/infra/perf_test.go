@@ -2,6 +2,7 @@ package infra
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,8 +18,87 @@ import (
 	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/testutil"
 )
+
+// timedAttributor measures the B0 attribution reads (B2-R01 cost).
+type timedAttributor struct {
+	a     Attributor
+	calls atomic.Int64
+	nanos atomic.Int64
+}
+
+func (t *timedAttributor) Resolve(ctx context.Context, ws string, subjects []Subject, addresses []string, from, to time.Time) (Bindings, error) {
+	st := time.Now()
+	b, err := t.a.Resolve(ctx, ws, subjects, addresses, from, to)
+	t.nanos.Add(int64(time.Since(st)))
+	t.calls.Add(1)
+	return b, err
+}
+
+// perfSeedB0 writes the B0 identity of one perf Workspace in one
+// transaction: the firewall VIP (WAN ifIndex 1..4, tunnels by name), both
+// HA units, the SVI switch (Vl names) and every resource device.
+func perfSeedB0(t *testing.T, store *storage.Store, ws, prefix string, devices int) {
+	at := timefmtEpoch()
+	err := store.Write(context.Background(), func(tx *sql.Tx) error {
+		dev := func(id, addr string) error {
+			if _, err := tx.Exec(`INSERT INTO devices (workspace_id,id,kind,role,identity_state,lifecycle,display_name,created_at,updated_at)
+				VALUES (?,?,'switch','core','verified','active',?,?,?)`, ws, id, id, at, at); err != nil {
+				return err
+			}
+			_, err := tx.Exec(`INSERT INTO management_addresses (workspace_id,device_id,address,source,valid_from) VALUES (?,?,?,'perf',?)`, ws, id, addr, at)
+			return err
+		}
+		port := func(devID string, idx int, name string) error {
+			p := fmt.Sprintf("%s-p%d", devID, idx)
+			if _, err := tx.Exec(`INSERT INTO ports (workspace_id,device_id,id,name_key,display_name,kind,state,created_at,updated_at)
+				VALUES (?,?,?,?,?,'physical','present',?,?)`, ws, devID, p, p, p, at, at); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO port_index_map (workspace_id,device_id,port_id,if_index,boot_epoch,valid_from) VALUES (?,?,?,?,'b1',?)`, ws, devID, p, idx, at); err != nil {
+				return err
+			}
+			if name == "" {
+				return nil
+			}
+			_, err := tx.Exec(`INSERT INTO port_names (workspace_id,port_id,name,valid_from) VALUES (?,?,?,?)`, ws, p, name, at)
+			return err
+		}
+		steps := []func() error{
+			func() error { return dev("fw", prefix+".1") }, func() error { return dev("u2", prefix+".2") },
+			func() error { return dev("u3", prefix+".3") }, func() error { return dev("sw", prefix+".4") },
+		}
+		for i := 1; i <= 4; i++ {
+			i := i
+			steps = append(steps, func() error { return port("fw", i, "") })
+		}
+		for i := 0; i < 4; i++ {
+			i := i
+			steps = append(steps, func() error { return port("fw", 100+i, "tunnel"+strconv.Itoa(i)) })
+		}
+		for i := 0; i < 8; i++ {
+			v := 10 + i
+			steps = append(steps, func() error { return port("sw", 1000+v, "Vl"+strconv.Itoa(v)) })
+		}
+		for d := 0; d < devices; d++ {
+			d := d
+			steps = append(steps, func() error { return dev(fmt.Sprintf("d%d", d), fmt.Sprintf("%s.%d", prefix, 5+d)) })
+		}
+		for _, f := range steps {
+			if err := f(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func timefmtEpoch() string { return stamp(epoch0) }
 
 // B2-9 performance (synthetic, isolated; not D1 evidence). Devices are
 // spread over Workspaces of at most 250 (MaxGateways / MaxResources): each
@@ -138,12 +218,14 @@ func perfRun(t *testing.T, devices int) map[string]any {
 			k = 250
 		}
 		cfg, s := perfWorkspace(ws, "10."+strconv.Itoa(w)+".0", k)
+		perfSeedB0(t, store, ws, "10."+strconv.Itoa(w)+".0", k)
 		plan.Workspaces = append(plan.Workspaces, cfg)
 		rd.series = append(rd.series, s...)
 		wss = append(wss, ws)
 	}
 	clock := end
-	rt := NewRuntime(Options{Reader: rd, Store: InventoryStore{Store: store}, Now: func() time.Time { return clock }})
+	attr := &timedAttributor{a: StoreAttributor{Store: store}}
+	rt := NewRuntime(Options{Reader: rd, Store: InventoryStore{Store: store}, Attributor: attr, Now: func() time.Time { return clock }})
 	rt.Apply(plan)
 	ctx := context.Background()
 	runtime.GC()
@@ -151,7 +233,11 @@ func perfRun(t *testing.T, devices int) map[string]any {
 	commits0, _ := store.WriteCounts()
 	var builds, fetches, computes []time.Duration
 	const refreshes = 5
+	var ages []time.Duration
 	for i := 0; i < refreshes; i++ {
+		// Ticks 5 s apart: each domain refreshes at its own cadence
+		// (gateway every tick, WAN/OB 10 s, the rest 30 s).
+		clock = end.Add(time.Duration(i) * 5 * time.Second)
 		for _, ws := range wss {
 			st := time.Now()
 			if err := rt.Refresh(ctx, ws); err != nil {
@@ -161,6 +247,9 @@ func perfRun(t *testing.T, devices int) map[string]any {
 			v, _ := rt.Get(ws, true)
 			fetches = append(fetches, time.Duration(v.Snapshot.FetchMillis*float64(time.Millisecond)))
 			computes = append(computes, time.Duration(v.Snapshot.ComputeMillis*float64(time.Millisecond)))
+			if src := parseStamp(v.Snapshot.SourceAt); !src.IsZero() {
+				ages = append(ages, clock.Sub(src))
+			}
 		}
 	}
 	cpuRefresh := cpuMillis() - cpu0
@@ -199,7 +288,7 @@ func perfRun(t *testing.T, devices int) map[string]any {
 	// Slow / timeout source: the ICMP job hangs past the request timeout;
 	// the other domains still publish and the refresh stays bounded.
 	rd.delay = map[string]time.Duration{"infra-dist-ping": 10 * time.Second}
-	slow := NewRuntime(Options{Reader: rd, Store: InventoryStore{Store: store}, RequestTimeout: 300 * time.Millisecond, Now: func() time.Time { return clock }})
+	slow := NewRuntime(Options{Reader: rd, Store: InventoryStore{Store: store}, Attributor: StoreAttributor{Store: store}, RequestTimeout: 300 * time.Millisecond, Now: func() time.Time { return clock }})
 	slow.Apply(Plan{Workspaces: plan.Workspaces[:1]})
 	st := time.Now()
 	if err := slow.Refresh(ctx, wss[0]); err != nil {
@@ -225,5 +314,29 @@ func perfRun(t *testing.T, devices int) map[string]any {
 		"end_to_end_age_bound_s":      rt.o.Interval.Seconds() + percentile(builds, 0.99)/1000,
 		"slow_source_refresh_ms":      float64(slowRefresh.Microseconds()) / 1000, "slow_source_domain_isolated": isolated,
 		"summary_state": v.Snapshot.Summary.State, "gateways": len(v.Snapshot.Gateways),
+		"attribution_reads_per_refresh": float64(attr.calls.Load()) / float64(refreshes*len(wss)),
+		"attribution_ms_per_read":       float64(attr.nanos.Load()) / 1e6 / float64(max(attr.calls.Load(), 1)),
+		"source_age_s_max":              maxDur(ages).Seconds(),
+		"wan_lines_bound":               boundLines(v.Snapshot.WAN.Lines), "wan_continuity": v.Snapshot.WAN.Total.Continuity,
 	}
+}
+
+func maxDur(d []time.Duration) time.Duration {
+	var m time.Duration
+	for _, x := range d {
+		if x > m {
+			m = x
+		}
+	}
+	return m
+}
+
+func boundLines(ls []WANLine) int {
+	n := 0
+	for _, l := range ls {
+		if l.Binding == BindingBound && l.In.BPS != nil {
+			n++
+		}
+	}
+	return n
 }

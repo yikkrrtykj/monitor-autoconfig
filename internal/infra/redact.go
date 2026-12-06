@@ -48,7 +48,50 @@ func validIPv4(m string) bool {
 	return true
 }
 
+// isStamp reports a fixed-width timestamp (timefmt: 2006-01-02T15:04:05.000000000Z).
+func isStamp(s string) bool {
+	if len(s) != 30 || s[4] != '-' || s[7] != '-' || s[10] != 'T' || s[13] != ':' || s[16] != ':' || s[19] != '.' || s[29] != 'Z' {
+		return false
+	}
+	for i, c := range s {
+		switch i {
+		case 4, 7, 10, 13, 16, 19, 29:
+			continue
+		}
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// mayHoldIdentity is a cheap pre-check: every covered form has a ':' or
+// '.' or '-' separator, or 12 hex digits in a row.
+func mayHoldIdentity(s string) bool {
+	if isStamp(s) {
+		return false
+	}
+	if strings.ContainsAny(s, ":.-") {
+		return true
+	}
+	run := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' {
+			if run++; run >= 12 {
+				return true
+			}
+		} else {
+			run = 0
+		}
+	}
+	return false
+}
+
 func redactString(s string, key []byte, idKey bool) string {
+	if !mayHoldIdentity(s) {
+		return s
+	}
 	s = ipv6Candidate.ReplaceAllStringFunc(s, func(m string) string {
 		if strings.Count(m, ":") < 2 {
 			return m

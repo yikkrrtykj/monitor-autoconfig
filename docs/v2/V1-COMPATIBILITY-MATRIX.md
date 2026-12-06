@@ -64,15 +64,17 @@ B2 只新增 V2 代码，不修改 V1 运行时；V2 读取的 job、标签位�
 | --- | --- | --- | --- | --- |
 | ISP 发现判定 | `discover-isp-targets.py`：WAN 过滤、默认路由、公网地址、子网首主机网关 | 同一判定，另给证据枚举与网关来源 | 一致（V1 golden 对拍） | `gen_b2_isp_golden.py --check`、`wan_discovery_test.go` |
 | 手工 ISP 元数据冲突 | 冲突时跳过覆盖并告警 | 同样跳过，线路保留原生身份并给冲突原因 | 一致 | ISP golden |
-| WAN 速率 | `rate(ifHC*[1m])*8`，按 target + ifIndex | 同窗口同单位，原始样本计算 | 一致（数值） | 真实 Prometheus 2.53.1 / 3.5.0 测试 |
-| WAN reset / 断续 | `rate()` 自动修复 reset | 窗口内有下降、断续或无效值即不给速率 | **更严格** | `wan_traffic_test.go`、fixture `ifIndex 2` |
+| WAN 速率 | `rate(ifHC*[1m])*8`，按 target + ifIndex；Prometheus 在窗口边界外推 | 同窗口同单位，用窗口内首末真实样本的差除以真实时间差，不外推；当前值在刷新时刻计算 | **不完全相同**：均匀抓取时数值相同（10 s 抓取、50 Mbit/s：两者都是 5e7）；断续、reset 处不同（见下几行）。外推本身随 Prometheus 版本变化：同一 reset 窗口 10:55:30 下 2.53.1 得 2.5e7、3.5.0 得 2.4e7，V2 为空 | 真实 Prometheus 2.53.1 / 3.5.0 测试的 V1-vs-V2 表；`TestRatesUseRealSampleTimes` |
+| WAN reset / 断续 | `rate()` 自动修复 reset | 窗口内有下降、断续、无效值、重复样本或不可归属样本即不给速率；真实 0 保留 | **更严格** | `wan_traffic_test.go`、fixture `ifIndex 2` |
+| WAN 重启后计数器更高 | `rate()` 视为增长：fixture `192.0.2.7` 在 10:57:30 得 1.32e11（2.53.1）/ 1.59e11（3.5.0）bit/s 尖峰 | `sysUpTime` 推出的新启动时刻断开序列，该点为空，之后 2e7 | **更严格** | 真实 Prometheus 测试 `reboot_higher` |
+| WAN 归属 | 按 Prometheus 标签（地址 + ifIndex）直接取，不区分 Workspace 或设备更替 | 每条样本经 B0 的设备 / 端口 / ifIndex 窗口归属；另一 Workspace 同时持有的地址两边都不归属 | **更严格** | `binding_store_test.go`、真实 Prometheus fixture `192.0.2.8`（隔离违规 0） |
 | WAN 缺样 | 曲线断开 | 不补 0，趋势点为空，当前值过期为 Stale | 一致（显式状态） | fixture `ifIndex 4` |
 | WAN 容量 | `isp-bandwidth-resolver.py`：单一值或 `名称:下/上`，取两方向较大值；`*` 通配作为默认 | 按方向分别保存；`*` 通配标为 untrusted，不用于利用率；缺一方向不显示总利用率，绝不默认 1 Gbps | **更严格** | `isp_inventory_test.go` |
-| HA 成员 WAN | 按目标展示 | VIP 与成员去重，成员视图不计入总和 | **更严格** | fixture `192.0.2.11 ifIndex 5` |
+| HA 成员 WAN | 按目标展示 | 恰好一条逻辑线路使用该 WAN IP 时，成员视图去重且不计入总和；多条逻辑线路共用 WAN IP 为 `ambiguous`，总和标不完整 | **更严格** | fixture `192.0.2.11 ifIndex 5`、`TestInventoryDuplicateWANIPOnTwoLogicalTargets` |
 | HA 角色 | `network_ha.py` 读 sysHAStatus | 同源，180 s 新鲜度；Ping 不推断角色 | 一致 | `ha_test.go` |
 | Remote OB / 业务 VLAN | `traffic_bc.py`：40 s / 95 s 陈旧，不用 rate() 修复 | 同 job、同标签、同陈旧阈值；ifIndex 改变只取最新 | 一致；ifIndex 变更 **更严格** | `bc_test.go`、fixture OB 10:57 重建 |
-| 网关 ICMP | 固定 job 的 probe_success / rtt | 同源；丢包只来自同时刻 `up==1` 的有效样本，≥3 个才显示 | **更严格** | `gateway_test.go` |
+| 网关 ICMP | `bigscreen/ping/model.js`：fresh = max(10, 3×间隔)；最新 probe 为 0 即 DOWN；丢包 ≥ 阈值或最新 RTT ≥ 阈值为 DEGRADED；覆盖率 0.8、RTT 样本 30；丢包为空时不判降级 | 同样的新鲜度、覆盖率、样本数与阈值（阈值来自配置，不假定）；可达性与质量分开；丢包为空时质量为 Unknown（不是正常） | 一致；丢包为空 **差异（更保守）** | `gateway_test.go`、`TestGatewayCounterexamples` |
 | 资源 | Cisco CPU/内存、uptime | 同源；非 Cisco 为 Unsupported | 一致（范围受限） | `resource_test.go` |
-| AP 目标发布 | Collector 原子写 `ap-ping-targets.json` | 独立 V2 文件，代际、去重；读取失败保留上一组，1 h 过期；大幅下降需确认 | **更严格**；不得写 V1 文件 | `wireless_test.go` |
+| AP 目标发布 | Collector 原子写 `ap-ping-targets.json` | 受控目录内每 Workspace 一个文件；控制器 / 站点 / AP 网段限定；代际、去重；读取失败保留上一组，1 h 过期；大幅下降需两次相同集合确认；重启恢复为 stale | **更严格**；不得写 V1 文件或目录 | `wireless_test.go`、`TestTargetDirRejectsV1Overlap` |
 | LibreNMS 驱动的发现 | V1 依赖 LibreNMS | 未迁移 | 差异（B3 之后评估） | — |
 | 仅有名称的手工线路 | 显示名称 | `manual_unbound`，无流量归属 | **更严格** | `isp_inventory_test.go` |
