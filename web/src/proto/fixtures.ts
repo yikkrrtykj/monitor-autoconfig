@@ -298,7 +298,9 @@ export interface Layout {
 
 export const LAYOUTS: Layout[] = [
   { id: "match-5v5", kind: "match", teamSize: 5, groups: [[1, 2]] },
-  { id: "tournament-6", kind: "tournament", teamSize: 4, groups: [[1, 2, 3], [4, 5, 6]] },
+  // tournament-6: V1 used 4 per team; the Owner uses it for 3-player squads
+  // (Delta Force / Arena Breakout), so the V2 layout is 6 teams × 3.
+  { id: "tournament-6", kind: "tournament", teamSize: 3, groups: [[1, 2, 3], [4, 5, 6]] },
   { id: "tournament-64-2layer", kind: "tournament", teamSize: 4, groups: [[9, 10, 11, 12, 13, 14, 15, 16], [1, 2, 3, 4, 5, 6, 7, 8]] },
   { id: "tournament-64-233", kind: "tournament", teamSize: 4, groups: [[11, 12, 13, 14, 15, 16], [5, 6, 7, 8, 9, 10], [1, 2, 3, 4]] },
   { id: "tournament-64-332", kind: "tournament", teamSize: 4, groups: [[13, 14, 15, 16], [7, 8, 9, 10, 11, 12], [1, 2, 3, 4, 5, 6]] },
@@ -330,6 +332,15 @@ export function seats(f: Fixture, layout: Layout): Seat[] {
     }
   }
   return out;
+}
+
+// Device uptime (V1 overview "运行时长"): seconds since the last restart at
+// the fixture's "now"; DIST-4 restarted recently. null when the source is
+// down (unknown, not zero).
+export function uptimeFor(f: Fixture, p: PingTarget, now: number): number | null {
+  if (f.scenario === "sourceDown") return null;
+  if (p.name === "DIST-4") return 1800 + (now - FIXTURE_EPOCH);
+  return Math.floor(3 * 86400 + rand(`${p.id}:up`, 0) * 37 * 86400) + (now - FIXTURE_EPOCH);
 }
 
 export function teamName(team: number): string {

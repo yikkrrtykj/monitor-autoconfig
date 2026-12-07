@@ -311,6 +311,10 @@ const zhCN = {
       sourceDown: "数据源断开：SNMP/Prometheus 无响应，显示为未知而非零",
     },
     infra: {
+      devicePing: "设备 Ping · 运行时长",
+      devicePingNote: "网络设备与服务器（V1 总览）",
+      uptime: "运行 {{value}}",
+      recentRestart: "近期重启",
       infraHealth: "基础设施健康",
       devicesNormal: "正常",
       devicesDegraded: "降级/过期",
@@ -319,6 +323,9 @@ const zhCN = {
       sourcesOk: "在线",
       sourceDisconnected: "断开",
       playersSeparate: "选手健康单独统计（赛事监控）",
+      pingTitle: "网关与设备 Ping",
+      pingNote: "按 V1 分组固定顺序，异常原地高亮",
+      pingFullList: "完整列表 →",
       gateway: "网关",
       rx: "接收",
       tx: "发送",
@@ -416,6 +423,8 @@ const zhCN = {
       playerHealth: "选手",
       enterFullscreen: "全屏",
       exit: "退出",
+      traffic: "出口流量",
+      openLatency: "{{player}}（{{ip}}）：查看延迟分析",
     },
     event: {
       layout: "布局",
@@ -491,6 +500,7 @@ const zhCN = {
       draftRecreated: "已重建导入草稿",
     },
     diag: {
+      address: "地址 {{ip}}",
       latency: "延迟查询",
       team: "队伍",
       seat: "座位",

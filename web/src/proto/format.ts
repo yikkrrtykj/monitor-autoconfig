@@ -58,3 +58,15 @@ export function last(v: (number | null)[]): number | null {
   const x = v[v.length - 1];
   return x === undefined ? null : x;
 }
+
+// Uptime: whole days and hours, minutes below one hour.
+export function fmtDuration(sec: number | null | undefined, lang: string): string {
+  if (sec === null || sec === undefined || !Number.isFinite(sec)) return "—";
+  const zh = lang.startsWith("zh");
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return zh ? `${d}天${h}小时` : `${d}d ${h}h`;
+  if (h > 0) return zh ? `${h}小时${m}分` : `${h}h ${m}m`;
+  return zh ? `${m}分` : `${m}m`;
+}

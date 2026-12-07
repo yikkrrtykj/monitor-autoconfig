@@ -22,6 +22,7 @@ type Size = keyof typeof SIZES;
 // V1 team order per layout (librenms+grafana/bigscreen/pages.js).
 const V1_LAYOUTS: Record<string, number[][]> = {
   "match-5v5": [[1, 2]],
+  // tournament-6: V1 id and order; 3 players per team (Owner, 2026-12).
   "tournament-6": [[1, 2, 3], [4, 5, 6]],
   "tournament-64-2layer": [[9, 10, 11, 12, 13, 14, 15, 16], [1, 2, 3, 4, 5, 6, 7, 8]],
   "tournament-64-233": [[11, 12, 13, 14, 15, 16], [5, 6, 7, 8, 9, 10], [1, 2, 3, 4]],
@@ -34,7 +35,11 @@ async function open(browser: Browser, size: Size, lang: "zh-CN" | "en-US", user 
   await page.goto("/#/infra");
   await page.locator('input[name="username"]').fill(user);
   await page.locator('input[name="password"]').fill(PASSWORD);
+  // Wait for the stored preference: it can switch the language after the
+  // first render (an earlier test may have stored the other language).
+  const prefs = page.waitForResponse((r) => r.url().endsWith("/api/v2/me/preferences") && r.request().method() === "GET");
   await page.getByTestId("login-submit").click();
+  await prefs;
   await expect(page.getByTestId("language-select")).toBeVisible();
   // The stored preference may be another language: set this one.
   const want = lang === "zh-CN" ? "中文" : "English";
@@ -98,12 +103,19 @@ test("top navigation replaces the left navigation; views, language and URL state
   await ctx.close();
 });
 
-test("Infra: WAN RX/TX on one axis, zero traffic vs collection failure, no switch Ping and no uptime dial", async ({ browser }) => {
+test("Infra: WAN RX/TX on one axis, zero traffic vs collection failure, device Ping and uptime tiles", async ({ browser }) => {
   const { ctx, page } = await open(browser, "1080p", "zh-CN");
   await page.goto("/#/infra");
   await expect(page.getByTestId("view-infra")).toBeVisible();
   for (const id of ["wan1", "wan2", "wan3"]) await expect(page.getByTestId(`wan-${id}-chart`).locator("canvas")).toHaveCount(1);
-  await expect(page.getByTestId("view-infra")).not.toContainText(/uptime|运行时长|Ping/i);
+  // The V1 overview's device Ping and uptime stay (network devices and
+  // servers), as tiles rather than dials.
+  for (const id of ["core:core-1", "dist:dist-1", "stage:stage-l", "server:server-1"]) {
+    await expect(page.getByTestId(`device-${id}-rtt`)).toContainText("ms");
+    await expect(page.getByTestId(`device-${id}-uptime`)).toContainText(/运行 \d+天/);
+  }
+  await expect(page.getByTestId("device-dist:dist-4-uptime")).toContainText(/运行 \d+分/);
+  await expect(page.locator("[data-testid^=device-fw]")).toHaveCount(0);
   await expect(page.getByTestId("fw-unit-fw1")).toBeVisible();
   await expect(page.getByTestId("fw-unit-fw2")).toBeVisible();
   await expect(page.getByTestId("infra-tunnels")).toBeVisible();
@@ -128,6 +140,7 @@ test("Infra: WAN RX/TX on one axis, zero traffic vs collection failure, no switc
   await expect(page.getByTestId("wan-wan1-chart")).toHaveAttribute("data-failed", "true");
   await expect(page.getByTestId("wan-wan1-zero")).toHaveCount(0);
   await expect(page.getByTestId("wan-wan1-rx")).toContainText("—");
+  await expect(page.getByTestId("device-core:core-1-uptime")).toContainText("—");
   await expect(page.getByTestId("status-strip")).toBeVisible();
   await page.goto("/#/infra?scenario=singleIsp");
   await expect(page.getByTestId("wan-wan2")).toHaveCount(0);
@@ -180,12 +193,18 @@ test("tournament screens: V1 layouts, team order, every seat trend, anomalies in
           const order = await page.getByTestId(`screen-row-${ri}`).locator("[data-testid^=team-]:not([data-testid$=-chart])").evaluateAll((els) => els.map((e) => Number(e.getAttribute("data-testid")?.slice(5))));
           expect(order).toEqual(row);
         }
-        const size1 = id === "match-5v5" ? 5 : 4;
+        const size1 = id === "match-5v5" ? 5 : id === "tournament-6" ? 3 : 4;
         const teams = rows.flat().length;
-        await expect(page.locator("[data-testid^=seat-]")).toHaveCount(teams * size1);
-        await expect(screen.locator("canvas")).toHaveCount(id === "match-5v5" ? 10 : teams);
+        await expect(page.locator("li[data-testid^=seat-]")).toHaveCount(teams * size1);
+        // Seat trends plus one WAN traffic chart per line (3 lines).
+        await expect(screen.getByTestId("screen-traffic").locator("canvas")).toHaveCount(3);
+        await expect(screen.locator("[data-testid^=team-] canvas")).toHaveCount(id === "match-5v5" ? 10 : teams);
+        // Every seat shows its address; no switch Ping or uptime on this screen.
+        await expect(screen.locator("[data-testid$=-ip]")).toHaveCount(teams * size1);
+        await expect(screen.getByTestId("infra-device-ping")).toHaveCount(0);
+        await expect(screen).not.toContainText(/运行|uptime|Up \d/i);
         await noOverflow(page, true);
-        await noTruncation(page, "[data-testid=screen-title]");
+        await noTruncation(page, "[data-testid=screen-title], [data-testid$=-ip]");
         await shot(page, `screen-tournament-${id}-${size}-${lang}`);
       }
       await ctx.close();
@@ -194,13 +213,23 @@ test("tournament screens: V1 layouts, team order, every seat trend, anomalies in
   // Anomalies keep their position: same order with and without loss.
   const { ctx, page } = await open(browser, "1080p", "zh-CN");
   await page.goto("/#/screen/tournament?layout=tournament-64-2layer");
-  await expect(page.locator("[data-testid^=seat-]")).toHaveCount(64);
-  const normal = await page.locator("[data-testid^=seat-]").evaluateAll((e) => e.map((x) => x.getAttribute("data-testid")));
+  await expect(page.locator("li[data-testid^=seat-]")).toHaveCount(64);
+  const normal = await page.locator("li[data-testid^=seat-]").evaluateAll((e) => e.map((x) => x.getAttribute("data-testid")));
   await page.goto("/#/screen/tournament?layout=tournament-64-2layer&scenario=playerLoss");
-  await expect(page.locator("[data-testid^=seat-]")).toHaveCount(64);
-  await expect(page.locator("[data-testid^=seat-][data-state=critical], [data-testid^=seat-][data-state=degraded]").first()).toBeVisible();
-  const lossy = await page.locator("[data-testid^=seat-]").evaluateAll((e) => e.map((x) => x.getAttribute("data-testid")));
+  await expect(page.locator("li[data-testid^=seat-]")).toHaveCount(64);
+  await expect(page.locator("li[data-testid^=seat-][data-state=critical], li[data-testid^=seat-][data-state=degraded]").first()).toBeVisible();
+  const lossy = await page.locator("li[data-testid^=seat-]").evaluateAll((e) => e.map((x) => x.getAttribute("data-testid")));
   expect(lossy).toEqual(normal);
+  // V1: a seat opens the latency analysis for that team/seat (address shown).
+  await expect(page.getByTestId("seat-1-1-ip")).toHaveText("192.0.2.101");
+  await page.goto("/#/screen/tournament?layout=tournament-6&scenario=playerLoss");
+  await expect(page.getByTestId("seat-5-2-ip")).toHaveText("192.0.2.114");
+  await page.getByTestId("seat-5-2-link").click();
+  await expect(page.getByTestId("view-diagnostics")).toBeVisible();
+  await expect(page.getByTestId("diag-team")).toHaveValue("5");
+  await expect(page.getByTestId("diag-seat")).toHaveValue("2");
+  await expect(page.getByTestId("diag-address")).toContainText("192.0.2.114");
+  await expect(page.getByTestId("diag-chart").locator("canvas")).toHaveCount(1);
   // The screen's own language: the operator stays zh-CN.
   await page.goto("/#/screen/tournament?layout=match-5v5&lang=en-US");
   await expect(page.getByTestId("screen-title")).toHaveText("5v5 match");

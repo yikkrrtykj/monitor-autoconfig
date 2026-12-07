@@ -177,6 +177,9 @@ test("big-screen language through a real Apply, Kiosk read and refresh", async (
   const kiosk = await kctx.newPage();
   await kiosk.goto(`/#kiosk=${token}`);
   await expect(kiosk.getByTestId("kiosk-language")).toHaveText("English");
+  // Kiosk is read only: seats show their address but link nowhere.
+  await expect(kiosk.locator("[data-testid$=-ip]").first()).toBeVisible();
+  await expect(kiosk.locator("[data-testid^=seat-][data-testid$=-link]")).toHaveCount(0);
   const shown = await (await kiosk.request.get("/api/v2/workspaces/demo/projections/bigscreen")).json();
   expect(shown.data.language).toBe("en-US");
   await kiosk.reload();

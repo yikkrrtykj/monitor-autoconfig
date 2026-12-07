@@ -1,10 +1,10 @@
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { Chart } from "../Chart";
 import { useFixture } from "../data";
 import { LAYOUTS, pingSeries, seats, teamName } from "../fixtures";
 import { fmtPct, fmtTime } from "../format";
-import { useTime } from "../time";
+import { setParam, useHashRoute, useTime } from "../time";
 import { Panel, SampleBadge } from "../ui";
 
 // Diagnostics: the V1 latency query (team / seat → latency and
@@ -21,10 +21,15 @@ export function DiagnosticsView() {
   const { t, i18n } = useTranslation();
   const f = useFixture();
   const time = useTime();
-  const layout = LAYOUTS[2] ?? LAYOUTS[0];
+  // team / seat / layout come from the URL so a big-screen seat links
+  // straight here (V1 /latency?team=&seat=), and the view can be shared.
+  const { params } = useHashRoute();
+  const layout = LAYOUTS.find((l) => l.id === params.get("layout")) ?? LAYOUTS[2] ?? LAYOUTS[0];
   const all = useMemo(() => (layout ? seats(f, layout) : []), [f, layout]);
-  const [team, setTeam] = useState(1);
-  const [seat, setSeat] = useState(1);
+  const team = Number(params.get("team") ?? 0) || (layout?.groups.flat()[0] ?? 1);
+  const seat = Math.min(Number(params.get("seat") ?? 0) || 1, layout?.teamSize ?? 1);
+  const setTeam = (n: number) => setParam("team", String(n));
+  const setSeat = (n: number) => setParam("seat", String(n));
   const s = all.find((x) => x.team === team && x.seat === seat);
   const ps = useMemo(() => (s ? pingSeries(f, `seat:${s.team}:${s.seat}`, 7 + (s.seat % 3), time.from, time.to, s.bad) : null), [f, s, time.from, time.to]);
   // Disconnections: runs of lost probes (≥ 3 in a row).
@@ -52,7 +57,7 @@ export function DiagnosticsView() {
             <label className="flex items-center gap-1">
               {t("proto.diag.team")}
               <select className={sel} value={team} onChange={(e) => setTeam(Number(e.target.value))} data-testid="diag-team">
-                {(layout?.groups.flat() ?? []).map((n) => (
+                {[...(layout?.groups.flat() ?? [])].sort((a, b) => a - b).map((n) => (
                   <option key={n} value={n}>
                     {teamName(n)}
                   </option>
@@ -76,7 +81,7 @@ export function DiagnosticsView() {
         {ps && s ? (
           <>
             <p className="mb-1 text-xs text-slate-400">
-              {s.player} · {s.address}
+              {s.player} · <span data-testid="diag-address">{t("proto.diag.address", { ip: s.address })}</span>
             </p>
             <Chart
               testId="diag-chart"

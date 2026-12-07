@@ -3,8 +3,8 @@ import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/utils";
 import { Chart } from "../Chart";
 import { useFixture } from "../data";
-import { LAYOUTS, pingSeries, seats, teamName, type Layout, type Seat, type State } from "../fixtures";
-import { fmtMs, fmtPct } from "../format";
+import { LAYOUTS, pingSeries, seats, teamName, wanSeries, type Layout, type Line, type Seat, type State } from "../fixtures";
+import { fmtBps, fmtMs, fmtPct, last } from "../format";
 import { useTime } from "../time";
 import { SampleBadge, StatePill, stateText } from "../ui";
 import { infraStates } from "./Infra";
@@ -14,6 +14,9 @@ import { infraStates } from "./Infra";
 // order never changes); infrastructure and player health are counted
 // separately. The screen fills the viewport height: chart heights follow
 // the space available instead of shrinking fonts. Read only, LIVE only.
+// Like V1, every seat shows its address and (outside Kiosk) opens the
+// latency analysis for that team/seat. WAN traffic is shown; switch Ping
+// and uptime are not (Owner: they belong to the Infra overview).
 
 const SEAT_COLORS = ["#38BDF8", "#F472B6", "#A3E635", "#FBBF24", "#C084FC"];
 
@@ -65,8 +68,15 @@ export function useNarrow(): boolean {
   return narrow;
 }
 
-function Team({ team, data, perSeat, narrow }: { team: number; data: SeatData[]; perSeat: boolean; narrow?: boolean }) {
+function latencyHref(seat: Seat, layoutId: string, scenario: string): string {
+  const q = new URLSearchParams({ team: String(seat.team), seat: String(seat.seat), layout: layoutId, ip: seat.address });
+  if (scenario !== "normal") q.set("scenario", scenario);
+  return `#/diag?${q.toString()}`;
+}
+
+function Team({ team, data, perSeat, narrow, layoutId, kiosk }: { team: number; data: SeatData[]; perSeat: boolean; narrow?: boolean; layoutId: string; kiosk?: boolean }) {
   const { t } = useTranslation();
+  const f = useFixture();
   const [chartBox, h] = useHeight<HTMLDivElement>();
   const worst = data.some((d) => d.state === "critical") ? "critical" : data.some((d) => d.state === "degraded") ? "degraded" : "normal";
   const chartH = Math.max(48, h - 4);
@@ -81,27 +91,43 @@ function Team({ team, data, perSeat, narrow }: { team: number; data: SeatData[];
         <StatePill state={worst} hideText={worst === "normal"} />
       </header>
       <ul className="grid gap-px px-1 py-0.5">
-        {data.map((d, i) => (
-          <li
-            key={d.seat.seat}
-            className={cn(
-              "grid grid-cols-[auto_auto_minmax(0,1fr)_auto_auto] items-center gap-x-1.5 rounded px-1 text-[clamp(11px,0.72vw,18px)] tabular-nums",
-              d.state === "critical" ? "bg-state-critical/15" : d.state === "degraded" ? "bg-state-degraded/10" : "",
-            )}
-            data-testid={`seat-${team}-${d.seat.seat}`}
-            data-state={d.state}
-          >
-            <span className="h-2 w-2 rounded-full" style={{ background: SEAT_COLORS[i] }} aria-hidden />
-            <span className="text-slate-500" aria-label={t("proto.screen.seat", { seat: d.seat.seat })}>
-              {d.seat.seat}
-            </span>
-            <span className="truncate text-slate-200" title={d.seat.player}>
-              {d.seat.player}
-            </span>
-            <span className={cn("text-right font-semibold", stateText[d.state])}>{d.seat.bound ? (d.cur === null ? t("proto.ping.reading.lost") : fmtMs(d.cur)) : t("proto.screen.unbound")}</span>
-            <span className="w-[3.6em] text-right text-slate-400">{fmtPct(d.loss, 0)}</span>
-          </li>
-        ))}
+        {data.map((d, i) => {
+          const label = t("proto.screen.openLatency", { player: d.seat.player, ip: d.seat.address });
+          const cells = (
+            <>
+              <span className="h-2 w-2 rounded-full" style={{ background: SEAT_COLORS[i] }} aria-hidden />
+              <span className="text-slate-500" aria-label={t("proto.screen.seat", { seat: d.seat.seat })}>
+                {d.seat.seat}
+              </span>
+              <span className="min-w-0 leading-tight">
+                <span className="block truncate text-slate-200">{d.seat.player}</span>
+                <span className="block truncate text-[0.82em] text-slate-500" data-testid={`seat-${team}-${d.seat.seat}-ip`}>
+                  {d.seat.address}
+                </span>
+              </span>
+              <span className={cn("text-right font-semibold", stateText[d.state])}>{d.seat.bound ? (d.cur === null ? t("proto.ping.reading.lost") : fmtMs(d.cur)) : t("proto.screen.unbound")}</span>
+              <span className="w-[3.6em] text-right text-slate-400">{fmtPct(d.loss, 0)}</span>
+            </>
+          );
+          const cls = cn(
+            "grid grid-cols-[auto_auto_minmax(0,1fr)_auto_auto] items-center gap-x-1.5 rounded px-1 text-[clamp(11px,0.72vw,18px)] tabular-nums",
+            d.state === "critical" ? "bg-state-critical/15" : d.state === "degraded" ? "bg-state-degraded/10" : "",
+          );
+          // Kiosk is read only: no navigation into the operator console.
+          return (
+            <li key={d.seat.seat} data-testid={`seat-${team}-${d.seat.seat}`} data-state={d.state}>
+              {kiosk ? (
+                <div className={cls} title={`${d.seat.player} ${d.seat.address}`}>
+                  {cells}
+                </div>
+              ) : (
+                <a className={cn(cls, "hover:bg-bg-2 focus-visible:outline focus-visible:outline-1 focus-visible:outline-sky-500")} href={latencyHref(d.seat, layoutId, f.scenario)} title={label} aria-label={label} data-testid={`seat-${team}-${d.seat.seat}-link`}>
+                  {cells}
+                </a>
+              )}
+            </li>
+          );
+        })}
       </ul>
       <div ref={chartBox} className={cn("min-h-0 flex-1 px-1 pb-1", perSeat ? "grid gap-1" : "")} style={perSeat ? { gridTemplateRows: `repeat(${data.length}, minmax(0,1fr))` } : undefined}>
         {h > 0 ? (
@@ -124,6 +150,27 @@ function Team({ team, data, perSeat, narrow }: { team: number; data: SeatData[];
         ) : null}
       </div>
     </section>
+  );
+}
+
+function WanStrip({ line }: { line: Line }) {
+  const { t } = useTranslation();
+  const f = useFixture();
+  const time = useTime();
+  const rx = useMemo(() => wanSeries(f, line, "rx", time.from, time.to), [f, line, time.from, time.to]);
+  const tx = useMemo(() => wanSeries(f, line, "tx", time.from, time.to), [f, line, time.from, time.to]);
+  return (
+    <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-x-2 rounded-md border border-bg-3 bg-bg-1 px-2 py-0.5" data-testid={`screen-wan-${line.id}`}>
+      <div className="text-[clamp(11px,0.72vw,18px)] tabular-nums">
+        <div className="font-semibold text-slate-100">
+          {line.name} <span className="font-normal text-slate-400">{line.isp}</span>
+        </div>
+        <div className="text-slate-300">
+          <span className="text-sky-400">{t("proto.infra.rx")}</span> {fmtBps(last(rx.v))} <span className="text-pink-400">{t("proto.infra.tx")}</span> {fmtBps(last(tx.v))}
+        </div>
+      </div>
+      <Chart t={rx.t} unit="bps" compact failed={rx.failed} height={34} series={[{ label: t("proto.infra.rx"), color: "#38BDF8", values: rx.v }, { label: t("proto.infra.tx"), color: "#F472B6", values: tx.v }]} />
+    </div>
   );
 }
 
@@ -181,11 +228,16 @@ export function TournamentScreen({ layoutId, kiosk, actions }: { layoutId: strin
           {actions}
         </span>
       </header>
+      <div className="grid gap-1" style={{ gridTemplateColumns: `repeat(${narrow ? 1 : f.lines.length}, minmax(0, 1fr))` }} data-testid="screen-traffic" aria-label={t("proto.screen.traffic")}>
+        {f.lines.map((l) => (
+          <WanStrip key={l.id} line={l} />
+        ))}
+      </div>
       <div className="grid min-h-0 flex-1 gap-1" style={narrow ? undefined : { gridTemplateRows: `repeat(${layout.groups.length}, minmax(0, 1fr))` }}>
         {layout.groups.map((row, ri) => (
           <div key={ri} className={cn("grid min-h-0 gap-1", narrow && "grid-cols-2")} style={narrow ? undefined : { gridTemplateColumns: `repeat(${row.length}, minmax(0, 1fr))` }} data-testid={`screen-row-${ri}`}>
             {row.map((team) => (
-              <Team key={team} team={team} data={data.get(team) ?? []} perSeat={layout.kind === "match"} narrow={narrow} />
+              <Team key={team} team={team} data={data.get(team) ?? []} perSeat={layout.kind === "match"} narrow={narrow} layoutId={layout.id} kiosk={kiosk} />
             ))}
           </div>
         ))}

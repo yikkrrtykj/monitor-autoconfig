@@ -20,7 +20,7 @@ const BASE: Record<PingGroup, number> = { Core: 0.8, FW: 1.1, "FW Unit": 1.2, IS
 
 export type Reading = "ok" | "lost" | "missing" | "unknown";
 
-function series(f: Fixture, p: PingTarget, from: number, to: number) {
+export function series(f: Fixture, p: PingTarget, from: number, to: number) {
   const s = pingSeries(f, p.id, BASE[p.group], from, to, p.group === "AP" && f.scenario === "playerLoss");
   if (f.scenario === "ispFault" && p.group === "ISP" && p.name.startsWith("WAN2")) {
     return { ...s, rtt: s.rtt.map(() => null), v: s.v.map(() => null), loss: s.loss.map(() => 1), jitter: s.jitter.map(() => null) };
@@ -28,7 +28,7 @@ function series(f: Fixture, p: PingTarget, from: number, to: number) {
   return s;
 }
 
-function stats(s: ReturnType<typeof series>) {
+export function stats(s: ReturnType<typeof series>) {
   const r = s.rtt.filter((x): x is number => x !== null);
   const l = s.loss.filter((x): x is number => x !== null);
   const sorted = [...r].sort((a, b) => a - b);
@@ -48,7 +48,7 @@ function stats(s: ReturnType<typeof series>) {
   };
 }
 
-function reading(s: ReturnType<typeof series>): Reading {
+export function reading(s: ReturnType<typeof series>): Reading {
   if (s.failed) return "unknown";
   const i = s.loss.length - 1;
   if (i < 0) return "missing";
@@ -57,7 +57,7 @@ function reading(s: ReturnType<typeof series>): Reading {
   return "ok";
 }
 
-function readingState(r: Reading, loss: number | null): State {
+export function readingState(r: Reading, loss: number | null): State {
   if (r === "unknown") return "unknown";
   if (r === "lost") return "critical";
   if (r === "missing") return "stale";

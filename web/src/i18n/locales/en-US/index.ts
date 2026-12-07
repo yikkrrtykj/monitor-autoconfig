@@ -311,6 +311,10 @@ const enUS: Messages = {
       sourceDown: "Source disconnected: SNMP/Prometheus not answering; shown as unknown, not zero",
     },
     infra: {
+      devicePing: "Device Ping · uptime",
+      devicePingNote: "Network devices and servers (V1 overview)",
+      uptime: "Up {{value}}",
+      recentRestart: "Recent restart",
       infraHealth: "Infrastructure health",
       devicesNormal: "Normal",
       devicesDegraded: "Degraded/stale",
@@ -319,6 +323,9 @@ const enUS: Messages = {
       sourcesOk: "Online",
       sourceDisconnected: "Disconnected",
       playersSeparate: "Player health is counted separately (Event)",
+      pingTitle: "Gateway and device Ping",
+      pingNote: "Fixed V1 group order; anomalies highlighted in place",
+      pingFullList: "Full list →",
       gateway: "Gateway",
       rx: "RX",
       tx: "TX",
@@ -416,6 +423,8 @@ const enUS: Messages = {
       playerHealth: "Players",
       enterFullscreen: "Fullscreen",
       exit: "Exit",
+      traffic: "WAN traffic",
+      openLatency: "{{player}} ({{ip}}): open latency analysis",
     },
     event: {
       layout: "Layout",
@@ -491,6 +500,7 @@ const enUS: Messages = {
       draftRecreated: "Import draft recreated",
     },
     diag: {
+      address: "Address {{ip}}",
       latency: "Latency query",
       team: "Team",
       seat: "Seat",

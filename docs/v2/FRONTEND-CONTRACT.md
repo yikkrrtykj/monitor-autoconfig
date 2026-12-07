@@ -9,7 +9,7 @@ Owner 批准的交互与视图合同。使用 [UI Design System](UI-DESIGN-SYSTE
 * **全站顶部导航（V2.0-D 修订，取消左侧导航栏）**：顶栏依次为 Workspace 选择、`赛事监控`、`Infra`、`Ping`、`拓扑`、`诊断工具`（`/latency`、`DHCP`、`iPerf3`）、`管理`（`/control`）、`System Health`，右侧为全局时间选择器、中英文切换与用户菜单。宽度不足 1280px 时导航收入菜单按钮、时间选择器换行到第二行，不出现横向滚动。
   * Workspace Overview 不再单列首页；默认进入 `Infra`。外部平台直达（UniFi Controller、Grafana）放在相应视图内的外链，不占顶栏。
   * 视图、Ping 分组与选择、拓扑选中对象、时间范围均写入 URL；切换语言保留这些状态，切换 Workspace 先取消旧范围请求并清空旧数据。
-* **V1 显示项移除（V2.0-D 修订）**：Infra 与所有大屏不再显示交换机 Ping 卡片与 Uptime 圆盘；FW VIP、ISP 网关和选手 Ping 趋势保留。`/ping` 页面仍按 V1 分组（Core、FW VIP、FW Units、ISP、Stage、Dist、Server、AP、Custom）提供全部探测目标，供诊断使用。
+* **赛事大屏显示范围（V2.0-D 修订，Owner 2026-12 确认）**：赛事机位大屏不显示交换机 Ping 与运行时长，保留出口（WAN）流量、基础设施健康徽章与全部选手 Ping 趋势。`Infra` 总览（含 `#/screen/infra` 大屏）保留 V1 总览的设备 Ping 与运行时长（网络设备与服务器），以紧凑卡片代替圆盘仪表。`/ping` 页面仍按 V1 分组（Core、FW VIP、FW Units、ISP、Stage、Dist、Server、AP、Custom）提供全部探测目标。
 * **非活跃 Workspace 警示**：查看历史归档或非当前主赛事 Workspace 时，顶栏常驻醒目只读/状态徽章。
 
 ### 4.2 三类显示模式与大屏安全边界
@@ -101,6 +101,7 @@ Owner 批准的交互与视图合同。使用 [UI Design System](UI-DESIGN-SYSTE
 | **05 · Devices Down** | 基础设施异常聚焦区（交换机、防火墙、ISP），严格沿用 V1 基础设施健康口径 | 常驻 |
 | **06 · Wireless Exceptions** | **轻量无线异常摘要**（如 `无线设备 24/25 Online` + 离线 AP 名称/双态原因/持续时长 + UniFi/Grafana 外链）；**独立统计展示，严禁改变基础设施健康分母** | Workspace 禁用无线时可隐藏；启用但无法取数时标 `Unknown / Stale` |
 | **07 · Gateway Status** | **完整保留 V1 内网核心、防火墙逻辑 VIP、物理成员及外网 ISP 网关分类**（不因双机表删除逻辑 VIP 探测）；展示 `RTT / RTT σ / LOSS`（Tooltip 标明窗口与样本数）；无独立探测证据时标 `Unconfigured / Unknown`，不复制单路数据伪造双机；**异常置顶，大屏禁分页** | 常驻 |
+| **07b · Device Ping / Uptime** | V1 总览的网络设备与服务器 Ping（RTT、丢包、趋势）与运行时长；近期重启高亮；数据源中断显示 `—`/Unknown，不补零 | 常驻（仅 Infra 总览，赛事机位大屏不显示） |
 | **08 · System Health Bar** | 底部自监控条：大屏仅显示更新时间、数据新鲜度、数据源健康与 SSE 状态（异常时高亮）；控制台可展开详情 | 常驻 |
 
 * **零流量 vs 采集失败**：接口在线无流量显示真实 `0.00 Mbps`；接口采集失败显示 `Unknown / Stale`，严禁补零。
@@ -116,9 +117,10 @@ Owner 批准的交互与视图合同。使用 [UI Design System](UI-DESIGN-SYSTE
 ### 5.3 赛事监控大屏（Tournament Bigscreen）
 
 按 V1 源码区分舞台排布、显示密度和视图类型：
-1. **V1 赛制与舞台物理排布（完整继承）**：布局 ID 沿用 V1 `BIGSCREEN_PAGES`：`match-5v5`（2 队 × 5）、`tournament-6`（即 Owner 所称 “6v6” 页，6 队 × 4，两排 3+3）及三种 64 人布局 **`tournament-64-2layer`**、**`tournament-64-233`**、**`tournament-64-332`** 及 5v5 等配置属于**舞台物理排布结构**。**必须严格保持按舞台物理顺序的队伍排布**，确保裁判与运维一眼定位战队；机位异常仅原地高对比高亮并汇总至顶栏，严禁打乱舞台队形。
+1. **V1 赛制与舞台物理排布（完整继承）**：布局 ID 沿用 V1 `BIGSCREEN_PAGES`：`match-5v5`（2 队 × 5）、`tournament-6`（6 队赛，两排 3+3；V1 为每队 4 人，V2 按 Owner 确认改为每队 3 人，用于三角洲行动、暗区突围等三人小队赛事）及三种 64 人布局 **`tournament-64-2layer`**、**`tournament-64-233`**、**`tournament-64-332`** 及 5v5 等配置属于**舞台物理排布结构**。**必须严格保持按舞台物理顺序的队伍排布**，确保裁判与运维一眼定位战队；机位异常仅原地高对比高亮并汇总至顶栏，严禁打乱舞台队形。
 2. **V2 显示密度与分辨率适配**：根据 1080p / 1440p / 4K 与实际观看距离设计独立大屏字号与间距 Token。
 3. **大屏视图类型**：赛事机位大屏、`/infra` 大屏、`/ping` 大屏，入口分别为 `#/screen/tournament?layout=…`、`#/screen/infra`、`#/screen/ping`，可带 `lang=` 使用大屏自身语言（不改操作员语言）。每个机位均显示 RTT 趋势；64 人布局每队一张 4 线图，5v5 每个机位一张图。全屏控制按钮位于大屏顶栏内，不遮挡时钟和数据。
+   * **机位信息与下钻（继承 V1）**：每个机位显示选手名、完整 IP、当前 RTT 与丢包；点击机位进入该队伍/机位的延迟分析（`#/diag?team=&seat=&layout=`，对应 V1 `/latency?team=&seat=`）。Kiosk 只读，机位不可点击。
 4. **Kiosk 只读**：Kiosk 令牌只能读取大屏投影，由服务端拒绝其他接口；页面不出现配置入口。
 * **容量与可读性底线**：正常规模一屏全显且禁止手动分页；若未来超大规模超出单屏物理可读字号下限，按舞台或业务拆分为独立大屏（或可选不隐藏持续故障的轮播），严禁无限缩字硬塞。
 * 顶栏严格分离 `基础设施健康` 与 `选手机位汇总` 双独立徽章。

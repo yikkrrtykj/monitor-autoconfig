@@ -4,16 +4,17 @@ import { ArrowDownLeft, ArrowUpRight, Wifi } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Chart } from "../Chart";
 import { useFixture } from "../data";
-import { gatewayState, wanSeries, type Fixture, type Line, type State } from "../fixtures";
-import { fmtBps, fmtPct, last } from "../format";
+import { gatewayState, uptimeFor, wanSeries, type Fixture, type Line, type PingTarget, type State } from "../fixtures";
+import { fmtBps, fmtDuration, fmtMs, fmtPct, last } from "../format";
+import { reading, readingState, series as pingSeriesFor, stats } from "./Ping";
 import { useTime } from "../time";
 import { Metric, Panel, SampleBadge, StatePill } from "../ui";
 
-// D-P01 Infra: core network at a glance. No switch Ping display and no
-// uptime dial (Owner 4.2): device reachability, alerting and collection
-// still run; only their display here is removed. WAN charts: RX/TX on one
-// axis, real time scale, cursor and box zoom; zero traffic and collection
-// failure are distinct.
+// D-P01 Infra: core network at a glance, including the V1 overview's
+// device Ping and uptime (network devices and servers) as compact tiles
+// instead of dials. Only the tournament screen omits switch Ping and
+// uptime. WAN charts: RX/TX on one axis, real time scale, cursor and box
+// zoom; zero traffic and collection failure are distinct.
 
 function worst(states: State[]): State {
   const order: State[] = ["critical", "degraded", "stale", "unknown", "unconfigured", "normal"];
@@ -29,6 +30,57 @@ export function infraStates(f: Fixture): State[] {
     ...f.tunnels.map((t) => t.state),
     ...f.vlans.map((v) => v.state),
   ];
+}
+
+// Device groups of the V1 overview Ping panel: network devices and servers.
+const DEVICE_GROUPS = new Set(["Core", "Stage", "Dist", "Server"]);
+
+export function deviceTargets(f: Fixture): PingTarget[] {
+  return f.ping.filter((p) => DEVICE_GROUPS.has(p.group));
+}
+
+function DevicePing({ screen }: { screen?: boolean }) {
+  const { t, i18n } = useTranslation();
+  const f = useFixture();
+  const time = useTime();
+  const rows = useMemo(
+    () =>
+      deviceTargets(f).map((p) => {
+        const s = pingSeriesFor(f, p, time.from, time.to);
+        const st = stats(s);
+        const r = reading(s);
+        return { p, s, st, r, state: readingState(r, st.loss), up: uptimeFor(f, p, time.now) };
+      }),
+    [f, time.from, time.to, time.now],
+  );
+  return (
+    <Panel testId="infra-device-ping" title={t("proto.infra.devicePing")} extra={<span>{t("proto.infra.devicePingNote")}</span>}>
+      <div className={cn("grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3", screen ? "2xl:grid-cols-7" : "2xl:grid-cols-6")}>
+        {rows.map(({ p, s, st, state, up }) => {
+          const recent = up !== null && up < 3600;
+          return (
+            <div key={p.id} className="min-w-0 rounded bg-bg-2 px-2 py-1" data-testid={`device-${p.id}`} data-state={state}>
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="truncate font-medium text-slate-100">{p.name}</span>
+                <StatePill state={state} />
+              </div>
+              <div className="flex flex-wrap items-baseline gap-x-2 text-[11px] tabular-nums text-slate-400">
+                <span>{p.address}</span>
+                <span className="font-semibold text-slate-200" data-testid={`device-${p.id}-rtt`}>
+                  {fmtMs(last(s.rtt))}
+                </span>
+                <span>{fmtPct(st.loss, 1)}</span>
+                <span className={cn(recent && "text-state-degraded")} data-testid={`device-${p.id}-uptime`} title={recent ? t("proto.infra.recentRestart") : undefined}>
+                  {t("proto.infra.uptime", { value: fmtDuration(up, i18n.language) })}
+                </span>
+              </div>
+              <Chart t={s.t} unit="ms" failed={s.failed} height={28} compact series={[{ label: p.name, color: "#38BDF8", values: s.rtt }]} />
+            </div>
+          );
+        })}
+      </div>
+    </Panel>
+  );
 }
 
 function Wan({ line, screen }: { line: Line; screen?: boolean }) {
@@ -119,6 +171,7 @@ export function InfraView({ screen }: { screen?: boolean }) {
         ))}
       </div>
 
+      <DevicePing screen={screen} />
       <div className="grid grid-cols-1 gap-2 md:grid-cols-2 2xl:grid-cols-4">
         <Panel testId="infra-firewall" title={t("proto.infra.firewall")} extra={<span>{t(f.firewall.mode === "single" ? "proto.infra.fwSingle" : "proto.infra.fwHa")}</span>}>
           <div className="mb-2 flex items-center justify-between gap-2 text-xs">
