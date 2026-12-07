@@ -555,6 +555,10 @@ const enUS: Messages = {
       preview: "Preview (the event view, fullscreen screen and Kiosk will look like this once applied)",
     },
     precheck: {
+      stagesTitle: "Readiness chain",
+      stage: { expected: "Expected seats", discovered: "Discovered seats", bound_ip: "Bound IP", published: "Published target", valid_sample: "Valid sample", real_loss: "Real loss", complete: "Chain complete" },
+      stageMissing: "missing: {{stage}}",
+      flag: { unverified_port: "Port unverified", source_fault: "Source fault" },
       modes: "Event view mode",
       mode: { live: "Live", precheck: "Pre-match check" },
       connected: "Connected {{n}} / {{total}}",
@@ -575,7 +579,7 @@ const enUS: Messages = {
       noPlayers: "Player monitoring is off: the pre-match check is not available",
       staticDiscovery: "Static seat configuration: only the Ping of configured addresses is checked; the port check does not apply",
       problemsTitle: "Seats not ready",
-      col: { seat: "Seat", reason: "Reason", port: "Switch port (description)", address: "Address", action: "What to check" },
+      col: { stage: "Stage", seat: "Seat", reason: "Reason", port: "Switch port (description)", address: "Address", action: "What to check" },
     },
     event: {
       configured: "Event layout: {{name}}",

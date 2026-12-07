@@ -4,7 +4,8 @@ import { Check } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { findLayout, rowsFor, teamName } from "@/live/layouts";
 import { domainView, useLive, useNow } from "@/live/live";
-import { seatReadiness, type PlayersView, type Readiness, type SeatReadiness } from "@/live/readiness";
+import { seatReadiness, STAGES, type PingFacts, type PlayersView, type Readiness, type SeatReadiness } from "@/live/readiness";
+import type { PingView } from "@/live/infra";
 import { statusOf, useStage } from "@/live/tournament";
 import { DataState } from "./Bigscreen";
 
@@ -36,6 +37,7 @@ export function ReadinessBoard({ ws }: { ws?: string }) {
   const stage = useStage(ws);
   const live = useLive(ws);
   const players = domainView<PlayersView>(live, "players", now);
+  const pingDomain = domainView<PingView>(live, "ping", now);
   const layout = findLayout(stage.data?.stage_layout);
   const rows = layout ? rowsFor(layout, stage.data?.stage_groups) : [];
   const discovery = players.body?.discovery ?? "";
@@ -44,15 +46,19 @@ export function ReadinessBoard({ ws }: { ws?: string }) {
     const bySeat = new Map<string, PlayersView["teams"][number]["seats"][number]>();
     for (const tm of players.body?.teams ?? []) for (const x of tm.seats) bySeat.set(`${tm.team}-${x.seat}`, x);
     const stale = players.status !== "valid";
+    const facts: PingFacts = {
+      reasons: new Map((pingDomain.body?.targets ?? []).filter((x) => x.job === "player-ping").map((x) => [x.key, x.reason])),
+      jobFault: pingDomain.status !== "valid" || !!pingDomain.body?.source_errors?.["player-ping"],
+    };
     const out: Seat[] = [];
     for (const team of layout.groups.flat())
       for (let seat = 1; seat <= layout.teamSize; seat++) {
-        const r = seatReadiness(team, seat, bySeat.get(`${team}-${seat}`), discovery);
+        const r = seatReadiness(team, seat, bySeat.get(`${team}-${seat}`), discovery, facts, !stale);
         // An expired view never confirms a seat as connected.
         out.push(stale && r.readiness === "ready" ? { ...r, readiness: "unknown" } : r);
       }
     return out;
-  }, [layout, players.body, players.status, discovery]);
+  }, [layout, players.body, players.status, discovery, pingDomain.body, pingDomain.status]);
   const byTeam = useMemo(() => {
     const m = new Map<number, Seat[]>();
     for (const s of all) m.set(s.team, [...(m.get(s.team) ?? []), s]);
@@ -88,6 +94,25 @@ export function ReadinessBoard({ ws }: { ws?: string }) {
           ))}
         </span>
       </header>
+      <section className="flex flex-wrap items-center gap-x-1 gap-y-1 text-[clamp(11px,0.8vw,18px)]" data-testid="precheck-stages" aria-label={t("proto.precheck.stagesTitle")}>
+        {STAGES.map((st, i) => {
+          const n = all.filter((s) => s.stage === "complete" || STAGES.indexOf(s.stage as (typeof STAGES)[number]) > i).length;
+          return (
+            <span key={st} className="inline-flex items-center gap-1">
+              {i ? <span className="text-slate-600" aria-hidden>→</span> : null}
+              <span className={cn("rounded border px-1.5 py-0.5 tabular-nums", n === all.length ? "border-state-normal/50 text-state-normal" : "border-state-degraded/60 text-state-degraded")} data-testid={`precheck-stage-${st}`} data-n={n}>
+                {t(`proto.precheck.stage.${st}`)} {n}/{all.length}
+              </span>
+            </span>
+          );
+        })}
+        <span className="ml-3 rounded border border-slate-500/60 px-1.5 py-0.5 tabular-nums text-slate-300" data-testid="precheck-flag-unverified_port" data-n={all.filter((s) => s.flags.unverified_port).length}>
+          {t("proto.precheck.flag.unverified_port")} {all.filter((s) => s.flags.unverified_port).length}
+        </span>
+        <span className="rounded border border-state-unknown/60 px-1.5 py-0.5 tabular-nums text-slate-300" data-testid="precheck-flag-source_fault" data-n={all.filter((s) => s.flags.source_fault).length}>
+          {t("proto.precheck.flag.source_fault")} {all.filter((s) => s.flags.source_fault).length}
+        </span>
+      </section>
       <p className="text-xs text-slate-400">{t("proto.precheck.hint")}</p>
       <p className="text-xs text-slate-500" data-testid="precheck-unverified">
         {discovery.startsWith("arp_fdb") ? t("proto.precheck.linkUnverified") : t("proto.precheck.staticDiscovery")}
@@ -114,6 +139,9 @@ export function ReadinessBoard({ ws }: { ws?: string }) {
                         title={`${teamName(s.team)} · ${s.seat}${s.port ? ` · ${s.port} "${s.description}"` : ""}${s.address ? ` · ${s.address}` : ""}`}
                         data-testid={`precheck-seat-${team}-${s.seat}`}
                         data-readiness={s.readiness}
+                        data-stage={s.stage}
+                        data-unverified={s.flags.unverified_port ? "true" : "false"}
+                        data-source-fault={s.flags.source_fault ? "true" : "false"}
                       >
                         <span className="text-[clamp(12px,0.9vw,22px)] font-semibold tabular-nums">{s.seat}</span>
                         <span className="w-full truncate text-[clamp(10px,0.65vw,15px)]">
@@ -137,6 +165,7 @@ export function ReadinessBoard({ ws }: { ws?: string }) {
                 <tr>
                   <th className="py-0.5 pr-3 font-normal">{t("proto.precheck.col.seat")}</th>
                   <th className="py-0.5 pr-3 font-normal">{t("proto.precheck.col.reason")}</th>
+                  <th className="py-0.5 pr-3 font-normal">{t("proto.precheck.col.stage")}</th>
                   <th className="py-0.5 pr-3 font-normal">{t("proto.precheck.col.port")}</th>
                   <th className="py-0.5 pr-3 font-normal">{t("proto.precheck.col.address")}</th>
                   <th className="py-0.5 font-normal">{t("proto.precheck.col.action")}</th>
@@ -149,6 +178,11 @@ export function ReadinessBoard({ ws }: { ws?: string }) {
                       {teamName(s.team)} · {s.seat}
                     </td>
                     <td className="py-0.5 pr-3 whitespace-nowrap">{t(`proto.precheck.reason.${s.readiness}`)}</td>
+                    <td className="py-0.5 pr-3 whitespace-nowrap" data-testid={`precheck-problem-stage-${s.team}-${s.seat}`}>
+                      {s.stage === "complete" ? t("proto.precheck.stage.complete") : t("proto.precheck.stageMissing", { stage: t(`proto.precheck.stage.${s.stage}`) })}
+                      {s.flags.unverified_port ? ` · ${t("proto.precheck.flag.unverified_port")}` : ""}
+                      {s.flags.source_fault ? ` · ${t("proto.precheck.flag.source_fault")}` : ""}
+                    </td>
                     <td className="py-0.5 pr-3 whitespace-nowrap">{s.port ? `${s.port} "${s.description}"` : "—"}</td>
                     <td className="py-0.5 pr-3 whitespace-nowrap">{s.address ?? "—"}</td>
                     <td className="py-0.5">{t(`proto.precheck.action.${s.readiness}` as "proto.precheck.action.link_down")}</td>

@@ -555,6 +555,10 @@ const zhCN = {
       preview: "预览（应用后赛事监控页、全屏大屏与 Kiosk 将显示为此样式）",
     },
     precheck: {
+      stagesTitle: "就绪链路",
+      stage: { expected: "应到座位", discovered: "已发现座位", bound_ip: "已绑定 IP", published: "已发布目标", valid_sample: "有效样本", real_loss: "真实丢包", complete: "链路完整" },
+      stageMissing: "缺：{{stage}}",
+      flag: { unverified_port: "端口未验证", source_fault: "数据源故障" },
       modes: "赛事监控模式",
       mode: { live: "比赛中", precheck: "赛前检查" },
       connected: "已连接 {{n}} / {{total}}",
@@ -575,7 +579,7 @@ const zhCN = {
       noPlayers: "未启用选手监控：无法进行赛前检查",
       staticDiscovery: "当前为静态座位配置：仅检查已配置地址的 Ping，端口检查不适用",
       problemsTitle: "未就绪座位",
-      col: { seat: "座位", reason: "原因", port: "交换机端口（描述）", address: "地址", action: "处理建议" },
+      col: { stage: "链路阶段", seat: "座位", reason: "原因", port: "交换机端口（描述）", address: "地址", action: "处理建议" },
     },
     event: {
       configured: "本场布局：{{name}}",

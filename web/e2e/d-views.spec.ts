@@ -318,6 +318,11 @@ test("event view is read-only for referees: it shows the applied layout; fullscr
   for (const id of ["event-edit-order", "event-change-layout", "team-order-editor", "event-preview"]) await expect(page.getByTestId(id)).toHaveCount(0);
   await expect(page.locator("[data-testid^=layout-]")).toHaveCount(0);
   await expect(page.getByTestId("open-screen-tournament")).not.toHaveAttribute("href", /layout=/);
+  // D-F04: the event view keeps the WAN panel and shows no switch Ping or
+  // uptime tiles; navigation stays on top (no permanent left rail).
+  await expect(page.getByTestId("screen-traffic")).toBeVisible();
+  await expect(page.locator("[data-testid^=device-]")).toHaveCount(0);
+  await expect(page.locator("aside nav, [data-testid=side-nav]")).toHaveCount(0);
   // D-R01: a URL cannot override the applied stage.
   await page.goto("/#/screen/tournament?ws=demo&layout=match-5v5");
   await expect(page.getByTestId("tournament-screen")).toHaveAttribute("data-layout", configured);
@@ -355,6 +360,20 @@ test("pre-match check on real discovery: ready seats, offline seat with its reas
   await expect(page.getByTestId("precheck-verdict")).toContainText("未就绪");
   // Static discovery cannot verify link state: said so.
   await expect(page.getByTestId("precheck-unverified")).toBeVisible();
+  // D-F05 readiness chain: every layout seat is expected; an undiscovered
+  // seat stops at "discovered"; probed seats reach a valid sample (loss
+  // needs 80 % of the 300 s window, so "real loss" may still be missing);
+  // static entries are never a verified port; no source fault here.
+  await expect(page.getByTestId("precheck-stage-expected")).toHaveAttribute("data-n", String(total));
+  await expect(page.getByTestId(`precheck-seat-${undiscoveredSeat(layout)}`)).toHaveAttribute("data-stage", "discovered");
+  for (const s of ["1-1", "2-1"]) {
+    await expect(page.getByTestId(`precheck-seat-${s}`)).toHaveAttribute("data-stage", /^(real_loss|complete)$/);
+    await expect(page.getByTestId(`precheck-seat-${s}`)).toHaveAttribute("data-unverified", "true");
+    await expect(page.getByTestId(`precheck-seat-${s}`)).toHaveAttribute("data-source-fault", "false");
+  }
+  expect(Number(await page.getByTestId("precheck-stage-valid_sample").getAttribute("data-n"))).toBeGreaterThanOrEqual(5);
+  await expect(page.getByTestId("precheck-flag-source_fault")).toHaveAttribute("data-n", "0");
+  await expect(page.getByTestId(`precheck-problem-stage-${undiscoveredSeat(layout)}`)).toContainText("已发现座位");
   // Teams in the stage order of the event layout.
   const order = await page.getByTestId("precheck-row-0").locator("[data-testid^=precheck-team-]").evaluateAll((els) => els.map((e) => Number(e.getAttribute("data-testid")?.split("-")[2])));
   expect(order).toEqual(V1_LAYOUTS[layout][0]);
