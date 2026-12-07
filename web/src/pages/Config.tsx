@@ -149,6 +149,9 @@ export function ConfigPage({ ws, onDirty }: { ws: string; onDirty?: (dirty: bool
     const p: PendingApply = { draft_id: draft.id, preflight_id: preflight.id, expected_revision: active.data.revision.revision, request_key: requestKey("ui-apply") };
     setPending(p);
     storeJSON(pendingKey, p);
+    // The previous operation's terminal state must not read as the result
+    // of this Apply while its request is in flight.
+    track(null);
     apply.mutate(p);
   };
   // The operation started by this browser tab is restored by its id after

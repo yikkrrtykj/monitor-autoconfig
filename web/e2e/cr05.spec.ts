@@ -164,8 +164,13 @@ test("big-screen language through a real Apply, Kiosk read and refresh", async (
     await expect(page.getByTestId("diff-table")).toContainText("/bigscreen/language");
     await page.getByTestId("run-preflight").click();
     await expect(page.getByTestId("preflight-result")).toHaveAttribute("data-ok", "true");
+    const tracked = page.getByTestId("tracked-operation");
+    const previous = (await tracked.count()) ? await tracked.getAttribute("data-op-id") : null;
     await page.getByTestId("apply").click();
-    await expect(page.getByTestId("tracked-operation")).toHaveAttribute("data-state", "applied", { timeout: 30_000 });
+    // This Apply's own operation, not the previous one's terminal state.
+    await expect(tracked).toHaveAttribute("data-op-id", /.+/, { timeout: 30_000 });
+    if (previous) await expect(tracked).not.toHaveAttribute("data-op-id", previous);
+    await expect(tracked).toHaveAttribute("data-state", "applied", { timeout: 30_000 });
   };
   await setLanguage("en-US");
   const csrf = await page.evaluate(() => sessionStorage.getItem("monitor.csrf"));
