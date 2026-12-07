@@ -20,8 +20,8 @@ type Managed struct {
 	// (never the file entry), reported as managed_revision_undecodable.
 	Undecodable bool
 	Collection  json.RawMessage
-	Infra      json.RawMessage
-	Monitor    json.RawMessage
+	Infra       json.RawMessage
+	Monitor     json.RawMessage
 }
 
 // ManagedConfigs returns the managed configuration of every active
@@ -75,7 +75,7 @@ type Loaded struct {
 	// revision, a revision after an error, or a Workspace that re-entered
 	// the plan (lifecycle re-enable).
 	LoadGen int64
-	Error    string
+	Error   string
 	// Configured is false when the loaded revision leaves the module off
 	// for the Workspace (nothing to publish: verification is not
 	// applicable).

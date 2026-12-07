@@ -5,12 +5,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,9 +33,27 @@ import (
 // stays authoritative for the Workspaces it names; the runtime applied
 // revision is recorded per module.
 func TestC4ManagedSectionDrivesRealRuntimes(t *testing.T) {
+	// The fake Prometheus answers every Ping request with live samples of
+	// the managed core target (Sampled needs a sample taken after the load,
+	// C-R03); other requests get empty vectors.
 	prom := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		q := r.FormValue("query")
+		if !strings.Contains(q, "probe_success") {
+			_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+			return
+		}
+		now := float64(time.Now().UnixMilli()) / 1000
+		var vals []string
+		for i := 10; i >= 0; i-- {
+			vals = append(vals, fmt.Sprintf(`[%.3f,"%s"]`, now-float64(i), "%s"))
+		}
+		series := func(name, extra, v string) string {
+			return fmt.Sprintf(`{"metric":{"__name__":"%s","job":"infra-core-ping","target_ip":"192.0.2.1"%s},"values":[%s]}`, name, extra,
+				strings.ReplaceAll(strings.Join(vals, ","), "%s", v))
+		}
+		_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"matrix","result":[`+
+			series("probe_success", "", "1")+","+series("probe_icmp_duration_seconds", `,"phase":"rtt"`, "0.002")+","+series("up", "", "1")+`]}}`)
 	}))
 	defer prom.Close()
 	dir := t.TempDir()
@@ -89,7 +109,7 @@ func TestC4ManagedSectionDrivesRealRuntimes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	act.Monitor = json.RawMessage(`{"targets":[{"job":"infra-core-ping","address":"192.0.2.10","name":"core"}],"custom":{}}`)
+	act.Monitor = json.RawMessage(`{"targets":[{"job":"infra-core-ping","address":"192.0.2.1","name":"core"}],"custom":{}}`)
 	body, _ := json.Marshal(act)
 	d, err := a.ConfigSvc.SaveDraft(context.Background(), g, "demo", wsconfig.SaveDraftRequest{Body: body})
 	if err != nil {
@@ -130,7 +150,7 @@ func TestC4ManagedSectionDrivesRealRuntimes(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 	pc, ok := a.Ping.Config("demo")
-	if !ok || len(pc.Targets) != 1 || pc.Targets[0].Address != "192.0.2.10" {
+	if !ok || len(pc.Targets) != 1 || pc.Targets[0].Address != "192.0.2.1" {
 		t.Fatalf("ping runtime config: %+v %v", pc, ok)
 	}
 	rr, err := a.ConfigSvc.RuntimeRevisions(context.Background(), "demo")
@@ -180,7 +200,7 @@ func TestC4ManagedSectionDrivesRealRuntimes(t *testing.T) {
 	if failed.ErrorReason != "runtime_load_failed" || failed.Steps["ping"].Error != "window_sync_failed" {
 		t.Fatalf("failed op: %+v", failed)
 	}
-	if pc, _ := a.Ping.Config("demo"); len(pc.Targets) != 1 || pc.Targets[0].Address != "192.0.2.10" {
+	if pc, _ := a.Ping.Config("demo"); len(pc.Targets) != 1 || pc.Targets[0].Address != "192.0.2.1" {
 		t.Fatalf("a target without persisted windows became effective: %+v", pc.Targets)
 	}
 	setSync(nil)
@@ -192,7 +212,7 @@ func TestC4ManagedSectionDrivesRealRuntimes(t *testing.T) {
 	if rec.State != wsconfig.OpRecovered || rec.ToRevision != op2.ToRevision+1 {
 		t.Fatalf("recovery: %+v", rec)
 	}
-	if pc, _ := a.Ping.Config("demo"); pc.Targets[0].Address != "192.0.2.10" {
+	if pc, _ := a.Ping.Config("demo"); pc.Targets[0].Address != "192.0.2.1" {
 		t.Fatalf("recovered runtime: %+v", pc.Targets)
 	}
 	if rr, _ := a.ConfigSvc.RuntimeRevisions(context.Background(), "demo"); rr[0].AppliedRevision != rec.ToRevision {
@@ -203,7 +223,7 @@ func TestC4ManagedSectionDrivesRealRuntimes(t *testing.T) {
 	// reports the failure for that revision (never a partial plan).
 	bad := map[string]wsconfig.Managed{"demo": {Revision: 99, Monitor: json.RawMessage(`{"targets":[{"job":"infra-core-ping","address":"bad"}],"custom":{}}`)}}
 	cfgs, revs, errs := a.composeMonitor(nil, bad)
-	if len(cfgs) != 1 || cfgs[0].Targets[0].Address != "192.0.2.10" || errs["demo"] != "monitor_rejected" || revs["demo"] != 99 {
+	if len(cfgs) != 1 || cfgs[0].Targets[0].Address != "192.0.2.1" || errs["demo"] != "monitor_rejected" || revs["demo"] != 99 {
 		t.Fatalf("rejected section: %+v %v %v", cfgs, revs, errs)
 	}
 	// The runtime file stays authoritative for the Workspaces it names when
@@ -229,7 +249,7 @@ func TestC4ManagedSectionDrivesRealRuntimes(t *testing.T) {
 	}
 	execSQL(`ALTER TABLE workspace_config RENAME TO workspace_config_unreadable`)
 	a.applyMonitorFile(context.Background())
-	if pc, _ := a.Ping.Config("demo"); len(pc.Targets) != 1 || pc.Targets[0].Address != "192.0.2.10" {
+	if pc, _ := a.Ping.Config("demo"); len(pc.Targets) != 1 || pc.Targets[0].Address != "192.0.2.1" {
 		t.Fatalf("DB read failure fell back to the file: %+v", pc.Targets)
 	}
 	if l, _ := a.Loaded.Get("ping", "demo"); l.Error != ReasonManagedReadFailed {
@@ -239,7 +259,7 @@ func TestC4ManagedSectionDrivesRealRuntimes(t *testing.T) {
 	// An undecodable active revision keeps the current plan as well.
 	execSQL(`UPDATE workspace_config SET body='{"schema_version":2,"unknown":1}' WHERE workspace_id='demo' AND revision=(SELECT config_revision FROM workspaces WHERE id='demo')`)
 	a.applyMonitorFile(context.Background())
-	if pc, _ := a.Ping.Config("demo"); len(pc.Targets) != 1 || pc.Targets[0].Address != "192.0.2.10" {
+	if pc, _ := a.Ping.Config("demo"); len(pc.Targets) != 1 || pc.Targets[0].Address != "192.0.2.1" {
 		t.Fatalf("undecodable revision fell back to the file: %+v", pc.Targets)
 	}
 	if l, _ := a.Loaded.Get("ping", "demo"); l.Error != ReasonManagedUndecodable {

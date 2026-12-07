@@ -345,7 +345,18 @@ func (a *App) configDrivers() map[string]wsconfig.Driver {
 			verify: func(ws string, l wsconfig.Loaded) (string, string) {
 				v, ok := a.Ping.Get(ws)
 				pub := ok && computedSince(v.ComputedAt, l)
-				return step(pub), step(pub && len(v.SourceErrors) == 0)
+				// Sampled: a target holds a sample taken after the load; a
+				// snapshot whose targets are all Unknown is no evidence.
+				sampled := false
+				if ok {
+					for _, r := range v.Targets {
+						if r.SampleAt != nil && computedSince(*r.SampleAt, l) {
+							sampled = true
+							break
+						}
+					}
+				}
+				return step(pub), step(pub && len(v.SourceErrors) == 0 && sampled)
 			}}
 		out["ping"] = configDriver{a: a, module: "ping", apply: a.applyMonitorFile, verify: out["ping"].(configDriver).verify,
 			revoked: func(ws string) bool { _, ok := a.Ping.Get(ws); return !ok }}
