@@ -110,12 +110,11 @@ func TestCR04V1ImportEndToEnd(t *testing.T) {
 		t.Fatalf("candidate %+v", cand)
 	}
 	g := a.Auth.TrustedGuard(adm, auth.ActionConfigWrite).WithStates(workspace.StateActive, workspace.StateDisabled)
-	base, rev, err := a.ConfigSvc.Active(bg, ws)
+	_, rev, err := a.ConfigSvc.Active(bg, ws)
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := json.Marshal(wsconfig.FromV1(base, plan))
-	d, err := a.ConfigSvc.SaveDraft(bg, g, ws, wsconfig.SaveDraftRequest{Body: body, BaseRevision: rev.Revision})
+	d, err := a.ConfigSvc.ImportDraft(bg, g, ws)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +166,7 @@ func TestCR04V1ImportEndToEnd(t *testing.T) {
 	_ = json.Unmarshal(cur.Body.Infra, &inf)
 	inf["firewall"].(map[string]any)["ha_mode"] = "active_standby"
 	cur.Body.Infra, _ = json.Marshal(inf)
-	body, _ = json.Marshal(cur.Body)
+	body, _ := json.Marshal(cur.Body)
 	d, err = a.ConfigSvc.SaveDraft(bg, g, ws, wsconfig.SaveDraftRequest{ID: d.ID, ExpectedVersion: cur.Version, Body: body})
 	if err != nil {
 		t.Fatal(err)

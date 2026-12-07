@@ -400,11 +400,14 @@ func (a *App) newConfig() {
 	}
 	a.Exec = &wsconfig.Executor{Store: a.Store, Audit: a.Auth.SystemAudit, OnRevision: onRevision}
 	a.ConfigSvc = &wsconfig.Service{Store: a.Store, Sealer: keyringSealer{a.Keys}, Env: collect.OSEnv(), Kick: a.Exec.Kick, OnRevision: onRevision}
-	a.Workspaces.OnLifecycleTx(func(ctx context.Context, tx *sql.Tx, ws, _, _ string, _ int64, now time.Time) error {
-		return wsconfig.CancelInFlightTx(ctx, tx, ws, now)
-	})
+	// The import gate decides before any side effect of the transition: a
+	// refused enable reports the import operation's real state (the
+	// in-flight cancellation below would otherwise be seen as "failed").
 	a.Workspaces.OnLifecycleTx(func(ctx context.Context, tx *sql.Tx, ws, _, to string, _ int64, _ time.Time) error {
 		return v1import.EnableGateTx(ctx, tx, ws, to)
+	})
+	a.Workspaces.OnLifecycleTx(func(ctx context.Context, tx *sql.Tx, ws, _, _ string, _ int64, now time.Time) error {
+		return wsconfig.CancelInFlightTx(ctx, tx, ws, now)
 	})
 }
 

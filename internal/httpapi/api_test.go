@@ -275,11 +275,11 @@ func setup(t *testing.T) *env {
 	exec := &wsconfig.Executor{Store: store, Audit: authService.SystemAudit, Drivers: map[string]wsconfig.Driver{}}
 	cfgSvc := &wsconfig.Service{Store: store, Sealer: testSealer{}, Env: collect.Env{Getenv: func(string) string { return "" },
 		ReadFile: func(string) ([]byte, error) { return nil, os.ErrNotExist }, Stat: func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }}}
-	ws.OnLifecycleTx(func(ctx context.Context, tx *sql.Tx, id, _, _ string, _ int64, now time.Time) error {
-		return wsconfig.CancelInFlightTx(ctx, tx, id, now)
-	})
 	ws.OnLifecycleTx(func(ctx context.Context, tx *sql.Tx, id, _, to string, _ int64, _ time.Time) error {
 		return v1import.EnableGateTx(ctx, tx, id, to)
+	})
+	ws.OnLifecycleTx(func(ctx context.Context, tx *sql.Tx, id, _, _ string, _ int64, now time.Time) error {
+		return wsconfig.CancelInFlightTx(ctx, tx, id, now)
 	})
 	api := httpapi.New(httpapi.Deps{Store: store, Auth: authService, Workspaces: ws, Inventory: a.Inventory, Config: cfgSvc,
 		Snapshots: a.Snapshots, Logger: logger, Ready: func(context.Context) map[string]string { return map[string]string{"storage": "ok"} }})

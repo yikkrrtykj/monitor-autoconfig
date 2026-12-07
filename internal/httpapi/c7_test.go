@@ -58,6 +58,20 @@ func TestC7V1ImportCandidate(t *testing.T) {
 	if refused["error"].(map[string]any)["reason"] != "import_review_required" {
 		t.Fatalf("enable before review: %v", refused)
 	}
+	// Recovery path: the import draft is recreated from the stored plan
+	// (Admin only); the newest draft replaces the earlier one as the review.
+	// An operator without a grant on the candidate does not see it.
+	op.do("POST", "/api/v2/workspaces/v1-candidate/imports/v1/draft", nil, 404, csrf(op)...)
+	op.do("POST", "/api/v2/workspaces/demo/imports/v1/draft", nil, 403, csrf(op)...)
+	again := data(root.do("POST", "/api/v2/workspaces/v1-candidate/imports/v1/draft", nil, 201, csrf(root)...))
+	if again["id"] == "" || again["id"] == draft["id"] {
+		t.Fatalf("recreated draft: %v", again)
+	}
+	refused = root.do("POST", "/api/v2/workspaces/v1-candidate/lifecycle/transitions", map[string]any{"to": "active", "expected_generation": 1}, 409, csrf(root)...)
+	if p := refused["error"].(map[string]any)["params"]; p == nil || p.(map[string]any)["review"] != "not_applied" {
+		t.Fatalf("gate after recreation: %v", refused)
+	}
+	root.do("POST", "/api/v2/workspaces/demo/imports/v1/draft", nil, 404, csrf(root)...)
 
 	cmp := data(root.do("GET", "/api/v2/workspaces/demo/config/compare?with=v1-candidate", nil, 200))
 	if cmp["candidate"].(map[string]any)["workspace_id"] != "v1-candidate" || cmp["diff"].(map[string]any)["total"].(float64) == 0 {

@@ -5104,7 +5104,7 @@
                         },
                         "draft_error": {
                           "type": "string",
-                          "description": "stable reason when the import draft could not be saved (the disabled candidate exists)"
+                          "description": "stable reason when the import draft could not be saved (the disabled candidate exists; recreate it with POST /api/v2/workspaces/{ws}/imports/v1/draft)"
                         }
                       },
                       "additionalProperties": false,
@@ -5166,6 +5166,73 @@
             }
           }
         }
+      }
+    },
+    "/api/v2/workspaces/{ws}/imports/v1/draft": {
+      "post": {
+        "operationId": "recreateV1ImportDraft",
+        "description": "Recreates the importing Admin's V1 import draft of a candidate from the latest stored import plan on the active revision (recovery when the draft could not be created, was deleted, or its Apply failed). Only applying the newest import draft (operation applied) releases the enable gate (import_review_required, detail review: draft_missing / not_applied / operation_<state>).",
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ConfigDraft"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "instance.workspace.manage",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
       }
     },
     "/api/v2/workspaces/{ws}/config/compare": {

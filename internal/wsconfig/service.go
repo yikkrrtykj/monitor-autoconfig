@@ -16,6 +16,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/v1import"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
 )
 
@@ -231,6 +232,54 @@ func (s *Service) SaveDraft(ctx context.Context, g Guard, ws string, req SaveDra
 		if err := g.Authorize(ctx, tx, ws); err != nil {
 			return err
 		}
+		var err error
+		out, err = s.saveDraftTx(ctx, tx, g, ws, req, cand, now)
+		return err
+	})
+	return out, err
+}
+
+// ImportDraft creates the importing Admin's import draft of a V1 import
+// candidate (C-R04): the Schema 2 aggregate converted from the latest
+// import run's stored plan on the active revision, linked to that run in
+// the same transaction. Only applying this draft releases the enable gate
+// (v1import.EnableGateTx). Called again it recreates the draft — after a
+// failed draft creation, a deleted draft, a failed or recovered import
+// Apply, or a CLI import — and the new draft replaces the earlier link.
+func (s *Service) ImportDraft(ctx context.Context, g Guard, ws string) (Draft, error) {
+	now := s.now()
+	var out Draft
+	err := s.Store.Write(ctx, func(tx *sql.Tx) error {
+		if err := g.Authorize(ctx, tx, ws); err != nil {
+			return err
+		}
+		run, plan, err := v1import.LatestPlanTx(ctx, tx, ws)
+		if err != nil {
+			return err
+		}
+		base, _, err := ActiveTx(ctx, tx, ws)
+		if err != nil {
+			return err
+		}
+		raw, err := json.Marshal(FromV1(base, plan))
+		if err != nil {
+			return err
+		}
+		cand, err := DecodeStrict(raw)
+		if err != nil {
+			return apperr.Wrap(apperr.CodeIntegrity, "converted import is not a valid configuration document", err)
+		}
+		if out, err = s.saveDraftTx(ctx, tx, g, ws, SaveDraftRequest{}, cand, now); err != nil {
+			return err
+		}
+		return v1import.LinkDraftTx(ctx, tx, ws, run, out.ID)
+	})
+	return out, err
+}
+
+func (s *Service) saveDraftTx(ctx context.Context, tx *sql.Tx, g Guard, ws string, req SaveDraftRequest, cand Aggregate, now time.Time) (Draft, error) {
+	var out Draft
+	err := func() error {
 		var prior Aggregate
 		var base int
 		version := 1
@@ -308,7 +357,7 @@ func (s *Service) SaveDraft(ctx context.Context, g Guard, ws string, req SaveDra
 		}
 		out = Draft{ID: id, WorkspaceID: ws, Owner: draftOwner(g), BaseRevision: base, Version: version, Digest: digest, Body: red, CreatedAt: created, UpdatedAt: nowTS}
 		return nil
-	})
+	}()
 	return out, err
 }
 
@@ -857,6 +906,10 @@ func (s *Service) Apply(ctx context.Context, g Guard, ws string, req ApplyReques
 		}
 		op, err = insertOpTx(ctx, tx, ws, "apply", "", req.RequestKey, req.digest(), act.Revision, next, lc.Generation, modules, g.Actor(), auditSeq, now)
 		if err != nil {
+			return err
+		}
+		// Applying a V1 import draft is the import review (enable gate).
+		if err := v1import.BindApplyTx(ctx, tx, ws, req.DraftID, op.ID); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM config_drafts WHERE workspace_id=? AND id=?`, ws, req.DraftID); err != nil {

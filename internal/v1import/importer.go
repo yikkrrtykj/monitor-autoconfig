@@ -495,40 +495,97 @@ func writeImportTx(ctx context.Context, tx *sql.Tx, id, runID string, plan Plan,
 }
 
 // ReasonImportReviewRequired refuses enabling a V1 import candidate whose
-// conversion has unresolved critical rows and that no reviewed revision
-// has been applied to since the import.
+// import draft (the converted Schema 2 aggregate) has not been applied.
 const ReasonImportReviewRequired = "import_review_required"
 
+// Review states of the latest import run (detail "review" of
+// import_review_required).
+const (
+	ReviewDraftMissing = "draft_missing" // no import draft linked (creation failed, CLI import)
+	ReviewNotApplied   = "not_applied"   // the import draft has not been applied
+)
+
+// latestRunSQL selects the id of the Workspace's latest import run.
+const latestRunSQL = `SELECT id FROM import_runs WHERE workspace_id=? ORDER BY created_at DESC, id DESC LIMIT 1`
+
+// LatestPlanTx returns the latest import run of ws and its stored plan
+// (the import report is the plan; V1 credentials were never part of it).
+func LatestPlanTx(ctx context.Context, tx *sql.Tx, ws string) (string, Plan, error) {
+	var id, report string
+	err := tx.QueryRowContext(ctx, `SELECT id, report FROM import_runs WHERE workspace_id=? ORDER BY created_at DESC, id DESC LIMIT 1`, ws).Scan(&id, &report)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", Plan{}, apperr.Reasoned(apperr.CodeNotFound, "import_not_found", "the Workspace has no V1 import", nil)
+	}
+	if err != nil {
+		return "", Plan{}, err
+	}
+	var p Plan
+	if err := json.Unmarshal([]byte(report), &p); err != nil {
+		return "", Plan{}, apperr.Wrap(apperr.CodeIntegrity, "stored import report is invalid", err)
+	}
+	return id, p, nil
+}
+
+// LinkDraftTx records draftID as the import draft of run (replacing an
+// earlier one and its operation): only applying this draft releases the
+// enable gate.
+func LinkDraftTx(ctx context.Context, tx *sql.Tx, ws, run, draftID string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE import_runs SET report=json_remove(json_set(report, '$.review.draft_id', ?), '$.review.operation_id')
+		WHERE workspace_id=? AND id=?`, draftID, ws, run)
+	return err
+}
+
+// BindApplyTx records, in the Apply transaction, that operation op applies
+// the latest import run's draft draftID. Any other draft is not an import
+// review and changes nothing.
+func BindApplyTx(ctx context.Context, tx *sql.Tx, ws, draftID, op string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE import_runs SET report=json_set(report, '$.review.operation_id', ?)
+		WHERE workspace_id=? AND id=(`+latestRunSQL+`) AND json_extract(report, '$.review.draft_id')=?`, op, ws, ws, draftID)
+	return err
+}
+
 // EnableGateTx is the lifecycle in-transaction hook of V1 import
-// candidates (C-R04): enabling is refused while the latest import run of
-// the Workspace reports critical rows (conflicts, missing HA mode or
-// credentials, ...) and no configuration revision has been applied
-// (pre-flight passed, operation Applied) after that import.
+// candidates (C-R04): enabling is refused until the latest import run's
+// own import draft — the converted Schema 2 aggregate, with its critical
+// rows completed so its pre-flight passed — has been applied (operation
+// Applied). Neither an unrelated Apply nor a conversion without critical
+// rows releases it: otherwise the candidate would run without the imported
+// configuration. A failed or recovered import Apply keeps it closed; the
+// import draft is then recreated from the stored plan.
 func EnableGateTx(ctx context.Context, tx *sql.Tx, ws, to string) error {
 	if to != "active" {
 		return nil
 	}
 	var blocking int
-	var created string
-	err := tx.QueryRowContext(ctx, `SELECT ifnull(json_extract(report, '$.conversion.blocking'), 0), created_at FROM import_runs
-		WHERE workspace_id=? ORDER BY created_at DESC LIMIT 1`, ws).Scan(&blocking, &created)
+	var draftID, opID sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT ifnull(json_extract(report, '$.conversion.blocking'), 0), json_extract(report, '$.review.draft_id'),
+		json_extract(report, '$.review.operation_id') FROM import_runs WHERE workspace_id=? ORDER BY created_at DESC, id DESC LIMIT 1`, ws).Scan(&blocking, &draftID, &opID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if blocking == 0 {
-		return nil
+	refuse := func(review string) error {
+		return apperr.Reasoned(apperr.CodeConflict, ReasonImportReviewRequired,
+			"the V1 import draft has not been applied: review it, pass pre-flight and apply it first", map[string]any{"blocking": blocking, "review": review})
 	}
-	var applied int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM config_operations WHERE workspace_id=? AND state='applied' AND created_at >= ?`,
-		ws, created).Scan(&applied); err != nil {
+	if !draftID.Valid || draftID.String == "" {
+		return refuse(ReviewDraftMissing)
+	}
+	if !opID.Valid {
+		return refuse(ReviewNotApplied)
+	}
+	var state string
+	err = tx.QueryRowContext(ctx, `SELECT state FROM config_operations WHERE workspace_id=? AND id=? AND kind='apply'`, ws, opID.String).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return refuse(ReviewNotApplied)
+	}
+	if err != nil {
 		return err
 	}
-	if applied == 0 {
-		return apperr.Reasoned(apperr.CodeConflict, ReasonImportReviewRequired,
-			"the V1 import has unresolved critical items: review the import draft, pass pre-flight and apply it first", map[string]any{"blocking": blocking})
+	if state != "applied" {
+		return refuse("operation_" + state)
 	}
 	return nil
 }

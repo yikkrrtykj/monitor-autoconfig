@@ -63,7 +63,7 @@ func (d *fakeDriver) Verify(_ context.Context, _ string, rev int, _ time.Time) w
 	return wsconfig.Verification{Loaded: wsconfig.StepDone, Published: wsconfig.StepDone, Sampled: wsconfig.StepDone}
 }
 
-func newFx(t *testing.T) *fx {
+func newFx(t *testing.T, before ...workspace.TxHook) *fx {
 	t.Helper()
 	ctx := context.Background()
 	f := &fx{st: testutil.Store(t), now: time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC), drv: &fakeDriver{}}
@@ -81,6 +81,9 @@ func newFx(t *testing.T) *fx {
 	f.svc = &wsconfig.Service{Store: f.st, Sealer: testSealer{}, Env: env, Now: clock}
 	f.exec = &wsconfig.Executor{Store: f.st, Now: clock, Drivers: map[string]wsconfig.Driver{"ping": f.drv, "players": f.drv, "topology": f.drv},
 		Audit: a.SystemAudit, MaxRechecks: 2, RecheckBackoff: 10 * time.Second, Interval: time.Second}
+	for _, h := range before {
+		f.ws.OnLifecycleTx(h)
+	}
 	f.ws.OnLifecycleTx(func(ctx context.Context, tx *sql.Tx, ws, _, _ string, _ int64, now time.Time) error {
 		return wsconfig.CancelInFlightTx(ctx, tx, ws, now)
 	})

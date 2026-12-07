@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"encoding/json"
 	"net/http"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
@@ -23,6 +22,7 @@ func importRoutes(s *Server) []Route {
 		{Method: "POST", Path: "/api/v2/imports/v1", Scope: ScopeInstance, Action: auth.ActionWorkspaceCreate, Handler: s.importCandidate},
 		{Method: "POST", Path: "/api/v2/templates", Scope: ScopeInstance, Action: auth.ActionWorkspaceCreate, Handler: s.saveTemplate},
 		{Method: "POST", Path: "/api/v2/workspaces/from-template", Scope: ScopeInstance, Action: auth.ActionWorkspaceCreate, Handler: s.fromTemplate},
+		{Method: "POST", Path: "/api/v2/workspaces/{ws}/imports/v1/draft", Scope: ScopeWorkspace, Action: auth.ActionWorkspaceManage, Handler: s.recreateImportDraft},
 		{Method: "GET", Path: "/api/v2/workspaces/{ws}/config/compare", Scope: ScopeWorkspace, Action: auth.ActionWorkspaceManage, Handler: s.configCompare},
 	}
 }
@@ -108,16 +108,25 @@ func (s *Server) importCandidate(w http.ResponseWriter, r *http.Request, rc *req
 	return nil
 }
 
-func (s *Server) importDraft(r *http.Request, rc *requestContext, svc *wsconfig.Service, ws string, plan v1import.Plan) (wsconfig.Draft, error) {
-	base, rev, err := svc.Active(r.Context(), ws)
+func (s *Server) importDraft(r *http.Request, rc *requestContext, svc *wsconfig.Service, ws string, _ v1import.Plan) (wsconfig.Draft, error) {
+	return svc.ImportDraft(r.Context(), s.configGuard(rc), ws)
+}
+
+// recreateImportDraft recreates the V1 import draft of a candidate from
+// its stored import plan (Admin): the recovery path when the draft could
+// not be created, was deleted, or its Apply failed or was recovered. Only
+// applying the newest import draft releases the enable gate.
+func (s *Server) recreateImportDraft(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
+	svc, err := s.configSvc()
 	if err != nil {
-		return wsconfig.Draft{}, err
+		return err
 	}
-	body, err := json.Marshal(wsconfig.FromV1(base, plan))
+	d, err := svc.ImportDraft(r.Context(), s.configGuard(rc), rc.ws)
 	if err != nil {
-		return wsconfig.Draft{}, err
+		return err
 	}
-	return svc.SaveDraft(r.Context(), s.configGuard(rc), ws, wsconfig.SaveDraftRequest{Body: body, BaseRevision: rev.Revision})
+	writeJSON(w, http.StatusCreated, envelope{Data: d})
+	return nil
 }
 
 func (s *Server) configCompare(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
