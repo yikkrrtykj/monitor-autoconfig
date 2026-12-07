@@ -61,6 +61,7 @@ function WanPanel({ line, screen }: { line: WanLine; screen?: boolean }) {
         t={chart.t}
         unit="bps"
         failed={failed}
+        failedText={line.state === "unbound" ? t("proto.infra.unbound") : undefined}
         height={screen ? 170 : 140}
         series={[
           { label: t("proto.infra.rx"), color: "#38BDF8", values: chart.values[0] ?? [] },

@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/utils";
-import { flatten, useHistory, useHistoryMany, MAX_TARGETS, type Flat, type HistorySeries } from "@/live/history";
+import { flatten, useHistory, useHistoryMany, windowOf, MAX_TARGETS, type Flat, type HistorySeries } from "@/live/history";
 import { dash, pingState, type PingResult, type PingView as PingBody } from "@/live/infra";
 import { domainView, useLive, useNow } from "@/live/live";
 import { Chart } from "../Chart";
@@ -58,7 +58,7 @@ export function flatStats(f: Flat) {
   };
 }
 
-function Card({ p, hist, selected, onToggle, disabled }: { p: PingResult; hist?: HistorySeries; selected: boolean; onToggle: () => void; disabled: boolean }) {
+function Card({ p, hist, range, selected, onToggle, disabled }: { p: PingResult; hist?: HistorySeries; range?: [number, number]; selected: boolean; onToggle: () => void; disabled: boolean }) {
   const { t } = useTranslation();
   const r = reading(p);
   const state = pingState(p.state);
@@ -94,6 +94,7 @@ function Card({ p, hist, selected, onToggle, disabled }: { p: PingResult; hist?:
       </div>
       <Chart
         t={f.t}
+        range={range}
         unit="ms"
         compact
         height={46}
@@ -145,13 +146,14 @@ function Compare({ ws, targets }: { ws?: string; targets: PingResult[] }) {
           <div className="grid grid-cols-1 gap-2 xl:grid-cols-2">
             <div className="min-w-0">
               <h3 className="mb-1 text-xs text-slate-400">{t("proto.ping.rttTrend")}</h3>
-              <Chart testId="ping-compare-rtt" t={tt} unit="ms" height={190} series={all.map(({ p, f }, i) => ({ label: p.name, color: COLORS[i] ?? "#94A3B8", values: on(f, f.rtt) }))} />
+              <Chart testId="ping-compare-rtt" t={tt} range={windowOf(hist.data)} unit="ms" height={190} series={all.map(({ p, f }, i) => ({ label: p.name, color: COLORS[i] ?? "#94A3B8", values: on(f, f.rtt) }))} />
             </div>
             <div className="min-w-0">
               <h3 className="mb-1 text-xs text-slate-400">{t("proto.ping.lossPulses")}</h3>
               <Chart
                 testId="ping-compare-loss"
                 t={tt}
+                range={windowOf(hist.data)}
                 unit="ratio"
                 height={190}
                 series={all.map(({ p, f }, i) => ({ label: `${p.name} ${t("proto.ping.loss")}`, color: COLORS[i] ?? "#94A3B8", values: on(f, f.loss), bars: true }))}
@@ -326,7 +328,7 @@ export function PingView({ ws, screen }: { ws?: string; screen?: boolean }) {
             {visible
               .filter((p) => p.group === g)
               .map((p) => (
-                <Card key={p.key} p={p} hist={hist.byKey.get(p.key)} selected={selected.includes(p.key)} disabled={selected.length >= MAX_COMPARE} onToggle={() => toggle(p.key)} />
+                <Card key={p.key} p={p} hist={hist.byKey.get(p.key)} range={hist.window} selected={selected.includes(p.key)} disabled={selected.length >= MAX_COMPARE} onToggle={() => toggle(p.key)} />
               ))}
           </div>
         </section>

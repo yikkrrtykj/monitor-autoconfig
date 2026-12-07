@@ -268,6 +268,7 @@ const enUS: Messages = {
       unattributed: "{{n}} part(s) of the range cannot be proven to belong to this Workspace and were not read (not zero values)",
       lostProbes: "{{n}} probes lost in a row",
       dhcpNa: "N/A: V2 has no DHCP pool runtime yet; keep using the V1 DHCP tool. No simulated data is shown.",
+      statsSince: "Since {{time}} (seat rebound):",
       stats: "Loss {{loss}} · avg {{avg}} · P95 {{p95}} · max {{max}}",
     },
     stage: {
@@ -311,6 +312,7 @@ const enUS: Messages = {
       w86400: "24h",
     },
     infra: {
+      unbound: "Line not bound to a WAN interface: no traffic source (not zero)",
       capacityUnknown: "Capacity not configured",
       liveWindowOnly: "History mode: this chart is still the snapshot's live window; WAN history has no V2 projection yet (recorded gap)",
       noDevicePing: "No device Ping targets configured",

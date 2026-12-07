@@ -41,6 +41,8 @@ export function Chart({
   unit,
   height,
   failed,
+  failedText,
+  range,
   testId,
   compact,
   yFloor,
@@ -50,6 +52,12 @@ export function Chart({
   unit: Unit;
   height: number;
   failed?: boolean;
+  // failedText: why there are no samples, when it is known (default: the
+  // collection failed).
+  failedText?: string;
+  // range: the time window the data was read for (history charts show the
+  // whole window, gaps included); default: the data's own extent.
+  range?: [number, number];
   testId?: string;
   compact?: boolean;
   // yFloor: the least top of the value axis (so a quiet line does not
@@ -62,6 +70,8 @@ export function Chart({
   const plot = useRef<uPlot | null>(null);
   const zoomRef = useRef(time.setRange);
   zoomRef.current = time.setRange;
+  const rangeRef = useRef(range);
+  rangeRef.current = range;
   const shape = `${series.map((s) => `${s.label}|${s.bars ? 1 : 0}`).join(",")}|${unit}|${compact ? 1 : 0}|${height}|${i18n.language}|${yFloor ?? ""}`;
 
   useEffect(() => {
@@ -79,7 +89,8 @@ export function Chart({
       },
       select: { show: !compact && !time.locked, left: 0, top: 0, width: 0, height: 0 },
       scales: {
-        x: { time: true },
+        // A short extent (one sample) still gets a readable minute axis.
+        x: { time: true, range: (_u, min, max) => rangeRef.current ?? (max - min < 60 ? [max - 60, max] : [min, max]) },
         y: { range: (_u, min, max) => [Math.min(0, min ?? 0), Math.max(max ?? 1, yFloor ?? (unit === "ms" ? 10 : 1)) * 1.1] },
         loss: { range: [0, 1] },
       },
@@ -163,7 +174,7 @@ export function Chart({
       <div ref={box} className="min-w-0" style={{ minHeight: height }} />
       {failed ? (
         <div className="absolute inset-0 flex items-center justify-center bg-bg-0/70 text-xs font-medium text-state-critical" data-testid={testId ? `${testId}-failed` : undefined}>
-          {tr("proto.common.collectionFailed")}
+          {failedText ?? tr("proto.common.collectionFailed")}
         </div>
       ) : null}
     </div>

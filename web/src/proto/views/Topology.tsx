@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import cytoscape, { type Core } from "cytoscape";
 import { Crosshair, Maximize2, Minus, Plus, X } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { flatten, useHistory } from "@/live/history";
+import { flatten, windowOf, useHistory } from "@/live/history";
 import { dash, okValue, pingState } from "@/live/infra";
 import { domainView, useLive, useNow } from "@/live/live";
 import type { State } from "@/live/state";
@@ -107,7 +107,7 @@ function NodeInspector({ ws, id, portId }: { ws?: string; id: string; portId: st
       {key ? (
         <div className="mt-2">
           <h4 className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-slate-400">{t("proto.ping.rttTrend")}</h4>
-          <Chart t={f.t} unit="ms" height={120} series={[{ label: t("proto.ping.rtt"), color: "#38BDF8", values: f.rtt }, { label: t("proto.ping.loss"), color: "#EF4444", values: f.loss.map((x) => (x !== null && x > 0 ? x : null)), bars: true }]} />
+          <Chart t={f.t} range={windowOf(hist.data)} unit="ms" height={120} series={[{ label: t("proto.ping.rtt"), color: "#38BDF8", values: f.rtt }, { label: t("proto.ping.loss"), color: "#EF4444", values: f.loss.map((x) => (x !== null && x > 0 ? x : null)), bars: true }]} />
         </div>
       ) : null}
       {d.ports?.length ? (

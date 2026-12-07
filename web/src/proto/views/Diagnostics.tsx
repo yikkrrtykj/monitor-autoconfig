@@ -6,7 +6,7 @@ import { setParam, useHashRoute, useTime } from "../time";
 import { Panel } from "../ui";
 import { findLayout, teamName } from "@/live/layouts";
 import { domainView, useLive, useNow } from "@/live/live";
-import { flatten, outages as findOutages, useHistory } from "@/live/history";
+import { flatten, outages as findOutages, useHistory, windowOf } from "@/live/history";
 import type { PlayersView } from "@/live/readiness";
 import { useStage } from "@/live/tournament";
 import { DataState } from "./Bigscreen";
@@ -40,7 +40,12 @@ export function DiagnosticsView({ ws }: { ws?: string }) {
   const series = hist.data?.series[0];
   const flat = useMemo(() => flatten(series), [series]);
   const outs = useMemo(() => findOutages(flat).slice(-20), [flat]);
-  const stats = series?.segments.length === 1 ? series.segments[0]?.stats : undefined;
+  // Statistics are per binding segment (a P95 cannot be merged); with
+  // several segments (the seat was rebound in the range) the latest one is
+  // shown, labelled with its start.
+  const segs = series?.segments ?? [];
+  const lastSeg = segs[segs.length - 1];
+  const stats = lastSeg?.stats;
   const sel = "h-7 rounded border border-bg-3 bg-bg-1 px-1 text-xs text-slate-200";
   const histStatus = hist.data ? "valid" : hist.isLoading ? "loading" : hist.error ? "error" : "loading";
 
@@ -62,7 +67,8 @@ export function DiagnosticsView({ ws }: { ws?: string }) {
           </span>
           {entry?.address ? <span data-testid="diag-address">{t("proto.diag.address", { ip: entry.address })}</span> : null}
           {stats ? (
-            <span data-testid="diag-stats">
+            <span data-testid="diag-stats" data-segments={segs.length}>
+              {segs.length > 1 && lastSeg ? `${t("live.diag.statsSince", { time: fmtTime(Math.floor(Date.parse(lastSeg.from) / 1000), i18n.language) })} ` : ""}
               {t("live.diag.stats", { loss: fmtPct(stats.loss === null ? null : stats.loss * 100, 1), avg: fmtMs(stats.rtt_avg_ms), p95: fmtMs(stats.rtt_p95_ms), max: fmtMs(stats.rtt_max_ms) })}
             </span>
           ) : null}
@@ -75,6 +81,7 @@ export function DiagnosticsView({ ws }: { ws?: string }) {
         <Chart
           testId="diag-chart"
           t={flat.t}
+          range={windowOf(hist.data)}
           unit="ms"
           height={220}
           yFloor={50}

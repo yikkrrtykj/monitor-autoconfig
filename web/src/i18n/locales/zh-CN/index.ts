@@ -268,6 +268,7 @@ const zhCN = {
       unattributed: "所选范围内有 {{n}} 段无法证明归属于本 Workspace 的时间，未读取（不是 0 值）",
       lostProbes: "连续丢失 {{n}} 次探测",
       dhcpNa: "N/A：V2 尚无 DHCP 地址池运行时，继续使用 V1 DHCP 工具；不显示模拟数据。",
+      statsSince: "自 {{time}}（座位重新绑定后）：",
       stats: "丢包 {{loss}} · 平均 {{avg}} · P95 {{p95}} · 最大 {{max}}",
     },
     stage: {
@@ -311,6 +312,7 @@ const zhCN = {
       w86400: "24小时",
     },
     infra: {
+      unbound: "线路未绑定 WAN 接口：无流量来源（非零值）",
       capacityUnknown: "容量未配置",
       liveWindowOnly: "历史模式：此曲线仍为快照的实时窗口；WAN 历史曲线尚无 V2 投影（已记录为缺口）",
       noDevicePing: "未配置设备 Ping 目标",

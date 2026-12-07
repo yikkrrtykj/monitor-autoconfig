@@ -201,22 +201,24 @@ export function ConfigPage({ ws, onDirty, initialDraft }: { ws: string; onDirty?
           <ErrorText error={active.error ?? create.error} />
           {active.data && active.data.runtime.length === 0 ? <p className="text-xs text-slate-500">{t("common.empty")}</p> : null}
           {active.data && active.data.runtime.length > 0 ? (
-            <table className="w-full text-left text-xs">
-              <thead className="text-slate-400">
-                <tr>
-                  <th className="py-1 font-normal">{t("config.module")}</th>
-                  <th className="py-1 font-normal">{t("config.appliedRevision")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {active.data.runtime.map((r) => (
-                  <tr key={r.module} className="border-t border-bg-3">
-                    <td className="py-1 font-mono">{r.module}</td>
-                    <td className="py-1 font-mono">r{r.applied_revision}</td>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="text-slate-400">
+                  <tr>
+                    <th className="py-1 font-normal">{t("config.module")}</th>
+                    <th className="py-1 font-normal">{t("config.appliedRevision")}</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {active.data.runtime.map((r) => (
+                    <tr key={r.module} className="border-t border-bg-3">
+                      <td className="py-1 font-mono">{r.module}</td>
+                      <td className="py-1 font-mono">r{r.applied_revision}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           ) : null}
         </CardBody>
       </Card>

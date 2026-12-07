@@ -61,6 +61,14 @@ export interface HistoryResult {
   series: HistorySeries[];
 }
 
+// windowOf is the [start, end] (Unix seconds) a history result was read for.
+export function windowOf(r: HistoryResult | undefined): [number, number] | undefined {
+  if (!r) return undefined;
+  const a = Date.parse(r.start) / 1000;
+  const b = Date.parse(r.end) / 1000;
+  return Number.isFinite(a) && Number.isFinite(b) && b > a ? [a, b] : undefined;
+}
+
 const iso = (s: number) => new Date(s * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
 
 export function useHistory(ws: string | undefined, keys: string[], from: number, to: number, live: boolean) {
@@ -118,7 +126,7 @@ export function useHistoryMany(ws: string | undefined, keys: string[], from: num
     else if (r.isLoading) loading = true;
     else if (r.error) failed++;
   }
-  return { byKey, loading, failed };
+  return { byKey, loading, failed, window: end > start ? ([start, end] as [number, number]) : undefined };
 }
 
 export interface Flat {
