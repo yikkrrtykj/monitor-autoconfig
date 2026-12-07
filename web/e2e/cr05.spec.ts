@@ -176,7 +176,9 @@ test("big-screen language through a real Apply, Kiosk read and refresh", async (
   const kctx = await browser.newContext({ locale: "zh-CN" });
   const kiosk = await kctx.newPage();
   await kiosk.goto(`/#kiosk=${token}`);
-  await expect(kiosk.getByTestId("kiosk-language")).toHaveText("English");
+  // The big-screen projection is read from the published snapshot: an
+  // Apply reaches it at the next publication (the Kiosk refetches).
+  await expect(kiosk.getByTestId("kiosk-language")).toHaveText("English", { timeout: 40_000 });
   // D-R04: the Kiosk is a restricted projection: seats are shown (real
   // statuses) but carry no address and link nowhere.
   await expect(kiosk.getByTestId("tournament-screen")).toHaveAttribute("data-kiosk", "true");
@@ -191,6 +193,7 @@ test("big-screen language through a real Apply, Kiosk read and refresh", async (
   // The operator's own language is unaffected; restore the screen language.
   await expect(page.getByTestId("nav-config")).toHaveText(/配置管理/);
   await setLanguage("zh-CN");
+  await expect(kiosk.getByTestId("kiosk-language")).toHaveText("中文", { timeout: 40_000 });
   await kiosk.reload();
   await expect(kiosk.getByTestId("kiosk-language")).toHaveText("中文");
   await kctx.close();
