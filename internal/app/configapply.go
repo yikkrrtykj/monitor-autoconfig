@@ -58,14 +58,30 @@ func strict(raw json.RawMessage, v any) error {
 	return nil
 }
 
-func (a *App) managedConfigs(ctx context.Context) map[string]wsconfig.Managed {
+// managedConfigs reads the managed sections. A read failure is never "not
+// managed" (C-R03): the caller keeps every current runtime plan and marks
+// the modules' loaded Workspaces managed_read_failed, so no managed
+// Workspace silently falls back to its file entry.
+func (a *App) managedConfigs(ctx context.Context, modules ...string) (map[string]wsconfig.Managed, bool) {
 	m, err := wsconfig.ManagedConfigs(ctx, a.Store.Reader())
 	if err != nil {
-		a.Logger.Warn("managed configuration unreadable; using the runtime files only", "error", err.Error())
-		return nil
+		a.Logger.Warn("managed configuration unreadable; keeping the current runtime plans", "error", err.Error())
+		now := time.Now()
+		for _, mod := range modules {
+			for ws, l := range a.Loaded.Workspaces(mod) {
+				a.Loaded.SetError(mod, ws, l.Revision, now, ReasonManagedReadFailed)
+			}
+		}
+		return nil, false
 	}
-	return m
+	return m, true
 }
+
+// Reasons of a module load that did not take the managed revision.
+const (
+	ReasonManagedReadFailed  = "managed_read_failed"
+	ReasonManagedUndecodable = "managed_revision_undecodable"
+)
 
 // composeCollection merges the collection file plan with managed sections.
 func (a *App) composeCollection(file collect.Plan, managed map[string]wsconfig.Managed) (collect.Plan, map[string]int, map[string]string) {
@@ -78,6 +94,18 @@ func (a *App) composeCollection(file collect.Plan, managed map[string]wsconfig.M
 	}
 	for ws, m := range managed {
 		revs[ws] = m.Revision
+		if m.Undecodable {
+			errs[ws] = ReasonManagedUndecodable
+			if prev, ok := a.last.collection[ws]; ok {
+				if _, in := byID[ws]; !in {
+					order = append(order, ws)
+				}
+				byID[ws] = prev
+			} else {
+				delete(byID, ws)
+			}
+			continue
+		}
 		if m.Collection == nil {
 			continue
 		}
@@ -119,6 +147,15 @@ func (a *App) composeInfra(file infra.Plan, managed map[string]wsconfig.Managed)
 	}
 	for ws, m := range managed {
 		revs[ws] = m.Revision
+		if m.Undecodable {
+			errs[ws] = ReasonManagedUndecodable
+			if prev, ok := a.last.infra[ws]; ok {
+				byID[ws] = prev
+			} else {
+				delete(byID, ws)
+			}
+			continue
+		}
 		if m.Infra == nil {
 			continue
 		}
@@ -160,6 +197,15 @@ func (a *App) composeMonitor(file []ping.Config, managed map[string]wsconfig.Man
 	}
 	for ws, m := range managed {
 		revs[ws] = m.Revision
+		if m.Undecodable {
+			errs[ws] = ReasonManagedUndecodable
+			if prev, ok := a.last.monitor[ws]; ok {
+				byID[ws] = prev
+			} else {
+				delete(byID, ws)
+			}
+			continue
+		}
 		if m.Monitor == nil {
 			continue
 		}
@@ -209,6 +255,10 @@ type configDriver struct {
 	module string
 	apply  func(context.Context)
 	verify func(ws string, loaded wsconfig.Loaded) (published, sampled string)
+	// revoked reports, for a revision that turns the module off, that the
+	// Workspace's targets, files, windows and caches are gone (C-R03);
+	// nil: the module holds nothing per Workspace once unplanned.
+	revoked func(ws string) bool
 }
 
 var errNotLoaded = errors.New("runtime did not load the revision")
@@ -234,8 +284,13 @@ func (d configDriver) Verify(_ context.Context, ws string, rev int, _ time.Time)
 		return wsconfig.Verification{Loaded: wsconfig.StepFailed, Error: l.Error}
 	}
 	if !l.Configured {
-		// The revision turns the module off for this Workspace.
-		return wsconfig.Verification{Loaded: wsconfig.StepDone, Published: wsconfig.StepNotApplicable, Sampled: wsconfig.StepNotApplicable}
+		// The revision turns the module off for this Workspace: verified
+		// only once its targets and caches are confirmed revoked.
+		pub := wsconfig.StepDone
+		if d.revoked != nil && !d.revoked(ws) {
+			pub = wsconfig.StepPending
+		}
+		return wsconfig.Verification{Loaded: wsconfig.StepDone, Published: pub, Sampled: wsconfig.StepNotApplicable}
 	}
 	p, s := d.verify(ws, l)
 	return wsconfig.Verification{Loaded: wsconfig.StepDone, Published: p, Sampled: s}
@@ -262,15 +317,20 @@ func (a *App) configDrivers() map[string]wsconfig.Driver {
 	out := map[string]wsconfig.Driver{}
 	if a.Collection != nil {
 		out["collection"] = configDriver{a: a, module: "collection", apply: a.applyCollectionFile,
-			verify: func(ws string, _ wsconfig.Loaded) (string, string) {
+			verify: func(ws string, l wsconfig.Loaded) (string, string) {
 				st := a.Collection.Status()
 				in := false
 				for _, w := range st.Workspaces {
 					in = in || w == ws
 				}
 				// Collection samples follow each target's own period; the
-				// scheduled plan is the published state.
-				return step(in && st.Plan.State == "applied"), wsconfig.StepNotApplicable
+				// scheduled plan is the published state, a successful run of
+				// a target after the load is the sample.
+				sampled := false
+				for _, ts := range a.Collection.Targets(ws) {
+					sampled = sampled || !ts.LastSuccess.Before(l.At)
+				}
+				return step(in && st.Plan.State == "applied"), step(in && sampled)
 			}}
 	}
 	if a.Infra != nil {
@@ -287,16 +347,30 @@ func (a *App) configDrivers() map[string]wsconfig.Driver {
 				pub := ok && computedSince(v.ComputedAt, l)
 				return step(pub), step(pub && len(v.SourceErrors) == 0)
 			}}
+		out["ping"] = configDriver{a: a, module: "ping", apply: a.applyMonitorFile, verify: out["ping"].(configDriver).verify,
+			revoked: func(ws string) bool { _, ok := a.Ping.Get(ws); return !ok }}
 		out["players"] = configDriver{a: a, module: "players", apply: a.applyMonitorFile,
 			verify: func(ws string, l wsconfig.Loaded) (string, string) {
+				// Published: a view computed after the load, every player
+				// window written and the target file durably settled (C-R02).
 				p, ok := a.Players.Get(ws)
-				return step(ok && computedSince(p.ComputedAt, l)), wsconfig.StepNotApplicable
+				pub := ok && computedSince(p.ComputedAt, l) && !a.Players.WindowSyncPending()
+				if a.Players.TargetDir != nil {
+					ps := a.Players.PublicationStatuses()[ws]
+					pub = pub && ps.DurabilityConfirmed
+				}
+				return step(pub), step(pub && p.PingVersion > 0)
+			},
+			revoked: func(ws string) bool {
+				return !a.Players.Enabled(ws) && a.Players.PendingRevokes() == 0 && !a.Players.WindowSyncPending()
 			}}
 		out["topology"] = configDriver{a: a, module: "topology", apply: a.applyMonitorFile,
 			verify: func(ws string, l wsconfig.Loaded) (string, string) {
 				p, ok := a.Topology.Get(ws)
-				return step(ok && computedSince(p.ComputedAt, l)), wsconfig.StepNotApplicable
-			}}
+				pub := ok && computedSince(p.ComputedAt, l)
+				return step(pub), step(pub)
+			},
+			revoked: func(ws string) bool { _, ok := a.Topology.Get(ws); return !ok }}
 	}
 	return out
 }

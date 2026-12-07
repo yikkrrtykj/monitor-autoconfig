@@ -58,7 +58,16 @@ type Executor struct {
 	// same transaction.
 	Audit func(ctx context.Context, tx *sql.Tx, ws, action, object, result string, detail map[string]any) (int64, error)
 	wake  chan struct{}
+	// epoch is when this executor (process) started: an unfinished
+	// operation last saved before it is re-loaded and re-verified against
+	// what this process actually runs, never trusted from the steps a
+	// previous process recorded.
+	epoch string
 }
+
+// isRecovery reports whether the operation restores a previous revision
+// (its kind survives Pending; its failure never starts another recovery).
+func isRecovery(op Operation) bool { return op.Kind == "recovery" }
 
 func (e *Executor) now() time.Time {
 	if e.Now != nil {
@@ -79,6 +88,18 @@ func (e *Executor) defaults() {
 	}
 	if e.Interval <= 0 {
 		e.Interval = 2 * time.Second
+	}
+	if e.epoch == "" {
+		e.epoch = timefmt.Format(e.now())
+	}
+}
+
+// restartedSteps resets the runtime steps of an operation saved by a
+// previous process: the runtime state they describe is gone.
+func restartedSteps(op *Operation) {
+	for m, st := range op.Steps {
+		st.RuntimeLoaded, st.Published, st.Sampled, st.Verified, st.Error = StepPending, StepPending, StepPending, false, ""
+		op.Steps[m] = st
 	}
 }
 
@@ -152,6 +173,16 @@ func (e *Executor) Step(ctx context.Context, ws, id string) error {
 		return e.finish(ctx, op, OpFailed, ReasonLifecycleChanged, now)
 	}
 	active := state == workspace.StateActive
+	if op.UpdatedAt < e.epoch {
+		restartedSteps(&op)
+		if op.State == OpPending {
+			op.State = OpApplying
+			if isRecovery(op) {
+				op.State = OpRecovering
+			}
+		}
+		return e.load(ctx, op, op.State, active, now)
+	}
 	switch op.State {
 	case OpPending:
 		if op.Rechecks > 0 {
@@ -209,7 +240,7 @@ func (e *Executor) load(ctx context.Context, op Operation, state string, active 
 		if op.Attempts < e.MaxAttempts && !errors.Is(ctx.Err(), context.Canceled) {
 			return e.save(ctx, op, now.Add(e.Interval), "")
 		}
-		if op.State == OpRecovering {
+		if isRecovery(op) {
 			return e.finish(ctx, op, OpRecoveryFailed, "recovery_load_failed", now)
 		}
 		return e.fail(ctx, op, "runtime_load_failed", now)
@@ -248,13 +279,15 @@ func (e *Executor) verify(ctx context.Context, op Operation, active bool, now ti
 		op.Steps[m] = st
 	}
 	switch {
-	case failed != "" && op.State == OpRecovering:
+	case failed != "" && isRecovery(op):
+		// No recursive recovery: RecoveryFailed is final and observable;
+		// the manual entry is a new Apply (or a recheck while Pending).
 		return e.finish(ctx, op, OpRecoveryFailed, "recovery_verification_failed", now)
 	case failed != "":
 		return e.fail(ctx, op, "verification_failed", now)
 	case all:
 		final := OpApplied
-		if op.State == OpRecovering {
+		if isRecovery(op) {
 			final = OpRecovered
 		}
 		return e.applied(ctx, op, final, active, now)

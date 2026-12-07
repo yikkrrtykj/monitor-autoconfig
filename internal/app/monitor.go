@@ -36,7 +36,11 @@ func (a *App) applyMonitorFile(ctx context.Context) {
 		}
 	}
 	a.last.monitorFile = file
-	cfgs, revs, errs := a.composeMonitor(file, a.managedConfigs(ctx))
+	managed, ok := a.managedConfigs(ctx, "ping", "players", "topology")
+	if !ok {
+		return
+	}
+	cfgs, revs, errs := a.composeMonitor(file, managed)
 	now := time.Now()
 	configured := map[string]map[string]bool{"ping": {}, "players": {}, "topology": {}}
 	defer func() {

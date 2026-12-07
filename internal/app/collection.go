@@ -59,7 +59,11 @@ func (a *App) applyCollectionFile(ctx context.Context) {
 		base = *file
 	}
 	a.last.collectionFile = file
-	plan, revs, errs := a.composeCollection(base, a.managedConfigs(ctx))
+	managed, ok := a.managedConfigs(ctx, "collection")
+	if !ok {
+		return
+	}
+	plan, revs, errs := a.composeCollection(base, managed)
 	now := time.Now()
 	if err := a.Collection.Apply(ctx, plan); err != nil {
 		a.Logger.Warn("collection plan not applied", "error", err.Error())

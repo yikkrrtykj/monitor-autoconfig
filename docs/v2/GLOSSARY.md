@@ -21,6 +21,7 @@
 | 配置草稿 / 预检 / 应用 / 变更对比 | 草稿 / 预检 / 应用 / 变更对比 | Draft / Pre-flight / Apply / Diff | `config.*` |
 | 应用操作状态 `pending` → `applying` → `applied` / `failed` → `recovering` → `recovered` / `recovery_failed` | 待执行、应用中、已应用、失败、恢复中、已恢复、恢复失败 | Pending, Applying, Applied, Failed, Recovering, Recovered, Recovery failed | `config.opState.*` |
 | 模块步骤 `done` / `pending` / `failed` / `not_applicable` | 完成 / 等待 / 失败 / 不适用 | Done / Waiting / Failed / Not applicable | `config.stepState.*` |
+| 校验证据（C-R03） | 校验绑定修订、生命周期代次与模块加载代次（同一修订的周期性重载不改变加载时刻）；适用但无证据为 `pending`，`not_applicable` 只用于真正未配置的模块；关闭模块需确认目标、文件、窗口与缓存已撤销；托管配置读取失败（`managed_read_failed`）或修订无法解码（`managed_revision_undecodable`）时保持当前运行计划，绝不回退到文件配置；恢复操作的类型经 `pending` 保持，失败为最终的 `recovery_failed`（不递归恢复，人工入口为新的 Apply 或 Pending 时的复核）；重启后未完成操作先重新加载再校验 | Verification evidence | — |
 | 身份决定 `confirmed_same` / `confirmed_replacement` / `kept_separate` / `evidence_rejected` | 确认为同一设备 / 确认为替换 / 保持独立 / 拒绝证据 | Confirm same device / Confirm replacement / Keep separate / Reject evidence | `identity.decision.*` |
 
 ## 规则

@@ -14,8 +14,12 @@ import (
 // any) stays authoritative for it. A non-nil section replaces the file
 // entry; the database wins.
 type Managed struct {
-	Revision   int
-	Collection json.RawMessage
+	Revision int
+	// Undecodable: the stored active revision no longer decodes; no
+	// section is applied and the Workspace keeps its current runtime plan
+	// (never the file entry), reported as managed_revision_undecodable.
+	Undecodable bool
+	Collection  json.RawMessage
 	Infra      json.RawMessage
 	Monitor    json.RawMessage
 }
@@ -43,6 +47,7 @@ func ManagedConfigs(ctx context.Context, db *sql.DB) (map[string]Managed, error)
 		if err != nil {
 			// A stored revision that no longer decodes is never applied;
 			// the Workspace keeps its current runtime plan.
+			out[ws] = Managed{Revision: rev, Undecodable: true}
 			continue
 		}
 		out[ws] = Managed{Revision: rev, Collection: a.Collection, Infra: a.Infra, Monitor: a.Monitor}
@@ -54,14 +59,22 @@ func ManagedConfigs(ctx context.Context, db *sql.DB) (map[string]Managed, error)
 // for each Workspace and when (the Loaded step of verification). It is
 // process memory: after a restart the executor reloads before verifying.
 type Tracker struct {
-	mu sync.Mutex
-	m  map[string]map[string]Loaded
+	mu  sync.Mutex
+	m   map[string]map[string]Loaded
+	gen int64
 }
 
 // Loaded is one module's loaded revision of a Workspace.
 type Loaded struct {
 	Revision int
-	At       time.Time
+	// At is when this revision was first loaded while the Workspace stayed
+	// in the plan: a periodic reload of the same revision keeps it, so
+	// evidence published after the load is not starved by later reloads.
+	At time.Time
+	// LoadGen increases every time the module (re)loads a different
+	// revision, a revision after an error, or a Workspace that re-entered
+	// the plan (lifecycle re-enable).
+	LoadGen int64
 	Error    string
 	// Configured is false when the loaded revision leaves the module off
 	// for the Workspace (nothing to publish: verification is not
@@ -78,7 +91,13 @@ func (t *Tracker) Set(module string, revs map[string]int, configured map[string]
 	}
 	cur := map[string]Loaded{}
 	for ws, rev := range revs {
-		cur[ws] = Loaded{Revision: rev, At: at, Configured: configured[ws]}
+		prev, had := t.m[module][ws]
+		if had && prev.Revision == rev && prev.Error == "" && prev.Configured == configured[ws] {
+			cur[ws] = prev
+			continue
+		}
+		t.gen++
+		cur[ws] = Loaded{Revision: rev, At: at, LoadGen: t.gen, Configured: configured[ws]}
 	}
 	t.m[module] = cur
 }
@@ -91,6 +110,17 @@ func (t *Tracker) Get(module, ws string) (Loaded, bool) {
 	return l, ok
 }
 
+// Workspaces returns a copy of the module's loaded Workspaces.
+func (t *Tracker) Workspaces(module string) map[string]Loaded {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make(map[string]Loaded, len(t.m[module]))
+	for ws, l := range t.m[module] {
+		out[ws] = l
+	}
+	return out
+}
+
 // SetError records that the module rejected revision rev of ws.
 func (t *Tracker) SetError(module, ws string, rev int, at time.Time, reason string) {
 	t.mu.Lock()
@@ -101,5 +131,6 @@ func (t *Tracker) SetError(module, ws string, rev int, at time.Time, reason stri
 	if t.m[module] == nil {
 		t.m[module] = map[string]Loaded{}
 	}
-	t.m[module][ws] = Loaded{Revision: rev, At: at, Error: reason}
+	t.gen++
+	t.m[module][ws] = Loaded{Revision: rev, At: at, LoadGen: t.gen, Error: reason}
 }

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -110,13 +111,14 @@ func TestC4ManagedSectionDrivesRealRuntimes(t *testing.T) {
 		}
 		if cur.State == wsconfig.OpApplied {
 			// Ping published a view computed after the load; the revision
-			// configures no players or topology, so they load (off) and
-			// have nothing to publish.
+			// configures no players or topology, so they load (off) and are
+			// verified only once nothing of theirs is published (C-R03:
+			// revocation confirmed; no sample applies).
 			if st := cur.Steps["ping"]; st.RuntimeLoaded != wsconfig.StepDone || st.Published != wsconfig.StepDone || st.Sampled != wsconfig.StepDone || !st.Verified {
 				t.Fatalf("ping step: %+v", st)
 			}
 			for _, m := range []string{"players", "topology"} {
-				if st := cur.Steps[m]; st.RuntimeLoaded != wsconfig.StepDone || st.Published != wsconfig.StepNotApplicable || !st.Verified {
+				if st := cur.Steps[m]; st.RuntimeLoaded != wsconfig.StepDone || st.Published != wsconfig.StepDone || st.Sampled != wsconfig.StepNotApplicable || !st.Verified {
 					t.Fatalf("%s step: %+v", m, st)
 				}
 			}
@@ -210,5 +212,37 @@ func TestC4ManagedSectionDrivesRealRuntimes(t *testing.T) {
 	cfgs, _, _ = a.composeMonitor(file, map[string]wsconfig.Managed{"other": {Revision: 1}})
 	if len(cfgs) != 1 || cfgs[0].WorkspaceID != "other" {
 		t.Fatalf("file entry lost: %+v", cfgs)
+	}
+
+	// C-R03: a managed configuration that cannot be read is never "not
+	// managed": the file is not used for the managed Workspace, every
+	// runtime keeps its plan and the loaded Workspaces carry
+	// managed_read_failed until a read succeeds again.
+	if err := os.WriteFile(monitorFile, []byte(`{"workspaces":{"demo":{"targets":[{"job":"infra-core-ping","address":"192.0.2.99","name":"file"}],"custom":{}}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	execSQL := func(q string) {
+		t.Helper()
+		if err := a.Store.Write(context.Background(), func(tx *sql.Tx) error { _, err := tx.Exec(q); return err }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	execSQL(`ALTER TABLE workspace_config RENAME TO workspace_config_unreadable`)
+	a.applyMonitorFile(context.Background())
+	if pc, _ := a.Ping.Config("demo"); len(pc.Targets) != 1 || pc.Targets[0].Address != "192.0.2.10" {
+		t.Fatalf("DB read failure fell back to the file: %+v", pc.Targets)
+	}
+	if l, _ := a.Loaded.Get("ping", "demo"); l.Error != ReasonManagedReadFailed {
+		t.Fatalf("read failure not reported: %+v", l)
+	}
+	execSQL(`ALTER TABLE workspace_config_unreadable RENAME TO workspace_config`)
+	// An undecodable active revision keeps the current plan as well.
+	execSQL(`UPDATE workspace_config SET body='{"schema_version":2,"unknown":1}' WHERE workspace_id='demo' AND revision=(SELECT config_revision FROM workspaces WHERE id='demo')`)
+	a.applyMonitorFile(context.Background())
+	if pc, _ := a.Ping.Config("demo"); len(pc.Targets) != 1 || pc.Targets[0].Address != "192.0.2.10" {
+		t.Fatalf("undecodable revision fell back to the file: %+v", pc.Targets)
+	}
+	if l, _ := a.Loaded.Get("ping", "demo"); l.Error != ReasonManagedUndecodable {
+		t.Fatalf("undecodable revision not reported: %+v", l)
 	}
 }

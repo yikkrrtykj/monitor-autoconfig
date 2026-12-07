@@ -32,7 +32,11 @@ func (a *App) applyInfraFile(ctx context.Context) {
 		base = *file
 	}
 	a.last.infraFile = file
-	plan, revs, errs := a.composeInfra(base, a.managedConfigs(ctx))
+	managed, ok := a.managedConfigs(ctx, "infra")
+	if !ok {
+		return
+	}
+	plan, revs, errs := a.composeInfra(base, managed)
 	now := time.Now()
 	active := collect.StoreChecker(a.Store.Reader())
 	var keep infra.Plan
