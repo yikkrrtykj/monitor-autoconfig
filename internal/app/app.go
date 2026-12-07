@@ -78,6 +78,7 @@ type App struct {
 	windowSync      func(context.Context, []ping.Config, time.Time) error
 	invCache        versionCache
 	infraCache      versionCache
+	eventWANCache   versionCache
 	health          healthState
 	healthWake      chan struct{}
 	collectionSched *sched.Scheduler

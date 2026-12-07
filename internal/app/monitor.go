@@ -121,6 +121,7 @@ func (a *App) applyMonitorFile(ctx context.Context) {
 	}
 	a.invCache.Prune(activeSet)
 	a.infraCache.Prune(activeSet)
+	a.eventWANCache.Prune(activeSet)
 	a.health.SetWorkspaces(ids)
 	a.Live.SetWorkspaces(ids)
 	a.signalHealth()

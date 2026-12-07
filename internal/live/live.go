@@ -31,12 +31,15 @@ const (
 	DomainPing       = "ping"
 	DomainPlayers    = "players"
 	DomainTournament = "tournament"
-	DomainTopology   = "topology"
-	DomainHealth     = "system_health"
+	// DomainEventWAN is the event screen's WAN panel (Kiosk-safe
+	// projection of the infra WAN domain; V2.0-D F01).
+	DomainEventWAN = "event_wan"
+	DomainTopology = "topology"
+	DomainHealth   = "system_health"
 )
 
 // AllDomains in a fixed order.
-var AllDomains = []string{DomainInventory, DomainInfra, DomainPing, DomainPlayers, DomainTournament, DomainTopology, DomainHealth}
+var AllDomains = []string{DomainInventory, DomainInfra, DomainPing, DomainPlayers, DomainTournament, DomainEventWAN, DomainTopology, DomainHealth}
 
 // State is one domain's published view as a source hands it over. Bodies
 // are immutable; Redacted is the body for readers without identity values.
