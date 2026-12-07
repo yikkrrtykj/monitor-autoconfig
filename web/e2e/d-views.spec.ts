@@ -238,7 +238,7 @@ async function tournamentLayouts(browser: Browser, sess: Awaited<ReturnType<type
         // layout Apply the seat runtime rebinds; until its next Ping cycle
         // the seats are honestly stale (never healthy).
         await expect(page.getByTestId("seat-1-1")).toHaveAttribute("data-state", "normal", { timeout: 45_000 });
-        await expect(page.getByTestId("seat-1-1")).toHaveAttribute("data-trend", "ok");
+        await expect(page.getByTestId("seat-1-1")).toHaveAttribute("data-trend", "ok", { timeout: 45_000 });
         await expect(page.getByTestId("seat-2-1")).toHaveAttribute("data-state", "critical");
         await expect(page.getByTestId("seat-2-1")).toHaveAttribute("data-status", "offline");
         await expect(page.getByTestId("seat-2-2")).toHaveAttribute("data-status", "latency");
@@ -452,7 +452,7 @@ test("event layout and team positions are set in 管理 → 本场布局 (all la
   await expect(kiosk.getByTestId("tournament-screen")).toHaveAttribute("data-layout", "tournament-64-233");
   for (const [ri, row] of want.entries()) await expect.poll(() => rowOrder(kiosk, ri)).toEqual(row);
   // D-R04: real seat states, but no address and no link on the Kiosk.
-  await expect(kiosk.getByTestId("seat-2-1")).toHaveAttribute("data-state", "critical");
+  await expect(kiosk.getByTestId("seat-2-1")).toHaveAttribute("data-state", "critical", { timeout: 45_000 });
   await expect(kiosk.locator("[data-testid$=-ip], [data-testid$=-link]")).toHaveCount(0);
   await expect(kiosk.locator("body")).not.toContainText(/\b10\.99\.\d+\.\d+\b/);
   await kctx.close();
@@ -497,7 +497,12 @@ test("infra and Ping fullscreen screens: no navigation, LIVE locked, no overflow
 test("topology on real data: URL-selected Inspector with Ping and ports, port evidence, resize, locate, mobile fullscreen detail", async ({ browser }) => {
   const { ctx, page } = await open(browser, "1080p", "en-US");
   await page.goto("/#/topology");
-  await expect(page.getByTestId("view-topology")).toHaveAttribute("data-status", "valid");
+  // Node statuses come from Ping and expire before the structural refresh
+  // (15 s): the view stays valid across both cycles.
+  for (let i = 0; i < 16; i++) {
+    await expect(page.getByTestId("view-topology")).toHaveAttribute("data-status", "valid");
+    await page.waitForTimeout(1000);
+  }
   const ns = await nodes(page);
   const core = ns.find((n) => n.name === "core-1");
   if (!core) throw new Error("no core-1");

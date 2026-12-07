@@ -336,7 +336,7 @@ func (r *Runtime) Refresh(ctx context.Context) {
 	r.mu.Lock()
 	var due []string
 	for ws, st := range r.ws {
-		if !now.Before(st.next) {
+		if !now.Before(st.next) || r.statusDue(ws, st, now) {
 			due = append(due, ws)
 		}
 	}
@@ -347,6 +347,23 @@ func (r *Runtime) Refresh(ctx context.Context) {
 			r.Logger.Warn("topology refresh failed", "workspace", ws, "error", err.Error())
 		}
 	}
+}
+
+// statusLead is how long before the node statuses expire a newer Ping
+// view triggers a refresh.
+const statusLead = 3 * time.Second
+
+// statusDue reports whether the published node statuses (from Ping, valid
+// for about one Ping freshness age) expire before the next structural
+// refresh while Ping has published newer results: the view is rebuilt
+// then, so it does not lapse into expired between structural refreshes
+// (V2.0-D). r.mu is held.
+func (r *Runtime) statusDue(ws string, st *wsState, now time.Time) bool {
+	if r.Ping == nil || st.cur == nil || st.cur.statusUntil.IsZero() || now.Before(st.cur.statusUntil.Add(-statusLead)) || !st.cur.statusUntil.Before(st.next) {
+		return false
+	}
+	pv, ok := r.Ping.Get(ws)
+	return ok && pv.Version > st.cur.PingVersion
 }
 
 func loadNodeMeta(ctx context.Context, tx *sql.Tx, ws string, g Graph, lags map[string]string) (map[string]nodeMeta, error) {
