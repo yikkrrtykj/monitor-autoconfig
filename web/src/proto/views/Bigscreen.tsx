@@ -24,6 +24,21 @@ export function layoutById(id: string | null): Layout {
   return LAYOUTS.find((l) => l.id === id) ?? (LAYOUTS[2] as Layout);
 }
 
+// The configured team order (bigscreen.stage_groups) is used only when it
+// is this layout's rows with the teams permuted; otherwise the physical
+// default order (the backend pre-flight refuses anything else).
+export function rowsFor(layout: Layout, groups?: number[][] | null): number[][] {
+  if (!groups || groups.length !== layout.groups.length) return layout.groups;
+  const want = new Set(layout.groups.flat());
+  for (const [i, r] of groups.entries()) {
+    if (r.length !== layout.groups[i]?.length) return layout.groups;
+    for (const t of r) {
+      if (!want.delete(t)) return layout.groups;
+    }
+  }
+  return groups;
+}
+
 function seatState(loss: number | null, rtt: number | null, failed?: boolean): State {
   if (failed) return "unknown";
   if (loss === null) return "stale";
@@ -173,11 +188,12 @@ function WanStrip({ line }: { line: Line }) {
   );
 }
 
-export function TournamentScreen({ layoutId, kiosk, actions }: { layoutId: string | null; kiosk?: boolean; actions?: ReactNode }) {
+export function TournamentScreen({ layoutId, groups, kiosk, actions }: { layoutId: string | null; groups?: number[][] | null; kiosk?: boolean; actions?: ReactNode }) {
   const { t, i18n } = useTranslation();
   const f = useFixture();
   const time = useTime();
   const layout = layoutById(layoutId);
+  const rows = rowsFor(layout, groups);
   const all = useMemo(() => seats(f, layout), [f, layout]);
   const data = useMemo(() => {
     const map = new Map<number, SeatData[]>();
@@ -232,8 +248,8 @@ export function TournamentScreen({ layoutId, kiosk, actions }: { layoutId: strin
           <WanStrip key={l.id} line={l} />
         ))}
       </div>
-      <div className="grid min-h-0 flex-1 gap-1" style={narrow ? undefined : { gridTemplateRows: `repeat(${layout.groups.length}, minmax(0, 1fr))` }}>
-        {layout.groups.map((row, ri) => (
+      <div className="grid min-h-0 flex-1 gap-1" style={narrow ? undefined : { gridTemplateRows: `repeat(${rows.length}, minmax(0, 1fr))` }}>
+        {rows.map((row, ri) => (
           <div key={ri} className={cn("grid min-h-0 gap-1", narrow && "grid-cols-2")} style={narrow ? undefined : { gridTemplateColumns: `repeat(${row.length}, minmax(0, 1fr))` }} data-testid={`screen-row-${ri}`}>
             {row.map((team) => (
               <Team key={team} team={team} data={data.get(team) ?? []} perSeat={layout.kind === "match"} narrow={narrow} layoutId={layout.id} kiosk={kiosk} />

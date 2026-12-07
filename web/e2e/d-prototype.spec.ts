@@ -277,6 +277,81 @@ test("event layout is decided on site: the view, fullscreen and Kiosk follow the
   await v.ctx.close();
 });
 
+test("team order is set per event on every layout (5v5 included): editor → draft → pre-flight → apply; view, fullscreen and Kiosk follow", async ({ browser }) => {
+  const { ctx, page } = await open(browser, "1080p", "zh-CN");
+  const original = (await (await page.request.get("/api/v2/workspaces/demo")).json()).data.stage_layout as string;
+  const rowOrder = (p: Page, ri: number) =>
+    p.getByTestId(`screen-row-${ri}`).locator("[data-testid^=team-]:not([data-testid$=-chart])").evaluateAll((els) => els.map((e) => Number(e.getAttribute("data-testid")?.slice(5))));
+  const applyDraft = async () => {
+    await expect(page).toHaveURL(/#\/admin\?tab=config&draft=/);
+    await expect(page.getByTestId("diff-table")).toContainText("/bigscreen/");
+    await page.getByTestId("run-preflight").click();
+    await expect(page.getByTestId("preflight-result")).toHaveAttribute("data-ok", "true");
+    await page.getByTestId("apply").click();
+    await expect(page.getByTestId("tracked-operation")).toHaveAttribute("data-state", "applied", { timeout: 30_000 });
+  };
+  const editAndApply = async (layoutId: string, edit: (ed: ReturnType<Page["getByTestId"]>) => Promise<void>) => {
+    await page.goto(`/#/event?layout=${layoutId}`);
+    await page.getByTestId("event-edit-order").click();
+    const ed = page.getByTestId("team-order-editor");
+    await expect(ed).toHaveAttribute("data-layout", layoutId);
+    await edit(ed);
+    await shot(page, `event-team-order-${layoutId}`);
+    await ed.getByTestId("order-save").click();
+    await applyDraft();
+  };
+
+  // 5v5 can be the event layout, with the two sides swapped.
+  await editAndApply("match-5v5", async (ed) => {
+    await ed.getByTestId("order-slot-0-0").selectOption("2");
+    await expect(ed.getByTestId("order-slot-0-1")).toHaveValue("1"); // swapped, still a permutation
+  });
+  let detail = (await (await page.request.get("/api/v2/workspaces/demo")).json()).data;
+  expect(detail.stage_layout).toBe("match-5v5");
+  expect(detail.stage_groups).toEqual([[2, 1]]);
+  await page.goto("/#/event");
+  await expect(page.getByTestId("tournament-screen")).toHaveAttribute("data-layout", "match-5v5");
+  await expect.poll(() => rowOrder(page, 0)).toEqual([2, 1]);
+
+  // A 64-team arrangement decided on site: rows keep their physical sizes;
+  // the order inside them follows the draft, and reset restores V1 order.
+  await editAndApply("tournament-64-233", async (ed) => {
+    await ed.getByTestId("order-slot-2-0").selectOption("4");
+    await ed.getByTestId("order-reset").click();
+    await expect(ed.getByTestId("order-slot-2-0")).toHaveValue("1");
+    await ed.getByTestId("order-slot-2-0").selectOption("4");
+    await ed.getByTestId("order-slot-0-0").selectOption("16");
+  });
+  detail = (await (await page.request.get("/api/v2/workspaces/demo")).json()).data;
+  const want = [[16, 12, 13, 14, 15, 11], [5, 6, 7, 8, 9, 10], [4, 2, 3, 1]];
+  expect(detail.stage_layout).toBe("tournament-64-233");
+  expect(detail.stage_groups).toEqual(want);
+  for (const url of ["/#/event", "/#/screen/tournament?ws=demo"]) {
+    await page.goto(url);
+    await expect(page.getByTestId("tournament-screen")).toHaveAttribute("data-layout", "tournament-64-233");
+    for (const [ri, row] of want.entries()) await expect.poll(() => rowOrder(page, ri)).toEqual(row);
+  }
+  // A preview of another layout shows its physical order, not this event's.
+  await page.goto("/#/event?layout=tournament-64-332");
+  await expect.poll(() => rowOrder(page, 2)).toEqual(V1_LAYOUTS["tournament-64-332"][2]);
+
+  const csrf = await page.evaluate(() => sessionStorage.getItem("monitor.csrf"));
+  const issued = await page.request.post("/api/v2/workspaces/demo/kiosk-credentials", { data: { ttl_seconds: 3600 }, headers: { "X-CSRF-Token": csrf ?? "" } });
+  const token = (await issued.json()).data.token as string;
+  const kctx = await browser.newContext({ locale: "zh-CN" });
+  const kiosk = await kctx.newPage();
+  await kiosk.goto(`/#kiosk=${token}`);
+  await expect(kiosk.getByTestId("tournament-screen")).toHaveAttribute("data-layout", "tournament-64-233");
+  for (const [ri, row] of want.entries()) await expect.poll(() => rowOrder(kiosk, ri)).toEqual(row);
+  await kctx.close();
+
+  // Restore the layout the other tests expect, in its physical order.
+  await editAndApply(original, async (ed) => {
+    await ed.getByTestId("order-reset").click();
+  });
+  await ctx.close();
+});
+
 test("infra and Ping fullscreen screens: no navigation, LIVE locked, no overflow; no layout jump on live updates", async ({ browser }) => {
   for (const lang of ["zh-CN", "en-US"] as const) {
     for (const size of ["1080p", "1440p", "4k"] as const) {

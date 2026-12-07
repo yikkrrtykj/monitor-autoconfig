@@ -18,7 +18,8 @@ import { TimeProvider, useHashRoute } from "@/proto/time";
 import { SampleBadge, TimePicker } from "@/proto/ui";
 import { InfraView } from "@/proto/views/Infra";
 import { PingView } from "@/proto/views/Ping";
-import { TournamentScreen, layoutById } from "@/proto/views/Bigscreen";
+import { TournamentScreen, layoutById, rowsFor } from "@/proto/views/Bigscreen";
+import { TeamOrderEditor } from "@/proto/views/TeamOrder";
 import { ControlView } from "@/proto/views/Control";
 import { HealthView } from "@/proto/views/Health";
 import { DiagnosticsView } from "@/proto/views/Diagnostics";
@@ -81,7 +82,7 @@ function Screen({ kind, params }: { kind: string; params: URLSearchParams }) {
 function ScreenFrame({ kind, layout, ws }: { kind: string; layout: string | null; ws?: string }) {
   const { t } = useTranslation();
   // Without an explicit layout the screen follows the event layout.
-  const { configured } = useEventLayout(layout ? undefined : ws);
+  const { configured, groups } = useEventLayout(layout ? undefined : ws);
   const [full, setFull] = useState(!!document.fullscreenElement);
   useEffect(() => {
     const on = () => setFull(!!document.fullscreenElement);
@@ -106,7 +107,7 @@ function ScreenFrame({ kind, layout, ws }: { kind: string; layout: string | null
   return (
     <div className={cn("flex h-screen flex-col overflow-hidden", kind !== "tournament" && "overflow-y-auto")} data-testid={`screen-${kind}`}>
       {kind !== "tournament" && actions ? <div className="flex justify-end px-2 pt-1">{actions}</div> : null}
-      {kind === "tournament" ? <TournamentScreen layoutId={layout ?? configured} actions={actions} /> : kind === "ping" ? <PingView screen /> : <InfraView screen />}
+      {kind === "tournament" ? <TournamentScreen layoutId={layout ?? configured} groups={layout ? null : groups} actions={actions} /> : kind === "ping" ? <PingView screen /> : <InfraView screen />}
     </div>
   );
 }
@@ -325,17 +326,19 @@ function useEventLayout(ws?: string) {
   const q = useQuery({
     queryKey: ["workspace-detail", ws],
     enabled: !!ws,
-    queryFn: ({ signal }) => api<{ stage_layout?: string }>("GET", `/api/v2/workspaces/${encodeURIComponent(ws ?? "")}`, undefined, signal),
+    queryFn: ({ signal }) => api<{ stage_layout?: string; stage_groups?: number[][] }>("GET", `/api/v2/workspaces/${encodeURIComponent(ws ?? "")}`, undefined, signal),
   });
   const id = q.data?.stage_layout;
-  return { configured: id && LAYOUTS.some((l) => l.id === id) ? id : null, loading: q.isLoading };
+  return { configured: id && LAYOUTS.some((l) => l.id === id) ? id : null, groups: q.data?.stage_groups ?? null, loading: q.isLoading };
 }
 
 function EventView({ ws, canConfig }: { ws?: string; canConfig: boolean }) {
   const { t } = useTranslation();
   const route = useHashRoute();
-  const { configured } = useEventLayout(ws);
+  const { configured, groups } = useEventLayout(ws);
   const layout = layoutById(route.params.get("layout") ?? configured);
+  const [editing, setEditing] = useState(false);
+  const rows = layout.id === configured ? groups : null;
   const preview = configured !== null && layout.id !== configured;
   const scenario = route.params.get("scenario") ?? undefined;
   const q = (extra: Record<string, string>) => {
@@ -370,6 +373,11 @@ function EventView({ ws, canConfig }: { ws?: string; canConfig: boolean }) {
             {t("proto.event.changeInConfig")}
           </a>
         ) : null}
+        {canConfig && ws ? (
+          <button type="button" className="rounded border border-bg-3 px-1.5 py-0.5 text-slate-300 hover:bg-bg-2" onClick={() => setEditing((e) => !e)} aria-expanded={editing} data-testid="event-edit-order">
+            {t("proto.event.editOrder")}
+          </button>
+        ) : null}
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <div className="flex flex-wrap gap-1" role="tablist" aria-label={t("proto.event.layout")}>
@@ -390,7 +398,7 @@ function EventView({ ws, canConfig }: { ws?: string; canConfig: boolean }) {
           ))}
         </div>
         <div className="ml-auto flex flex-wrap gap-1">
-          <a className="inline-flex h-7 items-center gap-1 rounded border border-bg-3 px-2 text-xs text-slate-300 hover:bg-bg-2" href={`#/screen/tournament?${q({ layout: layout.id })}`} data-testid="open-screen-tournament">
+          <a className="inline-flex h-7 items-center gap-1 rounded border border-bg-3 px-2 text-xs text-slate-300 hover:bg-bg-2" href={`#/screen/tournament?${q(preview || !configured ? { layout: layout.id } : {})}`} data-testid="open-screen-tournament">
             <Maximize className="h-3.5 w-3.5" aria-hidden />
             {t("proto.event.openTournament")}
           </a>
@@ -404,9 +412,10 @@ function EventView({ ws, canConfig }: { ws?: string; canConfig: boolean }) {
           </a>
         </div>
       </div>
+      {editing && ws ? <TeamOrderEditor key={`${layout.id}|${JSON.stringify(rows)}`} ws={ws} layoutId={layout.id} initial={rowsFor(layout, rows)} onCancel={() => setEditing(false)} /> : null}
       <div className="min-h-0 flex-1 overflow-hidden rounded-md border border-bg-3">
         <TimeProvider locked>
-          <TournamentScreen layoutId={layout.id} />
+          <TournamentScreen layoutId={layout.id} groups={rows} />
         </TimeProvider>
       </div>
     </div>

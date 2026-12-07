@@ -37,7 +37,7 @@ interface BoundPreflight { draftId: string; version: number; result: Preflight }
 // refresh) is the same idempotent request (C-R05).
 interface PendingApply { draft_id: string; preflight_id: string; expected_revision: number; request_key: string }
 
-export function ConfigPage({ ws, onDirty }: { ws: string; onDirty?: (dirty: boolean) => void }) {
+export function ConfigPage({ ws, onDirty, initialDraft }: { ws: string; onDirty?: (dirty: boolean) => void; initialDraft?: string }) {
   const { t, i18n } = useTranslation();
   const qc = useQueryClient();
   const base = `/api/v2/workspaces/${encodeURIComponent(ws)}/config`;
@@ -51,7 +51,8 @@ export function ConfigPage({ ws, onDirty }: { ws: string; onDirty?: (dirty: bool
     refetchInterval: (q) => (q.state.data?.some((o) => !TERMINAL.has(o.state)) ? 1000 : false),
   });
   const revisions = useQuery({ queryKey: ["revisions", ws], queryFn: ({ signal }) => api<Revision[]>("GET", `${base}/revisions?limit=20`, undefined, signal) });
-  const [draftId, setDraftId] = useState<string>();
+  // initialDraft: a draft created elsewhere (e.g. the event team order) opens here for diff, pre-flight and apply.
+  const [draftId, setDraftId] = useState<string | undefined>(initialDraft);
   const [text, setText] = useState("");
   // loaded: the draft id/version the editor text was loaded from.
   const [loaded, setLoaded] = useState("");

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -17,7 +18,6 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/players"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/topology"
-	"github.com/yikkrrtykj/monitor-autoconfig/internal/v1import"
 )
 
 // Check statuses.
@@ -221,16 +221,25 @@ func Preflight(ws string, base Aggregate, baseRevision int, generation int64, ca
 		fail("basics.event_name", "event_name_too_long", nil)
 	}
 
-	// Big screen: frozen V1 stage layouts, its own language.
+	// Big screen: the event layout (any stage layout, decided on site), the
+	// teams' order on that stage (stage_groups: the layout's rows, teams
+	// permuted) and its own language.
 	bs := cand.Bigscreen
+	bsLayout, bsKnown := players.LayoutByID(bs.Layout)
 	switch {
 	case bs.Language != "zh-CN" && bs.Language != "en-US":
 		fail("bigscreen.language", "unsupported_language", nil)
-	case bs.Layout != "" && v1import.StageLayouts[bs.Layout] == nil:
+	case bs.Layout != "" && !bsKnown:
 		add("bigscreen.layout", CheckFail, "stage_layout_unknown", map[string]any{"layout": bs.Layout})
 	default:
 		if err := checkStageGroups(bs.StageGroups); err != nil {
 			fail("bigscreen.stage_groups", "stage_groups_invalid", err)
+		} else if bsKnown && len(bs.StageGroups) > 0 {
+			if err := bsLayout.CheckRows(bs.StageGroups); err != nil {
+				fail("bigscreen.stage_groups", "stage_groups_layout_mismatch", err)
+			} else {
+				add("bigscreen", CheckPass, "", nil)
+			}
 		} else {
 			add("bigscreen", CheckPass, "", nil)
 		}
@@ -326,6 +335,12 @@ func Preflight(ws string, base Aggregate, baseRevision int, generation int64, ca
 				fail("monitor.players", "players_invalid", err)
 			} else {
 				add("monitor.players", CheckPass, "", nil)
+				// The seat runtime and the big screen must show the same
+				// stage: otherwise seats land in teams the screen does not
+				// draw. A warning, as the screen still renders.
+				if pc.Enabled && bsKnown && (pc.Layout.ID != bs.Layout || (len(bs.StageGroups) > 0 && !reflect.DeepEqual(pc.Rows, bs.StageGroups))) {
+					add("monitor.players.layout", CheckWarn, "players_stage_mismatch", map[string]any{"bigscreen": bs.Layout, "players": pc.Layout.ID})
+				}
 				for _, e := range pc.Static {
 					playerAddrs = append(playerAddrs, e.Address)
 				}

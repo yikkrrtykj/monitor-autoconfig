@@ -22,6 +22,7 @@ export function kioskToken(): string | null {
 interface Bigscreen {
   workspace_name: string;
   stage_layout: string;
+  stage_groups?: number[][];
   language: string;
   network_health: string;
   freshness: string;
@@ -68,7 +69,7 @@ export function KioskPage({ token }: { token?: string }) {
           <div className="min-h-0 flex-1">
             <TimeProvider locked>
               <FixtureProvider scenario="normal" workspace={ws ?? "demo"}>
-                <TournamentScreen layoutId={screen.data.stage_layout} kiosk />
+                <TournamentScreen layoutId={screen.data.stage_layout} groups={screen.data.stage_groups} kiosk />
               </FixtureProvider>
             </TimeProvider>
           </div>

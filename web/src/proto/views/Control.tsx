@@ -162,7 +162,7 @@ export function ControlView({ ws, scope, role, onDirty, guarded }: { ws?: string
           </Button>
         ))}
       </nav>
-      {ws && current === "config" ? <ConfigPage key={scope} ws={ws} onDirty={onDirty} /> : null}
+      {ws && current === "config" ? <ConfigPage key={scope} ws={ws} onDirty={onDirty} initialDraft={params.get("draft") ?? undefined} /> : null}
       {ws && current === "identity" ? <IdentityPage key={scope} ws={ws} canDecide={canConfig} /> : null}
       {current === "workspaces" ? <Workspaces canManage={isAdmin} /> : null}
       {current === "import" ? <V1Import /> : null}
