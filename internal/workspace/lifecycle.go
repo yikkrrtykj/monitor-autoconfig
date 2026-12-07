@@ -473,6 +473,14 @@ type CreateRequest struct {
 	// off).
 	Settings *Settings
 	Source   string
+	// Within runs in the creation transaction after the Workspace exists
+	// (an importer's DNS history and report); its failure creates nothing.
+	Within func(ctx context.Context, tx *sql.Tx) error
+	// TemplateOf records the template the Workspace was created from.
+	TemplateOf string
+	// AsTemplate creates a template: it never runs and can only be used to
+	// create Workspaces or be deleted.
+	AsTemplate bool
 }
 
 // CreateDisabled creates a Workspace in the disabled state with revision 1
@@ -510,7 +518,16 @@ func (s *Service) CreateDisabled(ctx context.Context, g Guard, req CreateRequest
 		if err := CreateTx(ctx, tx, req.ID, req.Name, settings, req.Source, g.Actor(), now); err != nil {
 			return err
 		}
-		return disableNewTx(ctx, tx, g, req.ID, req.Description, string(meta), "", now)
+		if req.Within != nil {
+			if err := req.Within(ctx, tx); err != nil {
+				return err
+			}
+		}
+		state := StateDisabled
+		if req.AsTemplate {
+			state = StateTemplate
+		}
+		return initNewTx(ctx, tx, g, req.ID, state, req.Description, string(meta), req.TemplateOf, now)
 	})
 	if err != nil {
 		return Workspace{}, err
@@ -518,26 +535,26 @@ func (s *Service) CreateDisabled(ctx context.Context, g Guard, req CreateRequest
 	return s.Get(ctx, req.ID)
 }
 
-// disableNewTx turns a just-created Workspace into a disabled one at
-// generation 1 and records the creation event.
-func disableNewTx(ctx context.Context, tx *sql.Tx, g Guard, ws, description, meta, templateOf string, now time.Time) error {
+// initNewTx sets a just-created Workspace's initial state (disabled, or
+// template) at generation 1 and records the creation event.
+func initNewTx(ctx context.Context, tx *sql.Tx, g Guard, ws, state, description, meta, templateOf string, now time.Time) error {
 	nowTS := timefmt.Format(now)
 	var tmpl any
 	if templateOf != "" {
 		tmpl = templateOf
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE workspace_lifecycle SET state='disabled', description=?, metadata=?, template_of=?, updated_at=?, updated_by=? WHERE workspace_id=?`,
-		description, meta, tmpl, nowTS, g.Actor(), ws); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE workspace_lifecycle SET state=?, description=?, metadata=?, template_of=?, updated_at=?, updated_by=? WHERE workspace_id=?`,
+		state, description, meta, tmpl, nowTS, g.Actor(), ws); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE workspaces SET status='inactive' WHERE id=?`, ws); err != nil {
 		return err
 	}
-	auditSeq, err := g.Audit(ctx, tx, ws, "workspace.create", ws, "success", map[string]any{"state": StateDisabled, "template_of": templateOf})
+	auditSeq, err := g.Audit(ctx, tx, ws, "workspace.create", ws, "success", map[string]any{"state": state, "template_of": templateOf})
 	if err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO workspace_lifecycle_events (workspace_id, seq, from_state, to_state, generation, reason, actor, audit_seq, at)
-		VALUES (?, 1, 'created', 'disabled', 1, '', ?, ?, ?)`, ws, g.Actor(), auditSeq, nowTS)
+		VALUES (?, 1, 'created', ?, 1, '', ?, ?, ?)`, ws, state, g.Actor(), auditSeq, nowTS)
 	return err
 }

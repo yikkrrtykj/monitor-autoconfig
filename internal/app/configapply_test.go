@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -135,11 +136,72 @@ func TestC4ManagedSectionDrivesRealRuntimes(t *testing.T) {
 		t.Fatalf("runtime revisions: %+v %v", rr, err)
 	}
 
+	// Fail-closed windows (C5) and real failure recovery (C4): the window
+	// store fails, so the new target never becomes effective; the load
+	// fails definitely, the operation is Failed and the affected modules
+	// are restored as a new revision, which applies once the store works.
+	setSync := func(f func(context.Context, []ping.Config, time.Time) error) {
+		a.applyMu.Lock()
+		a.windowSync = f
+		a.applyMu.Unlock()
+	}
+	setSync(func(context.Context, []ping.Config, time.Time) error { return errors.New("database or disk is full") })
+	act2, rev2, _ := a.ConfigSvc.Active(context.Background(), "demo")
+	act2.Monitor = json.RawMessage(`{"targets":[{"job":"infra-core-ping","address":"192.0.2.11","name":"core"}],"custom":{}}`)
+	body2, _ := json.Marshal(act2)
+	d2, _ := a.ConfigSvc.SaveDraft(context.Background(), g, "demo", wsconfig.SaveDraftRequest{Body: body2})
+	pf2, _ := a.ConfigSvc.RunPreflight(context.Background(), g, "demo", d2.ID)
+	op2, _, err := a.ConfigSvc.Apply(context.Background(), g, "demo", wsconfig.ApplyRequest{DraftID: d2.ID, PreflightID: pf2.ID, ExpectedRevision: rev2.Revision, RequestKey: "c5-window-fail-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitState := func(id string, want ...string) wsconfig.Operation {
+		t.Helper()
+		end := time.Now().Add(40 * time.Second)
+		for {
+			cur, err := a.ConfigSvc.GetOperation(context.Background(), "demo", id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, w := range want {
+				if cur.State == w {
+					return cur
+				}
+			}
+			if time.Now().After(end) {
+				t.Fatalf("operation %s stuck: %+v", id, cur)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	failed := waitState(op2.ID, wsconfig.OpFailed)
+	if failed.ErrorReason != "runtime_load_failed" || failed.Steps["ping"].Error != "window_sync_failed" {
+		t.Fatalf("failed op: %+v", failed)
+	}
+	if pc, _ := a.Ping.Config("demo"); len(pc.Targets) != 1 || pc.Targets[0].Address != "192.0.2.10" {
+		t.Fatalf("a target without persisted windows became effective: %+v", pc.Targets)
+	}
+	setSync(nil)
+	ops, _ := a.ConfigSvc.Operations(context.Background(), "demo", 5)
+	if ops[0].Kind != "recovery" || ops[0].ParentID != op2.ID {
+		t.Fatalf("recovery op: %+v", ops[0])
+	}
+	rec := waitState(ops[0].ID, wsconfig.OpRecovered, wsconfig.OpRecoveryFailed)
+	if rec.State != wsconfig.OpRecovered || rec.ToRevision != op2.ToRevision+1 {
+		t.Fatalf("recovery: %+v", rec)
+	}
+	if pc, _ := a.Ping.Config("demo"); pc.Targets[0].Address != "192.0.2.10" {
+		t.Fatalf("recovered runtime: %+v", pc.Targets)
+	}
+	if rr, _ := a.ConfigSvc.RuntimeRevisions(context.Background(), "demo"); rr[0].AppliedRevision != rec.ToRevision {
+		t.Fatalf("runtime revision after recovery: %+v", rr)
+	}
+
 	// A managed section the runtime rejects keeps the previous entry and
 	// reports the failure for that revision (never a partial plan).
-	bad := map[string]wsconfig.Managed{"demo": {Revision: op.ToRevision + 1, Monitor: json.RawMessage(`{"targets":[{"job":"infra-core-ping","address":"bad"}],"custom":{}}`)}}
+	bad := map[string]wsconfig.Managed{"demo": {Revision: 99, Monitor: json.RawMessage(`{"targets":[{"job":"infra-core-ping","address":"bad"}],"custom":{}}`)}}
 	cfgs, revs, errs := a.composeMonitor(nil, bad)
-	if len(cfgs) != 1 || cfgs[0].Targets[0].Address != "192.0.2.10" || errs["demo"] != "monitor_rejected" || revs["demo"] != op.ToRevision+1 {
+	if len(cfgs) != 1 || cfgs[0].Targets[0].Address != "192.0.2.10" || errs["demo"] != "monitor_rejected" || revs["demo"] != 99 {
 		t.Fatalf("rejected section: %+v %v %v", cfgs, revs, errs)
 	}
 	// The runtime file stays authoritative for the Workspaces it names when

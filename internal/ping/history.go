@@ -617,7 +617,7 @@ func (h *Historian) revalidate(ctx context.Context, ws string, v *View, req Hist
 		}
 		wins, err := h.resolveWindows(ctx, ws, meta, res.effStart, req.End)
 		if err != nil {
-			if apperr.As(err).Code == apperr.CodeUnavailable {
+			if apperr.As(err).Code == apperr.CodeUnavailable || isWindowBudget(err) {
 				return err
 			}
 			return apperr.New(apperr.CodeConflict, "target attribution changed during history read")
@@ -628,6 +628,8 @@ func (h *Historian) revalidate(ctx context.Context, ws string, v *View, req Hist
 	}
 	return nil
 }
+
+func isWindowBudget(err error) bool { return apperr.ReasonOf(err) == "history_window_budget_exceeded" }
 
 func windowsDigest(wins []Window) string {
 	hs := sha256.New()
@@ -807,7 +809,7 @@ func (h *Historian) resolveWindows(ctx context.Context, ws string, meta historyT
 		err := st.Read(ctx, func(tx *sql.Tx) error {
 			rows, err := tx.QueryContext(ctx, `SELECT address, valid_from, valid_to FROM management_addresses
 				WHERE workspace_id=? AND device_id=? AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)
-				ORDER BY valid_from LIMIT ?`, ws, meta.histDevID, hi, lo, infra.MaxBindingWindows*4)
+				ORDER BY valid_from LIMIT ?`, ws, meta.histDevID, hi, lo, HistoryWindowBudget+1)
 			if err != nil {
 				return err
 			}
@@ -830,6 +832,10 @@ func (h *Historian) resolveWindows(ctx context.Context, ws string, meta historyT
 						return err
 					}
 				}
+				if len(own) >= HistoryWindowBudget {
+					rows.Close()
+					return ErrHistoryWindowBudget()
+				}
 				own = append(own, addrWin{addr: addr, from: ft, to: tt})
 			}
 			if err := rows.Close(); err != nil {
@@ -846,11 +852,16 @@ func (h *Historian) resolveWindows(ctx context.Context, ws string, meta historyT
 				seen[ow.addr] = true
 				oRows, err := tx.QueryContext(ctx, `SELECT workspace_id, device_id, valid_from, valid_to FROM management_addresses
 					WHERE address=? AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)
-					ORDER BY valid_from LIMIT ?`, ow.addr, hi, lo, infra.MaxBindingWindows*4)
+					ORDER BY valid_from LIMIT ?`, ow.addr, hi, lo, HistoryWindowBudget+1)
 				if err != nil {
 					return err
 				}
+				n := 0
 				for oRows.Next() {
+					if n++; n > HistoryWindowBudget {
+						oRows.Close()
+						return ErrHistoryWindowBudget()
+					}
 					var w, d, f string
 					var ts sql.NullString
 					if err := oRows.Scan(&w, &d, &f, &ts); err != nil {
@@ -882,6 +893,9 @@ func (h *Historian) resolveWindows(ctx context.Context, ws string, meta historyT
 			return nil
 		})
 		if err != nil {
+			if isWindowBudget(err) {
+				return nil, err
+			}
 			return nil, apperr.New(apperr.CodeUnavailable, "device history unavailable")
 		}
 		var out []Window
@@ -1013,6 +1027,9 @@ func (h *Historian) resolveWindows(ctx context.Context, ws string, meta historyT
 	if st != nil {
 		var err error
 		if authOwn, authOthers, err = authWindows(ctx, st, ws, t, effStart, reqEnd); err != nil {
+			if isWindowBudget(err) {
+				return nil, err
+			}
 			return nil, apperr.New(apperr.CodeUnavailable, "attribution unavailable")
 		}
 	}

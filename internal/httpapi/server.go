@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -64,6 +65,8 @@ type Route struct {
 
 // Deps are the services the API uses.
 type Deps struct {
+	// Web is the embedded frontend build (nil: API only).
+	Web        fs.FS
 	Store      *storage.Store
 	Auth       *auth.Service
 	Workspaces *workspace.Service
@@ -267,6 +270,9 @@ func New(deps Deps) *Server {
 		s.mux.HandleFunc(key, func(w http.ResponseWriter, r *http.Request) { s.serve(w, r, route) })
 	}
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if s.serveWeb(w, r) {
+			return
+		}
 		s.httpStats.unmatched404.Add(1)
 		writeError(w, requestID(r), apperr.New(apperr.CodeNotFound, "route not found"))
 	})

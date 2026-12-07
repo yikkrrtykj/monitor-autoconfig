@@ -36,7 +36,8 @@ func (s *Server) routeTable() []Route {
 	out := append(s.baseRoutes(), pingRoutes(s)...)
 	out = append(out, b3Routes(s)...)
 	out = append(out, lifecycleRoutes(s)...)
-	return append(out, configRoutes(s)...)
+	out = append(out, configRoutes(s)...)
+	return append(out, importRoutes(s)...)
 }
 
 func (s *Server) baseRoutes() []Route {
@@ -356,6 +357,15 @@ type bigscreenProjection struct {
 	PlayersOnline          any     `json:"players_online"`
 	StageLayout            string  `json:"stage_layout"`
 	StageGroups            [][]int `json:"stage_groups"`
+	// Language is the screen's own UI language (C11), not the viewer's.
+	Language string `json:"language"`
+}
+
+func bigscreenLanguage(l string) string {
+	if l == "" {
+		return "zh-CN"
+	}
+	return l
 }
 
 // bigscreen serves the projection from the published snapshot only: the
@@ -372,6 +382,7 @@ func (s *Server) bigscreen(w http.ResponseWriter, r *http.Request, rc *requestCo
 		Coverage: snap.Coverage.State, InfraTotal: snap.Infra.Total,
 		InfraUp: snap.Infra.Up, InfraDown: snap.Infra.Down, InfraUnknown: snap.Infra.Unknown,
 		PlayersOnline: snap.Players.Online, StageLayout: snap.StageLayout, StageGroups: snap.StageGroups,
+		Language: bigscreenLanguage(snap.BigscreenLanguage),
 	}})
 	return nil
 }

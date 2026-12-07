@@ -76,6 +76,14 @@ Owner 批准的交互与视图合同。使用 [UI Design System](UI-DESIGN-SYSTE
 * Playwright 覆盖：双语切换且状态不丢失、语言持久化（刷新与重新登录）、大屏独立语言、翻译 Key 完整性（两种语言无缺失、无回落到 Key 文本）、1080p / 1440p / 4K 大屏与移动端的双语布局。
 * V2.0 正式发布前不得存在遗漏的产品界面翻译。
 
+**V2.0-C 实现约定（C10–C12）**
+
+* 前端位于 `web/`（Vite 构建到 `web/dist/app/`，不入库）；`web/dist/.gitkeep` 入库，`web/embed.go` 因此在没有前端构建时也能 `go build`，此时服务只提供 API。依赖版本由 `web/package.json` 精确锁定并以 `package-lock.json` 安装，`node_modules` 不入库。
+* Go 服务对 `/api` 以外、非构建资产的 GET 返回 SPA 入口；`/assets/*` 为内容哈希资源（`immutable`），入口 `no-store`；页面 CSP 仅允许同源（无内联脚本、无外部字体/CDN）。缺失资源、点文件和任何 `/api` 路径一律 JSON 404，不回落到入口。
+* 登录响应中的 CSRF 令牌仅保存在当前标签页的 `sessionStorage`（服务端只存哈希）；新标签页写操作需重新登录。大屏凭据通过 URL 片段 `#kiosk=<token>` 交换后立即从地址栏清除。
+* 术语表见 [GLOSSARY](GLOSSARY.md)。`npm run check:i18n` 校验两种语言 Key 完全一致、占位符一致、无空文案、无 JSX 硬编码用户可见文案；`tsc` 校验类型化 Key。
+* C 阶段页面仅限登录、Workspace 选择、语言/偏好、配置事务（草稿、脱敏 Diff、预检、应用状态机、历史版本恢复）和身份确认；六个核心视图属于 D 阶段，须先过 Prototype Gate。
+
 ---
 
 ## 5. 六大核心视图最终设计规范

@@ -3022,7 +3022,28 @@
                   "properties": {
                     "data": {
                       "type": "object",
-                      "additionalProperties": true
+                      "additionalProperties": true,
+                      "properties": {
+                        "ports": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "properties": {
+                              "live": {
+                                "oneOf": [
+                                  {
+                                    "$ref": "#/components/schemas/PortLiveMetrics"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              }
+                            }
+                          }
+                        }
+                      }
                     },
                     "expired": {
                       "type": "boolean"
@@ -3089,7 +3110,7 @@
             }
           }
         ],
-        "description": "Unified Inspector of one node from the same publication: node, its edges with both ports and LAG, neighbours and its Ping targets."
+        "description": "Unified Inspector of one node from the same publication: node, its edges with both ports and LAG, neighbours and its Ping targets. Each port carries `live` (C9 PortLiveMetrics, null when not measured)."
       }
     },
     "/api/v2/workspaces/{ws}/topology/changes": {
@@ -4974,6 +4995,416 @@
           }
         ]
       }
+    },
+    "/api/v2/imports/v1/plan": {
+      "post": {
+        "operationId": "planV1Import",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/V1ImportPlan"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "instance.workspace.create",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/V1ImportRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/imports/v1": {
+      "post": {
+        "operationId": "createV1ImportCandidate",
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "workspace": {
+                          "$ref": "#/components/schemas/Workspace"
+                        },
+                        "import_run": {
+                          "type": "string"
+                        },
+                        "issues": {
+                          "type": [
+                            "array",
+                            "null"
+                          ],
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": true
+                          }
+                        },
+                        "wireless": {
+                          "type": "object",
+                          "additionalProperties": true
+                        }
+                      },
+                      "additionalProperties": false,
+                      "required": [
+                        "workspace",
+                        "import_run",
+                        "issues",
+                        "wireless"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "instance.workspace.create",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/V1ImportRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/workspaces/{ws}/config/compare": {
+      "get": {
+        "operationId": "compareConfig",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "base": {
+                          "type": "object",
+                          "properties": {
+                            "workspace_id": {
+                              "type": "string"
+                            },
+                            "revision": {
+                              "$ref": "#/components/schemas/ConfigRevision"
+                            }
+                          },
+                          "additionalProperties": false,
+                          "required": [
+                            "workspace_id",
+                            "revision"
+                          ]
+                        },
+                        "candidate": {
+                          "type": "object",
+                          "properties": {
+                            "workspace_id": {
+                              "type": "string"
+                            },
+                            "revision": {
+                              "$ref": "#/components/schemas/ConfigRevision"
+                            }
+                          },
+                          "additionalProperties": false,
+                          "required": [
+                            "workspace_id",
+                            "revision"
+                          ]
+                        },
+                        "diff": {
+                          "$ref": "#/components/schemas/ConfigDiff"
+                        }
+                      },
+                      "additionalProperties": false,
+                      "required": [
+                        "base",
+                        "candidate",
+                        "diff"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "instance.workspace.manage",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "with",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/templates": {
+      "post": {
+        "operationId": "saveTemplate",
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Workspace"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "instance.workspace.create",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceCopyRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/workspaces/from-template": {
+      "post": {
+        "operationId": "createFromTemplate",
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Workspace"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "instance.workspace.create",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceCopyRequest"
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -6127,6 +6558,14 @@
           },
           "refresh_failing_since": {
             "type": "string"
+          },
+          "bigscreen_language": {
+            "type": "string",
+            "enum": [
+              "zh-CN",
+              "en-US"
+            ],
+            "description": "The big screen's own UI language (C11); absent in snapshots stored before C11."
           }
         },
         "required": [
@@ -6216,6 +6655,14 @@
               "unknown"
             ],
             "description": "Present only when stale: the last computed network_health (network_health is then unknown)."
+          },
+          "language": {
+            "type": "string",
+            "enum": [
+              "zh-CN",
+              "en-US"
+            ],
+            "description": "The screen's own UI language (C11), independent of any operator preference; zh-CN when unset."
           }
         },
         "required": [
@@ -6232,7 +6679,8 @@
           "players_online",
           "stage_layout",
           "stage_groups",
-          "freshness"
+          "freshness",
+          "language"
         ],
         "additionalProperties": false
       },
@@ -9505,6 +9953,157 @@
           "verified_at",
           "operation_id"
         ]
+      },
+      "V1ImportRequest": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "event_config": {
+            "type": "string",
+            "description": "V1 event-config.yml content (≤4 MiB); sensitive paths are excluded and never echoed"
+          },
+          "dns_state": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "event_config"
+        ]
+      },
+      "V1ImportPlan": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "Migration report: mapping entries (status per V1 path, values of sensitive paths never included), settings, device seeds, DNS targets, wireless retirement, issues."
+      },
+      "WorkspaceCopyRequest": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "source",
+          "id",
+          "name"
+        ]
+      },
+      "PortLiveMetrics": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "up",
+              "down",
+              "unknown"
+            ]
+          },
+          "sampled_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "in_bps": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "out_bps": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "in_errors_per_s": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "out_errors_per_s": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "in_discards_per_s": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "out_discards_per_s": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "validity": {
+            "type": "string",
+            "enum": [
+              "valid",
+              "partial",
+              "unknown",
+              "stale"
+            ]
+          },
+          "continuity": {
+            "type": "string",
+            "enum": [
+              "confirmed",
+              "unverified"
+            ]
+          },
+          "reasons": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Per field without a value: reset, discontinuity, gap, invalid, no_samples, stale, sample_too_old, query_failed (key source), ..."
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "sampled_at",
+          "in_bps",
+          "out_bps",
+          "in_errors_per_s",
+          "out_errors_per_s",
+          "in_discards_per_s",
+          "out_discards_per_s",
+          "validity",
+          "source"
+        ],
+        "description": "V2.0-C C9 current values of one port, computed at the topology refresh from the switch ifmib counters (ifHC*Octets, if*Errors, if*Discards, ifOperStatus, ifCounterDiscontinuityTime). A counter reset or discontinuity change yields null with a reason, never a negative, huge or zero rate. A GET only serialises the published values (no Prometheus query, no SNMP walk)."
       }
     },
     "responses": {

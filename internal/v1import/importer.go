@@ -383,33 +383,54 @@ func importDNS(raw []byte) ([]DNSTarget, error) {
 
 // Apply creates candidate Workspace id from plan in one transaction: the
 // Workspace, its first configuration revision, DNS history and the import
-// report. Any failure leaves nothing behind.
+// report. Any failure leaves nothing behind. (CLI; see ApplyCandidate for
+// the isolated, disabled candidate of the V2.0-C cut-over flow.)
 func Apply(ctx context.Context, store *storage.Store, id, name, actor string, plan Plan, now time.Time) (string, error) {
-	report, err := json.Marshal(plan)
-	if err != nil {
-		return "", err
-	}
-	inputs, _ := json.Marshal(plan.Inputs)
-	runID := "imp_" + digest([]byte(id + now.String()))[:16]
-	err = store.Write(ctx, func(tx *sql.Tx) error {
+	runID := runIDOf(id, now)
+	err := store.Write(ctx, func(tx *sql.Tx) error {
 		if err := workspace.CreateTx(ctx, tx, id, name, plan.Settings, "v1-import", actor, now); err != nil {
 			return err
 		}
-		for _, t := range plan.DNSTargets {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO dns_targets (workspace_id, id, address, current_generation) VALUES (?, ?, ?, ?)`,
-				id, t.ID, t.Address, t.CurrentGeneration); err != nil {
-				return err
-			}
-			for _, g := range t.Generations {
-				if _, err := tx.ExecContext(ctx, `INSERT INTO dns_generations (workspace_id, target_id, generation, ip, started_at, ended_at, sample_not_before)
-					VALUES (?, ?, ?, ?, ?, ?, ?)`, id, t.ID, g.Generation, g.IP, g.Start, g.End, g.SampleNotBefore); err != nil {
-					return err
-				}
-			}
-		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO import_runs (workspace_id, id, source, inputs, report, created_at) VALUES (?, ?, 'v1', ?, ?, ?)`,
-			id, runID, string(inputs), string(report), timefmt.Format(now))
-		return err
+		return writeImportTx(ctx, tx, id, runID, plan, now)
 	})
 	return runID, err
+}
+
+// ApplyCandidate creates the plan as an isolated candidate Workspace
+// (V2.0-C C7): disabled at generation 1, so nothing runs, publishes or
+// writes target files until an Admin reviews it (configuration diff and
+// pre-flight) and enables it. No V1 file is read beyond the given inputs or
+// modified; the production cut-over itself belongs to V2.0-E.
+func ApplyCandidate(ctx context.Context, svc *workspace.Service, g workspace.Guard, id, name string, plan Plan, now time.Time) (workspace.Workspace, string, error) {
+	runID := runIDOf(id, now)
+	settings := plan.Settings
+	ws, err := svc.CreateDisabled(ctx, g, workspace.CreateRequest{ID: id, Name: name, Settings: &settings, Source: "v1-import",
+		Description: "V1 import candidate", Metadata: map[string]string{"import_run": runID, "source": "v1"},
+		Within: func(ctx context.Context, tx *sql.Tx) error { return writeImportTx(ctx, tx, id, runID, plan, now) }}, now)
+	return ws, runID, err
+}
+
+func runIDOf(id string, now time.Time) string { return "imp_" + digest([]byte(id + now.String()))[:16] }
+
+func writeImportTx(ctx context.Context, tx *sql.Tx, id, runID string, plan Plan, now time.Time) error {
+	report, err := json.Marshal(plan)
+	if err != nil {
+		return err
+	}
+	inputs, _ := json.Marshal(plan.Inputs)
+	for _, t := range plan.DNSTargets {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO dns_targets (workspace_id, id, address, current_generation) VALUES (?, ?, ?, ?)`,
+			id, t.ID, t.Address, t.CurrentGeneration); err != nil {
+			return err
+		}
+		for _, g := range t.Generations {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO dns_generations (workspace_id, target_id, generation, ip, started_at, ended_at, sample_not_before)
+				VALUES (?, ?, ?, ?, ?, ?, ?)`, id, t.ID, g.Generation, g.IP, g.Start, g.End, g.SampleNotBefore); err != nil {
+				return err
+			}
+		}
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO import_runs (workspace_id, id, source, inputs, report, created_at) VALUES (?, ?, 'v1', ?, ?, ?)`,
+		id, runID, string(inputs), string(report), timefmt.Format(now))
+	return err
 }

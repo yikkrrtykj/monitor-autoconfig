@@ -30,6 +30,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/topology"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/wsconfig"
+	"github.com/yikkrrtykj/monitor-autoconfig/web"
 )
 
 // App is a running instance.
@@ -67,6 +68,7 @@ type App struct {
 	Exec            *wsconfig.Executor
 	Loaded          wsconfig.Tracker
 	last            lastApplied
+	windowSync      func(context.Context, []ping.Config, time.Time) error
 	invCache        versionCache
 	infraCache      versionCache
 	health          healthState
@@ -218,6 +220,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 		collection = a.Collection
 	}
 	a.API = httpapi.New(httpapi.Deps{
+		Web:   web.Dist(),
 		Store: store, Auth: authService, Workspaces: a.Workspaces, Inventory: a.Inventory, Snapshots: a.Snapshots, Metrics: a.Metrics,
 		Logger: logger, AllowedOrigins: cfg.AllowedOrigins, AllowedHosts: cfg.AllowedHosts, SecureCookies: cfg.SecureCookies,
 		Ready: a.ready, Collection: collection, Infra: infraView, Ping: pingView, Custom: a.Custom, History: a.History,

@@ -74,14 +74,36 @@ func (a *App) applyMonitorFile(ctx context.Context) {
 			configured["topology"][c.WorkspaceID] = tc.Enabled
 		}
 	}
+	// Authorization windows of the configured targets are persisted before
+	// any target becomes effective (V2.0-C C5, fail-closed): when they
+	// cannot be written, no new or changed target starts; each still
+	// active Workspace keeps the targets it ran with (whose windows are
+	// unchanged) and a Workspace that left active is still removed.
+	// Retried on every reload.
+	if err := a.syncTargetWindows(ctx, keep, time.Now()); err != nil {
+		a.Logger.Warn("ping target windows not persisted; new targets withheld", "error", err.Error())
+		for ws := range revs {
+			errs[ws] = "window_sync_failed"
+		}
+		safe := keep[:0:0]
+		for _, c := range keep {
+			if prev, ok := a.last.monitor[c.WorkspaceID]; ok {
+				safe = append(safe, prev)
+			} else {
+				delete(pcfgs, c.WorkspaceID)
+				delete(tcfgs, c.WorkspaceID)
+			}
+		}
+		keep = safe
+		for _, c := range keep {
+			pc, _ := players.Parse(c.Players)
+			tc, _ := topology.Parse(c.Topology)
+			pcfgs[c.WorkspaceID], tcfgs[c.WorkspaceID] = pc, tc
+		}
+	}
 	// Players first: the next Ping refresh probes the new player targets.
 	a.Players.Apply(pcfgs)
 	a.Ping.Apply(keep)
-	// Authorization windows of the configured targets (history reads only
-	// inside them); retried on every reload.
-	if err := ping.SyncTargetWindows(ctx, a.Store, keep, time.Now()); err != nil {
-		a.Logger.Warn("ping target windows not persisted", "error", err.Error())
-	}
 	a.Topology.Apply(tcfgs)
 	a.last.monitor = map[string]ping.Config{}
 	for _, c := range keep {
@@ -199,6 +221,11 @@ func (a *App) newMonitor() error {
 			}
 			full, _, ok := a.Infra.GetPair(ws)
 			return full.Snapshot, ok && full.Snapshot != nil
+		},
+		// C9: port counters read at the refresh (the Inspector GET only
+		// serialises the published values).
+		PortMetrics: func(ctx context.Context, s []infra.PortSubject, now time.Time) (map[string]infra.PortMetrics, error) {
+			return infra.ReadPortMetrics(ctx, client, s, now)
 		}}
 	a.healthWake = make(chan struct{}, 1)
 	a.Live = live.NewComposer(a.liveSources(), nil)

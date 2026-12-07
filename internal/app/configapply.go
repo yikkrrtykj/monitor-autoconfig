@@ -319,3 +319,12 @@ func sortInfra(c []infra.Config) {
 func sortPing(c []ping.Config) {
 	sort.Slice(c, func(i, j int) bool { return c[i].WorkspaceID < c[j].WorkspaceID })
 }
+
+// syncTargetWindows persists the Ping target authorization windows (a
+// field so tests can inject a storage failure).
+func (a *App) syncTargetWindows(ctx context.Context, keep []ping.Config, now time.Time) error {
+	if a.windowSync != nil {
+		return a.windowSync(ctx, keep, now)
+	}
+	return ping.SyncTargetWindows(ctx, a.Store, keep, now)
+}

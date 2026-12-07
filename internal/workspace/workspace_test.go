@@ -37,3 +37,16 @@ func TestConditionalRevisionAndDefaults(t *testing.T) {
 		t.Fatalf("schema 2 projection: %+v %v", got, err)
 	}
 }
+
+// C11: the big screen language comes from the schema 2 bigscreen section
+// (zh-CN for schema 1 configurations, which had no such setting).
+func TestC11BigscreenLanguage(t *testing.T) {
+	s2, err := workspace.DecodeSettings(2, []byte(`{"basics":{"event_name":"E"},"bigscreen":{"layout":"2Layer","stage_groups":[],"language":"en-US"}}`))
+	if err != nil || s2.BigscreenLanguage != "en-US" || s2.StageLayout != "2Layer" {
+		t.Fatalf("schema 2: %+v %v", s2, err)
+	}
+	s1, err := workspace.DecodeSettings(1, []byte(`{"event_name":"E","stage_layout":"233","stage_groups":[]}`))
+	if err != nil || s1.BigscreenLanguage != "zh-CN" {
+		t.Fatalf("schema 1: %+v %v", s1, err)
+	}
+}

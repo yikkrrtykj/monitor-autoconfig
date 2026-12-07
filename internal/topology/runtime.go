@@ -128,7 +128,10 @@ type InspectorPort struct {
 	Component   *PortComponent  `json:"component,omitempty"`
 	Bindings    []PortBinding   `json:"bindings,omitempty"`
 	Operational PortOperational `json:"operational"`
-	History     []HistoryLink   `json:"history,omitempty"`
+	// Live are the current counter values (C9): rates, error and discard
+	// rates with explicit validity; null when the port was not measured.
+	Live    *infra.PortMetrics `json:"live"`
+	History []HistoryLink      `json:"history,omitempty"`
 }
 
 type nodeMeta struct {
@@ -251,9 +254,11 @@ type Runtime struct {
 	ARP      ARPLookup
 	FDB      FDBLookup
 	// Infra is the B2 snapshot the Inspector excerpts (optional).
-	Infra  InfraSource
-	Now    func() time.Time
-	Logger *slog.Logger
+	Infra InfraSource
+	// PortMetrics reads the port counters at each refresh (optional, C9).
+	PortMetrics PortMetricsSource
+	Now         func() time.Time
+	Logger      *slog.Logger
 	// RedactKey tokenises identity values for readers without them.
 	RedactKey []byte
 
@@ -479,6 +484,11 @@ func (r *Runtime) RefreshOne(ctx context.Context, ws string) error {
 			snap, _ = r.Infra(ws)
 		}
 		applyInfra(ws, meta, snap)
+		if r.PortMetrics != nil {
+			if perr := applyPortMetrics(ctx, r.PortMetrics, meta, now); perr != nil && r.Logger != nil {
+				r.Logger.Warn("topology port metrics unavailable", "workspace", ws, "error", perr.Error())
+			}
+		}
 	}
 	if err == nil && r.ARP != nil && r.FDB != nil && len(serverAddrs) > 0 {
 		if aerr := AttachServers(ctx, ws, g, serverAddrs, swPorts, r.ARP, r.FDB, now); aerr != nil && r.Logger != nil {

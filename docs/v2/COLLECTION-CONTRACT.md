@@ -229,6 +229,7 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 | --- | --- | --- |
 | 端口 | `members`（LAG 成员）、`if_index`（ifIndex、boot_epoch、since）、`component`（堆叠成员 / 模块）、`bindings`（业务服务、角色、来源） | `port_index_map`、`port_components`、`port_bindings` + `business_services`（仅当前窗口） |
 | 端口 | `operational`（状态、采样时刻、速率、错误、丢弃） | SVI / Tunnel 端口取 B2 接口状态（`b2_interface_state`）；其他端口为 `unknown`（`port_operational_values_not_published_by_b3`），历史见 `history` |
+| 端口 | `live`（V2.0-C C9：`status`、`sampled_at`、`in_bps`/`out_bps`、`in_errors_per_s`/`out_errors_per_s`、`in_discards_per_s`/`out_discards_per_s`、`validity`、`continuity`、`reasons`） | 拓扑刷新时按设备当前 IPv4 管理地址（`target_ip`）与端口当前 ifIndex，对 `infra-switch-ifmib` 发一次有界查询（窗口 180s，最多 2048 端口）；速率沿用 B2-R02 计数器规则，`ifCounterDiscontinuityTime` 为连续性键：计数器清零为 `reset`、键变化为 `discontinuity`、缺样为 `gap`，均给 `null` 与原因，不出现负值、巨值或补零；样本超过 95s 为 `stale`；查询失败时已测端口为 `unknown`（`reasons.source=query_failed`），不保留旧速率；未测端口 `live=null`。其他来源未给状态的端口取计数器状态（`operational.reason=port_metrics`）。GET 只序列化已发布值，不查询 Prometheus、不触发 SNMP walk |
 | 端口 | `history` | 服务端模板 `interface_traffic`、`interface_errors` 的只读查询路径（仍需 `metrics.read`） |
 | 设备 | `components`（类别、槽位、型号、角色、序列号、来源、since） | `device_components`；无身份值权限时序列号置空 |
 | 设备 | `freshness`（来源、观测时刻、最近成功、boot_epoch、连续性、接口完整） | `device_live_view` |

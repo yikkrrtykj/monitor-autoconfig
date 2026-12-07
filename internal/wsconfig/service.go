@@ -896,3 +896,114 @@ func CancelInFlightTx(ctx context.Context, tx *sql.Tx, ws string, now time.Time)
 		WHERE workspace_id=? AND state IN ('pending', 'applying', 'recovering')`, ReasonLifecycleChanged, timefmt.Format(now), ws)
 	return err
 }
+
+// Compare returns the redacted field-level diff from Workspace base's
+// active configuration to Workspace cand's (V2.0-C C7: an imported
+// candidate against the Workspace it would replace). Secrets compare by
+// presence only.
+func (s *Service) Compare(ctx context.Context, base, cand string) (map[string]any, error) {
+	var out map[string]any
+	err := s.Store.Read(ctx, func(tx *sql.Tx) error {
+		a, ar, err := ActiveTx(ctx, tx, base)
+		if err != nil {
+			return err
+		}
+		b, br, err := ActiveTx(ctx, tx, cand)
+		if err != nil {
+			return err
+		}
+		d, err := Compute(a, b)
+		if err != nil {
+			return err
+		}
+		out = map[string]any{"base": map[string]any{"workspace_id": base, "revision": ar}, "candidate": map[string]any{"workspace_id": cand, "revision": br}, "diff": d}
+		return nil
+	})
+	return out, err
+}
+
+// StripSecrets removes every secret (sealed or redacted) from a: a
+// template or a copy to another Workspace never carries credentials (they
+// are sealed to their Workspace and must be entered again).
+func StripSecrets(a Aggregate) (Aggregate, error) {
+	t, err := tree(a)
+	if err != nil {
+		return Aggregate{}, err
+	}
+	out, err := mapSecrets(t, "", func(string, json.RawMessage) (any, error) { return nil, nil })
+	if err != nil {
+		return Aggregate{}, err
+	}
+	m, _ := out.(map[string]any)
+	return fromTree(m)
+}
+
+// CopyRequest creates a Workspace from another one's active configuration.
+type CopyRequest struct {
+	Source      string            `json:"source"`
+	ID          string            `json:"id"`
+	Name        string            `json:"name"`
+	Description string            `json:"description,omitempty"`
+	Metadata    map[string]string `json:"metadata,omitempty"`
+}
+
+// SaveAsTemplate creates template Workspace req.ID from the active
+// configuration of req.Source (secrets stripped); FromTemplate creates a
+// disabled Workspace from template req.Source. Both write the copied
+// configuration as revision 2 (source "template") in the creation
+// transaction; the copy never shares state, windows or history with its
+// source. (V2.0-C C8.)
+func (s *Service) SaveAsTemplate(ctx context.Context, ws *workspace.Service, g Guard, req CopyRequest) (workspace.Workspace, error) {
+	return s.copyInto(ctx, ws, g, req, true)
+}
+
+// FromTemplate: see SaveAsTemplate.
+func (s *Service) FromTemplate(ctx context.Context, ws *workspace.Service, g Guard, req CopyRequest) (workspace.Workspace, error) {
+	return s.copyInto(ctx, ws, g, req, false)
+}
+
+func (s *Service) copyInto(ctx context.Context, ws *workspace.Service, g Guard, req CopyRequest, asTemplate bool) (workspace.Workspace, error) {
+	now := s.now()
+	var src Aggregate
+	err := s.Store.Read(ctx, func(tx *sql.Tx) error {
+		lc, err := workspace.LoadLifecycleTx(ctx, tx, req.Source)
+		if err != nil {
+			return err
+		}
+		switch {
+		case lc.State == workspace.StateDeleted:
+			return apperr.New(apperr.CodeNotFound, "workspace not found")
+		case !asTemplate && lc.State != workspace.StateTemplate:
+			return apperr.Reasoned(apperr.CodeConflict, "source_not_template", "the source is not a template", nil)
+		case asTemplate && lc.State == workspace.StateTemplate:
+			return apperr.Reasoned(apperr.CodeConflict, "source_is_template", "the source is already a template", nil)
+		}
+		src, _, err = ActiveTx(ctx, tx, req.Source)
+		return err
+	})
+	if err != nil {
+		return workspace.Workspace{}, err
+	}
+	if src, err = StripSecrets(src); err != nil {
+		return workspace.Workspace{}, err
+	}
+	if !asTemplate {
+		// Module switches keep the template's values (never silently
+		// lost); their source records that they came from a template.
+		src.RemoteOB.Source, src.BusinessVLAN.Source = "template", "template"
+	}
+	raw, err := Encode(src)
+	if err != nil {
+		return workspace.Workspace{}, err
+	}
+	settings := workspace.DefaultSettings()
+	tmplOf := ""
+	if !asTemplate {
+		tmplOf = req.Source
+	}
+	return ws.CreateDisabled(ctx, g, workspace.CreateRequest{ID: req.ID, Name: req.Name, Description: req.Description, Metadata: req.Metadata,
+		Settings: &settings, Source: "template", TemplateOf: tmplOf, AsTemplate: asTemplate,
+		Within: func(ctx context.Context, tx *sql.Tx) error {
+			return writeRevisionTx(ctx, tx, req.ID, 1, 2, raw, "template", g.Actor(), now)
+		}}, now)
+}
