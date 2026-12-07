@@ -393,3 +393,46 @@ func TestRuntimeSlowWorkspaceDoesNotBlockOthers(t *testing.T) {
 	cancel()
 	<-done
 }
+
+// V2.0-D: a refresh tick that starts a hair early (ticker jitter) still
+// refreshes a domain whose cadence equals the tick; otherwise the gateway
+// domain refreshed every other tick and its validity lapsed in between.
+func TestRuntimeCadenceToleratesTickJitter(t *testing.T) {
+	rd := &fakeReader{series: fixtureSeries()}
+	clock := end
+	rt := NewRuntime(Options{Reader: rd, Store: &memStore{inv: map[string]Inventory{}}, Attributor: &autoAttributor{ifIndex: map[string]int{"ob-1": 12}}, Now: func() time.Time { return clock }})
+	rt.Apply(Plan{Workspaces: []Config{runtimeConfig()}})
+	gatewayAt := func() string {
+		v, ok := rt.Get("ws", true)
+		if !ok {
+			t.Fatal("not published")
+		}
+		for _, d := range v.Snapshot.Summary.Domains {
+			if d.Domain == "gateway" {
+				return d.SourceAt
+			}
+		}
+		t.Fatal("no gateway domain")
+		return ""
+	}
+	if err := rt.Refresh(context.Background(), "ws"); err != nil {
+		t.Fatal(err)
+	}
+	first := gatewayAt()
+	// Well inside the cadence: served from the cache.
+	clock = end.Add(2 * time.Second)
+	if err := rt.Refresh(context.Background(), "ws"); err != nil {
+		t.Fatal(err)
+	}
+	if got := gatewayAt(); got != first {
+		t.Fatalf("gateway refetched inside its cadence: %s -> %s", first, got)
+	}
+	// The next tick, 1ms early: due.
+	clock = end.Add(Cadence("gateway") - time.Millisecond)
+	if err := rt.Refresh(context.Background(), "ws"); err != nil {
+		t.Fatal(err)
+	}
+	if got := gatewayAt(); got == first {
+		t.Fatalf("gateway not refreshed on a jittered tick (source_at %s)", got)
+	}
+}

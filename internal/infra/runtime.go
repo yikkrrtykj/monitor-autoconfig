@@ -1297,7 +1297,11 @@ func (r *Runtime) fetchDue(ctx context.Context, st *wsState, qs map[string][]Que
 		}
 		dd := st.cache[d]
 		key := queriesKey(list)
-		if dd != nil && dd.key == key && dd.err != "budget_exceeded" && now.Sub(dd.at) < Cadence(d) && !dd.at.After(now) {
+		// A domain is due once its cadence elapsed, less half a refresh
+		// tick: tick start times jitter, and a cadence equal to the tick
+		// (gateway 5s) must not slip to every other tick, which would let
+		// its sample-age validity lapse between refreshes (V2.0-D).
+		if dd != nil && dd.key == key && dd.err != "budget_exceeded" && now.Sub(dd.at) < Cadence(d)-r.o.Interval/2 && !dd.at.After(now) {
 			continue
 		}
 		due[d] = true
