@@ -111,6 +111,8 @@ type Deps struct {
 	DHCP          *dhcp.Service
 	IPerf         *iperf.Runner
 	IPerfSettings func(ctx context.Context, ws string) (iperf.Settings, error)
+	// WANHistory reads WAN line history (V2.0-D F01; nil disables it).
+	WANHistory func(ctx context.Context, ws string, req infra.WANHistoryRequest, identityValues bool) (json.RawMessage, error)
 	// HistoryAfterReadHook is an optional test hook invoked after
 	// History.Read completes and before post-query revalidation runs.
 	HistoryAfterReadHook func()

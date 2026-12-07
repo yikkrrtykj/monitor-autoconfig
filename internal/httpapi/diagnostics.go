@@ -8,6 +8,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/auth"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/dhcp"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/iperf"
 )
 
@@ -27,6 +28,7 @@ func diagnosticsRoutes(s *Server) []Route {
 		{Method: "POST", Path: "/api/v2/workspaces/{ws}/diagnostics/iperf", Scope: ScopeWorkspace, Action: auth.ActionDiagnosticsRun, Handler: s.iperfStart},
 		{Method: "GET", Path: "/api/v2/workspaces/{ws}/diagnostics/iperf/{id}", Scope: ScopeWorkspace, Action: auth.ActionDiagnosticsRun, Handler: s.iperfTask},
 		{Method: "POST", Path: "/api/v2/workspaces/{ws}/diagnostics/iperf/{id}/stop", Scope: ScopeWorkspace, Action: auth.ActionDiagnosticsRun, Handler: s.iperfStop},
+		{Method: "GET", Path: "/api/v2/workspaces/{ws}/infra/wan/history", Scope: ScopeWorkspace, Action: auth.ActionMetricsRead, Handler: s.wanHistory},
 	}
 }
 
@@ -215,5 +217,25 @@ func (s *Server) iperfStop(w http.ResponseWriter, r *http.Request, rc *requestCo
 		return iperfError(err)
 	}
 	writeJSON(w, http.StatusOK, envelope{Data: t})
+	return nil
+}
+
+// wanHistory serves the RX/TX history of up to four WAN lines (line=<id>
+// repeated; range=5m..24h or start/end RFC 3339, at most 7 d). Line keys
+// and the body are redacted for readers without identity values.
+func (s *Server) wanHistory(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
+	if s.deps.WANHistory == nil {
+		return apperr.New(apperr.CodeUnavailable, "wan history is not enabled")
+	}
+	q := r.URL.Query()
+	req, err := infra.ParseWANHistory(q["line"], q.Get("range"), q.Get("start"), q.Get("end"), s.now())
+	if err != nil {
+		return err
+	}
+	body, err := s.deps.WANHistory(r.Context(), rc.ws, req, rc.principal.Can(auth.ActionIdentityValuesRead, rc.ws))
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: body})
 	return nil
 }

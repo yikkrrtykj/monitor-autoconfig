@@ -52,7 +52,10 @@ func (c ISPConfig) Manual() ManualMetadata {
 // Options configures the runtime.
 type Options struct {
 	Reader Reader
-	Store  InventoryPersistence
+	// History is the range access of WAN history reads (nil disables
+	// them; V2.0-D F01).
+	History RangeReader
+	Store   InventoryPersistence
 	// Attributor resolves the B0 bindings of device metrics; nil binds
 	// nothing (no device metric is attributed).
 	Attributor Attributor
@@ -131,6 +134,8 @@ type Runtime struct {
 
 	refreshes, failures, skipped atomic.Int64
 	redactKey                    []byte
+	// histSem bounds concurrent WAN history reads process wide.
+	histSem chan struct{}
 
 	commitHook func(stage string) // optional test hook around commit boundaries
 }
@@ -233,6 +238,7 @@ func NewRuntime(o Options) *Runtime {
 		o:              o,
 		ws:             map[string]*wsState{},
 		redactKey:      key,
+		histSem:        make(chan struct{}, WANHistoryMaxInFlight),
 		claims:         map[string]map[string]bool{},
 		addrClaims:     map[string]map[string]bool{},
 		wirelessClaims: map[string]map[string]bool{},

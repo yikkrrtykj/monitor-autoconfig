@@ -13,6 +13,7 @@ import (
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/dhcp"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/httpapi"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/iperf"
 )
 
@@ -198,4 +199,46 @@ func TestD1DiagnosticsDisabled(t *testing.T) {
 	op := e.login("oper")
 	op.do("GET", "/api/v2/workspaces/demo/diagnostics/dhcp", nil, 503)
 	op.do("GET", "/api/v2/workspaces/demo/diagnostics/iperf", nil, 503)
+}
+
+// TestD1WANHistoryRoute: a metrics read with validated ranges; the
+// identity right decides whether keys and addresses are redacted; Kiosk
+// and other Workspaces get nothing; disabled answers 503.
+func TestD1WANHistoryRoute(t *testing.T) {
+	type call struct {
+		ws       string
+		req      infra.WANHistoryRequest
+		identity bool
+	}
+	var mu sync.Mutex
+	var calls []call
+	e := setupWith(t, func(d *httpapi.Deps) {
+		d.WANHistory = func(_ context.Context, ws string, req infra.WANHistoryRequest, identity bool) (json.RawMessage, error) {
+			mu.Lock()
+			calls = append(calls, call{ws, req, identity})
+			mu.Unlock()
+			return json.RawMessage(`{"start":"s","end":"e","step_seconds":15,"rate_window_seconds":60,"source":"firewall-snmp","partial":false,"lines":[]}`), nil
+		}
+	})
+	root, viewer, stranger := e.login("root"), e.login("viewer"), e.login("stranger")
+	base := "/api/v2/workspaces/demo/infra/wan/history"
+	viewer.do("GET", base+"?line=wan:a&line=wan:b&range=6h", nil, 200)
+	root.do("GET", base+"?line=wan:a&start=2026-12-07T10:00:00Z&end=2026-12-07T11:00:00Z", nil, 200)
+	viewer.do("GET", base+"?line=wan:a&range=2d", nil, 400)
+	viewer.do("GET", base+"?range=1h", nil, 400)
+	viewer.do("GET", base+"?line=1&line=2&line=3&line=4&line=5&range=1h", nil, 400)
+	stranger.do("GET", base+"?line=wan:a&range=1h", nil, 404)
+	mu.Lock()
+	if len(calls) != 2 || calls[0].identity || !calls[1].identity || len(calls[0].req.LineIDs) != 2 || calls[0].req.End.Sub(calls[0].req.Start) != 6*time.Hour {
+		t.Fatalf("calls: %+v", calls)
+	}
+	mu.Unlock()
+	op := e.login("oper")
+	cred := data(op.do("POST", "/api/v2/workspaces/demo/kiosk-credentials", map[string]int{"ttl_seconds": 600}, 201, "X-CSRF-Token", op.csrf))
+	tv := &client{env: e}
+	tv.do("POST", "/api/v2/auth/kiosk", map[string]string{"token": cred["token"].(string)}, 200)
+	tv.do("GET", base+"?line=wan:a&range=1h", nil, 403)
+
+	off := setup(t)
+	off.login("viewer").do("GET", base+"?line=wan:a&range=1h", nil, 503)
 }

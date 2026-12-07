@@ -6124,6 +6124,110 @@
           }
         ]
       }
+    },
+    "/api/v2/workspaces/{ws}/infra/wan/history": {
+      "get": {
+        "operationId": "getWANHistory",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/WANHistoryResult"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "metrics.read",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "line",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "name": "range",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -11713,6 +11817,173 @@
         "required": [
           "server"
         ]
+      },
+      "WANHistoryPoint": {
+        "type": "object",
+        "properties": {
+          "t": {
+            "type": "string"
+          },
+          "in_bps": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "out_bps": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "t",
+          "in_bps",
+          "out_bps"
+        ]
+      },
+      "WANHistoryGeneration": {
+        "type": "object",
+        "properties": {
+          "generation": {
+            "type": "integer"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "port_id": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "end_reason": {
+            "type": "string"
+          },
+          "attribution": {
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "generation",
+          "from",
+          "to",
+          "attribution"
+        ]
+      },
+      "WANHistoryLine": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "observation": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "capacity": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "generations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WANHistoryGeneration"
+            }
+          },
+          "points": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WANHistoryPoint"
+            }
+          },
+          "in_points": {
+            "type": "integer"
+          },
+          "out_points": {
+            "type": "integer"
+          },
+          "gaps": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          },
+          "error": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "name",
+          "role",
+          "observation",
+          "state",
+          "capacity",
+          "generations",
+          "points",
+          "in_points",
+          "out_points",
+          "gaps"
+        ]
+      },
+      "WANHistoryResult": {
+        "type": "object",
+        "properties": {
+          "start": {
+            "type": "string"
+          },
+          "end": {
+            "type": "string"
+          },
+          "step_seconds": {
+            "type": "integer"
+          },
+          "rate_window_seconds": {
+            "type": "integer"
+          },
+          "source": {
+            "type": "string"
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WANHistoryLine"
+            }
+          },
+          "partial": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "start",
+          "end",
+          "step_seconds",
+          "rate_window_seconds",
+          "source",
+          "lines",
+          "partial"
+        ],
+        "description": "WAN RX/TX history (not the 15-minute live window). Points are served only while the line generation's trusted port holds the whole rate window; windows with a counter reset or discontinuity are gaps. Keys and body are redacted for readers without identity values."
       }
     },
     "responses": {

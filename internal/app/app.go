@@ -4,6 +4,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -176,7 +177,14 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 				}
 				targetDir = &d
 			}
-			a.Infra = infra.NewRuntime(infra.Options{Reader: infraClient, Store: infra.InventoryStore{Store: store},
+			// WAN history (D-F01) has its own client: a 7 d read never
+			// takes a refresh's request slots.
+			historyClient, err := prom.NewClient(cfg.PrometheusURL, infra.ClientLimits())
+			if err != nil {
+				closeAll()
+				return nil, err
+			}
+			a.Infra = infra.NewRuntime(infra.Options{Reader: infraClient, History: historyClient, Store: infra.InventoryStore{Store: store},
 				Attributor: infra.StoreAttributor{Store: store}, TargetDir: targetDir,
 				Interval: cfg.InfraRefreshInterval.D(), Logger: logger})
 		}
@@ -215,8 +223,9 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 		topoView, topoLog = a.Topology, a.TopologyLog
 	}
 	var infraView httpapi.InfraView
+	var wanHistory func(context.Context, string, infra.WANHistoryRequest, bool) (json.RawMessage, error)
 	if a.Infra != nil {
-		infraView = a.Infra
+		infraView, wanHistory = a.Infra, a.Infra.WANHistory
 	}
 	var pingView httpapi.PingView
 	if a.Ping != nil {
@@ -232,7 +241,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 		Logger: logger, AllowedOrigins: cfg.AllowedOrigins, AllowedHosts: cfg.AllowedHosts, SecureCookies: cfg.SecureCookies,
 		Ready: a.ready, Collection: collection, Infra: infraView, Ping: pingView, Custom: a.Custom, History: a.History,
 		Players: playersView, Topology: topoView, TopologyLog: topoLog, Config: a.ConfigSvc,
-		DHCP: a.DHCP, IPerf: a.IPerf, IPerfSettings: a.iperfSettings,
+		DHCP: a.DHCP, IPerf: a.IPerf, IPerfSettings: a.iperfSettings, WANHistory: wanHistory,
 		Live: a.Live, SSE: httpapi.SSEOptions{
 			MaxConnections: cfg.SSEMaxConnections, MaxPerPrincipal: cfg.SSEMaxPerPrincipal,
 			MaxPerWorkspace: cfg.SSEMaxPerWorkspace, MaxEventBytes: cfg.SSEMaxEventBytes,
