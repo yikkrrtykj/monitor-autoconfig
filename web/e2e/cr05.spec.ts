@@ -4,7 +4,9 @@ import { PASSWORD } from "./server";
 // C-R05: configuration UI functional closure on the real binary.
 
 async function signIn(page: Page, user: string) {
-  await page.goto("/");
+  // V2.0-D: monitoring views are the landing page; configuration lives in
+  // the Admin view.
+  await page.goto("/#/admin");
   await page.locator('input[name="username"]').fill(user);
   await page.locator('input[name="password"]').fill(PASSWORD);
   await page.getByTestId("login-submit").click();

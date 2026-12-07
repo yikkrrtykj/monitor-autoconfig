@@ -179,7 +179,7 @@ export function ConfigPage({ ws, onDirty }: { ws: string; onDirty?: (dirty: bool
   };
 
   return (
-    <div className="grid gap-3 lg:grid-cols-2" data-testid="config-page">
+    <div className="grid grid-cols-1 gap-3 lg:grid-cols-2" data-testid="config-page">
       <Card className="lg:col-span-2">
         <CardHeader>
           <CardTitle>{t("config.title")}</CardTitle>

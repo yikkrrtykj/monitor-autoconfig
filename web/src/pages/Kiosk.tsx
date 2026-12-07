@@ -6,6 +6,9 @@ import { useSession } from "@/lib/session";
 import { isLanguage } from "@/i18n";
 import { ErrorText } from "@/components/ErrorText";
 import { Badge } from "@/components/ui/badge";
+import { FixtureProvider } from "@/proto/data";
+import { TimeProvider } from "@/proto/time";
+import { TournamentScreen } from "@/proto/views/Bigscreen";
 
 // The kiosk token travels in the URL fragment (never sent to the server or
 // logged by proxies) and is removed from the address bar after reading.
@@ -25,8 +28,7 @@ interface Bigscreen {
 }
 
 // C11: the big screen's language is its own configuration (bigscreen
-// projection), never an operator's preference. The six-view screen itself
-// is D-stage work; this page only proves the session and language path.
+// projection), never an operator's preference.
 export function KioskPage({ token }: { token?: string }) {
   const { t, i18n } = useTranslation();
   const qc = useQueryClient();
@@ -52,20 +54,27 @@ export function KioskPage({ token }: { token?: string }) {
     const l = screen.data?.language;
     if (isLanguage(l) && i18n.language !== l) void i18n.changeLanguage(l);
   }, [screen.data, i18n]);
+  // The big screen: read only (the kiosk principal cannot write, enforced
+  // by the server), LIVE only, in the screen's configured language.
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center gap-3 p-6" data-testid="kiosk">
+    <div className="flex h-screen flex-col overflow-hidden" data-testid="kiosk">
       <ErrorText error={exchange.error ?? screen.error} />
       {screen.data ? (
         <>
-          <h1 className="text-2xl font-semibold text-slate-100">{screen.data.workspace_name}</h1>
-          <div className="flex gap-2">
+          <div className="flex items-center gap-2 px-2 pt-1 text-xs text-slate-400">
+            <span className="font-semibold text-slate-200">{screen.data.workspace_name}</span>
             <Badge testId="kiosk-language">{t(`common.languages.${isLanguage(screen.data.language) ? screen.data.language : "zh-CN"}`)}</Badge>
-            <Badge>{screen.data.stage_layout}</Badge>
           </div>
-          <p className="text-sm text-slate-400">{t("common.prototypeNotice")}</p>
+          <div className="min-h-0 flex-1">
+            <TimeProvider locked>
+              <FixtureProvider scenario="normal" workspace={ws ?? "demo"}>
+                <TournamentScreen layoutId={screen.data.stage_layout} kiosk />
+              </FixtureProvider>
+            </TimeProvider>
+          </div>
         </>
       ) : (
-        <p className="text-sm text-slate-400">{t("common.loading")}</p>
+        <p className="p-6 text-sm text-slate-400">{t("common.loading")}</p>
       )}
     </div>
   );
