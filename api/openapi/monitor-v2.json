@@ -10063,6 +10063,40 @@
               "null"
             ]
           },
+          "capacity_bps": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Current ifHighSpeed of the same port segment x 1e6; null (reasons.capacity_bps=capacity_unknown) without a trusted value."
+          },
+          "in_utilization": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "in_bps / capacity_bps (fraction); null when either is unknown."
+          },
+          "out_utilization": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "field_sampled_at": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Sample time of each published field (status, in_bps, ..., capacity_bps)."
+          },
+          "valid_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "min(newest used sample + 95 s, end of the port's current binding window); null when nothing is valid."
+          },
           "validity": {
             "type": "string",
             "enum": [
@@ -10079,15 +10113,27 @@
               "unverified"
             ]
           },
+          "binding": {
+            "type": "string",
+            "description": "Attribution state of the port at the refresh (B0/B2 windows): bound, or why not (no_port, ambiguous, untrusted, fragmented, changed, inactive_ws, port_replaced, not_current, mismatch, unknown). Only a bound port carries values."
+          },
+          "if_index": {
+            "type": "integer",
+            "description": "ifIndex of the current binding segment."
+          },
+          "boot_epoch": {
+            "type": "string",
+            "description": "Boot epoch of the current binding segment."
+          },
+          "source": {
+            "type": "string"
+          },
           "reasons": {
             "type": "object",
             "additionalProperties": {
               "type": "string"
             },
-            "description": "Per field without a value: reset, discontinuity, gap, invalid, no_samples, stale, sample_too_old, query_failed (key source), ..."
-          },
-          "source": {
-            "type": "string"
+            "description": "Per field without a value: reset, discontinuity, gap, invalid, no_samples, stale, sample_too_old, current_segment_pending, capacity_unknown; key source: query_failed, binding_read_failed, not_measured; key binding: binding_<state>, binding_changed (the binding changed during the request), attribution_unavailable; key budget: port_budget_exceeded (stable selection by key; the rest are stated, never silently dropped); ..."
           }
         },
         "additionalProperties": false,
@@ -10100,10 +10146,15 @@
           "out_errors_per_s",
           "in_discards_per_s",
           "out_discards_per_s",
+          "capacity_bps",
+          "in_utilization",
+          "out_utilization",
+          "valid_until",
           "validity",
-          "source"
+          "source",
+          "binding"
         ],
-        "description": "V2.0-C C9 current values of one port, computed at the topology refresh from the switch ifmib counters (ifHC*Octets, if*Errors, if*Discards, ifOperStatus, ifCounterDiscontinuityTime). A counter reset or discontinuity change yields null with a reason, never a negative, huge or zero rate. A GET only serialises the published values (no Prometheus query, no SNMP walk)."
+        "description": "V2.0-C current values of one port, computed at the topology refresh from the switch ifmib counters (ifHC*Octets, if*Errors, if*Discards, ifOperStatus, ifHighSpeed, ifCounterDiscontinuityTime), the scrape status and sysUpTime. C-R01: values come only from samples attributed to this Workspace's port in the current segment of its binding (address window, ifIndex window, boot epoch; other holders' windows excluded; the binding is re-read after the request and a change yields binding_changed). A counter reset, discontinuity change or boot yields null with a reason, never a negative, huge or zero rate; continuity is confirmed only with discontinuity, scrape and boot evidence, else unverified. A GET only serialises the published values (no Prometheus query, no SNMP walk)."
       }
     },
     "responses": {

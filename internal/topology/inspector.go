@@ -3,10 +3,10 @@ package topology
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"net/netip"
 	"net/url"
 	"sort"
-	"strconv"
 	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
@@ -66,9 +66,10 @@ type PortOperational struct {
 	Reason    string  `json:"reason,omitempty"`
 }
 
-// PortMetricsSource reads the current values of ports at a topology
-// refresh (one bounded query; never at a GET). V2.0-C C9.
-type PortMetricsSource func(ctx context.Context, subjects []infra.PortSubject, now time.Time) (map[string]infra.PortMetrics, error)
+// PortMetricsSource reads the current values of ports of a Workspace at a
+// topology refresh (bounded batch requests, attributed through the B0/B2
+// binding history; never at a GET). V2.0-C C9 / C-R01.
+type PortMetricsSource func(ctx context.Context, ws string, subjects []infra.PortSubject, now time.Time) (map[string]infra.PortMetrics, error)
 
 // portKey is the subject key of a port.
 func portKey(dev, port string) string { return dev + "|" + port }
@@ -76,8 +77,9 @@ func portKey(dev, port string) string { return dev + "|" + port }
 // applyPortMetrics measures every port with a current ifIndex on a device
 // with an IPv4 management address and attaches the values as Live; a port
 // whose state no other source published takes the counters' state. A
-// failed query marks the ports unknown (never a stale or zero rate).
-func applyPortMetrics(ctx context.Context, src PortMetricsSource, meta map[string]nodeMeta, now time.Time) error {
+// failed binding read or query marks the ports unknown (never a stale or
+// zero rate).
+func applyPortMetrics(ctx context.Context, ws string, src PortMetricsSource, meta map[string]nodeMeta, now time.Time) error {
 	var subjects []infra.PortSubject
 	for dev, m := range meta {
 		target := ""
@@ -91,10 +93,10 @@ func applyPortMetrics(ctx context.Context, src PortMetricsSource, meta map[strin
 			continue
 		}
 		for _, p := range m.Ports {
-			if p.Index == nil || len(subjects) >= infra.MaxPortSubjects {
+			if p.Index == nil {
 				continue
 			}
-			subjects = append(subjects, infra.PortSubject{Key: portKey(dev, p.ID), Target: target, IfIndex: strconv.Itoa(p.Index.IfIndex)})
+			subjects = append(subjects, infra.PortSubject{Key: portKey(dev, p.ID), DeviceID: dev, PortID: p.ID, Address: target, IfIndex: p.Index.IfIndex})
 		}
 	}
 	if len(subjects) == 0 {
@@ -104,7 +106,11 @@ func applyPortMetrics(ctx context.Context, src PortMetricsSource, meta map[strin
 	for _, sub := range subjects {
 		measured[sub.Key] = true
 	}
-	got, err := src(ctx, subjects, now)
+	got, err := src(ctx, ws, subjects, now)
+	failReason := "query_failed"
+	if errors.Is(err, infra.ErrPortBindingRead) {
+		failReason = "binding_read_failed"
+	}
 	for dev, m := range meta {
 		for i := range m.Ports {
 			p := &m.Ports[i]
@@ -114,11 +120,11 @@ func applyPortMetrics(ctx context.Context, src PortMetricsSource, meta map[strin
 				continue
 			}
 			if err != nil {
-				v = infra.PortMetrics{Status: OperUnknown, Validity: "unknown", Source: "prometheus:" + infra.PortJob, Reasons: map[string]string{"source": "query_failed"}}
+				v = infra.UnknownPortMetrics("source", failReason)
 			} else if v0, ok := got[k]; ok {
 				v = v0
 			} else {
-				continue
+				v = infra.UnknownPortMetrics("source", "not_measured")
 			}
 			lv := v
 			p.Live = &lv

@@ -485,7 +485,7 @@ func (r *Runtime) RefreshOne(ctx context.Context, ws string) error {
 		}
 		applyInfra(ws, meta, snap)
 		if r.PortMetrics != nil {
-			if perr := applyPortMetrics(ctx, r.PortMetrics, meta, now); perr != nil && r.Logger != nil {
+			if perr := applyPortMetrics(ctx, ws, r.PortMetrics, meta, now); perr != nil && r.Logger != nil {
 				r.Logger.Warn("topology port metrics unavailable", "workspace", ws, "error", perr.Error())
 			}
 		}

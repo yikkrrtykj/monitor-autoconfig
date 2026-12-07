@@ -222,11 +222,10 @@ func (a *App) newMonitor() error {
 			full, _, ok := a.Infra.GetPair(ws)
 			return full.Snapshot, ok && full.Snapshot != nil
 		},
-		// C9: port counters read at the refresh (the Inspector GET only
+		// C9 / C-R01: port counters read at the refresh and attributed
+		// through the B0/B2 binding history (the Inspector GET only
 		// serialises the published values).
-		PortMetrics: func(ctx context.Context, s []infra.PortSubject, now time.Time) (map[string]infra.PortMetrics, error) {
-			return infra.ReadPortMetrics(ctx, client, s, now)
-		}}
+		PortMetrics: infra.PortReader{Reader: client, Attributor: infra.StoreAttributor{Store: a.Store}}.Read}
 	a.healthWake = make(chan struct{}, 1)
 	a.Live = live.NewComposer(a.liveSources(), nil)
 	return nil
