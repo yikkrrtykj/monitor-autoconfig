@@ -4,6 +4,8 @@
 
 以 V1 清单、配置、环境、事故、身份、配置版本和活动 TSDB 创建只读输入清单，记录来源 SHA、schema、映射及计数。导入在独立候选 Workspace 和事务中完成，校验引用、差异和文件完整性后再候选切换，失败保留原始数据。
 
+V1 → Schema 2 转换（V2.0-C C-R04）：输入为 V1 `event-config.yml`，可选 `.env`、`custom-ping.json` 与 `custom-ping-dns.json`，全部只读；`.env` 敏感值在解析时即丢弃。转换生成 collection / infra / monitor（Ping、Custom 策略、Player、Topology）完整段，并为每个 V1 来源（配置路径、`.env` 键、Custom 目标）给出唯一状态：`converted`、`needs_manual_input`、`sensitive_not_imported`、`retired`、`not_applicable`、`conflict_unsupported`。导入创建禁用候选（revision 1 仅含基础/大屏/Remote OB/Business VLAN），完整聚合作为导入管理员的草稿，必须经脱敏 Diff、预检和 Apply 才生效。V1 无 HA 模式和凭据值：HA 模式留空、凭据只写环境变量引用，预检在管理员补齐前失败。关键行（冲突、HA 模式、凭据）存在时，未在导入后成功 Apply 已审核 revision 前拒绝启用（`import_review_required`）；冲突项不写入聚合。Custom Ping 目标一律禁用导入，启用即新的探测授权；V1 DNS generation 只作历史，导入时关闭仍开放的 generation，不生成端点授权窗口，新 generation 编号接续导入最大值。模板只复制剥离凭据的配置，不含导入记录、DNS 历史、Custom 目标或任何授权窗口。
+
 新 Workspace 的 Remote OB 默认关。V1 若已设置 Tunnel/Business VLAN 接口映射，导入按已配置分别开启，显式源开关优先；配置冲突或不完整需进入迁移报告供 Owner 决策，禁止静默丢弃。Enabled 且没有可用映射显示 Unconfigured。禁用隐藏展示。保存模块配置和来源证据。
 
 Config Revision 比较、快照、operation 唯一键与状态写入按 [数据合同](DATA-MODEL.md)；Pending 有界复查，确定失败定向恢复，恢复失败提示人工介入。旧 V1 数据中的事故保留原始历史与超限保护。

@@ -14,6 +14,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/v1import"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/wsconfig"
 )
 
@@ -394,6 +395,9 @@ func (a *App) newConfig() {
 	a.ConfigSvc = &wsconfig.Service{Store: a.Store, Sealer: keyringSealer{a.Keys}, Env: collect.OSEnv(), Kick: a.Exec.Kick}
 	a.Workspaces.OnLifecycleTx(func(ctx context.Context, tx *sql.Tx, ws, _, _ string, _ int64, now time.Time) error {
 		return wsconfig.CancelInFlightTx(ctx, tx, ws, now)
+	})
+	a.Workspaces.OnLifecycleTx(func(ctx context.Context, tx *sql.Tx, ws, _, to string, _ int64, _ time.Time) error {
+		return v1import.EnableGateTx(ctx, tx, ws, to)
 	})
 }
 

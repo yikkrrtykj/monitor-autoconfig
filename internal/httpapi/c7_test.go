@@ -46,6 +46,18 @@ func TestC7V1ImportCandidate(t *testing.T) {
 		t.Fatalf("candidate: %v", created)
 	}
 	root.do("POST", "/api/v2/imports/v1", req, 409, csrf(root)...)
+	// C-R04: the response carries the conversion matrix and the Admin's
+	// import draft; with critical rows the candidate cannot be enabled
+	// before a reviewed revision is applied.
+	conv := created["conversion"].(map[string]any)
+	draft, _ := created["draft"].(map[string]any)
+	if conv["blocking"].(float64) < 1 || len(conv["fields"].([]any)) == 0 || draft == nil || draft["id"] == "" {
+		t.Fatalf("conversion/draft: %v %v", conv["blocking"], created["draft_error"])
+	}
+	refused := root.do("POST", "/api/v2/workspaces/v1-candidate/lifecycle/transitions", map[string]any{"to": "active", "expected_generation": 1}, 409, csrf(root)...)
+	if refused["error"].(map[string]any)["reason"] != "import_review_required" {
+		t.Fatalf("enable before review: %v", refused)
+	}
 
 	cmp := data(root.do("GET", "/api/v2/workspaces/demo/config/compare?with=v1-candidate", nil, 200))
 	if cmp["candidate"].(map[string]any)["workspace_id"] != "v1-candidate" || cmp["diff"].(map[string]any)["total"].(float64) == 0 {

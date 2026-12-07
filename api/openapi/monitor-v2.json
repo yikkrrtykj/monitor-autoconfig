@@ -5095,6 +5095,16 @@
                         "wireless": {
                           "type": "object",
                           "additionalProperties": true
+                        },
+                        "conversion": {
+                          "$ref": "#/components/schemas/V1ImportConversion"
+                        },
+                        "draft": {
+                          "$ref": "#/components/schemas/ConfigDraft"
+                        },
+                        "draft_error": {
+                          "type": "string",
+                          "description": "stable reason when the import draft could not be saved (the disabled candidate exists)"
                         }
                       },
                       "additionalProperties": false,
@@ -5102,7 +5112,8 @@
                         "workspace",
                         "import_run",
                         "issues",
-                        "wireless"
+                        "wireless",
+                        "conversion"
                       ]
                     }
                   },
@@ -9969,6 +9980,14 @@
           },
           "dns_state": {
             "type": "string"
+          },
+          "env": {
+            "type": "string",
+            "description": "V1 .env content (optional, ≤4 MiB); sensitive values are dropped while parsing and never stored or echoed"
+          },
+          "custom_ping": {
+            "type": "string",
+            "description": "V1 custom-ping.json manifest (optional, ≤4 MiB); targets are imported disabled"
           }
         },
         "additionalProperties": false,
@@ -10155,6 +10174,86 @@
           "binding"
         ],
         "description": "V2.0-C current values of one port, computed at the topology refresh from the switch ifmib counters (ifHC*Octets, if*Errors, if*Discards, ifOperStatus, ifHighSpeed, ifCounterDiscontinuityTime), the scrape status and sysUpTime. C-R01: values come only from samples attributed to this Workspace's port in the current segment of its binding (address window, ifIndex window, boot epoch; other holders' windows excluded; the binding is re-read after the request and a change yields binding_changed). A counter reset, discontinuity change or boot yields null with a reason, never a negative, huge or zero rate; continuity is confirmed only with discontinuity, scrape and boot evidence, else unverified. A GET only serialises the published values (no Prometheus query, no SNMP walk)."
+      },
+      "V1ImportConversion": {
+        "type": "object",
+        "description": "V1 -> Schema 2 conversion (C-R04): converted sections, one status row per V1 source and the count of critical rows that keep enabling refused until a reviewed revision is applied.",
+        "properties": {
+          "collection": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "infra": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "monitor": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "unpoller_url": {
+            "type": "string"
+          },
+          "unpoller_enabled": {
+            "type": "boolean"
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "source": {
+                  "type": "string"
+                },
+                "target": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "converted",
+                    "needs_manual_input",
+                    "sensitive_not_imported",
+                    "retired",
+                    "not_applicable",
+                    "conflict_unsupported"
+                  ]
+                },
+                "critical": {
+                  "type": "boolean"
+                },
+                "note": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "source",
+                "status",
+                "note"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "blocking": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "custom_targets": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          }
+        },
+        "required": [
+          "fields",
+          "blocking"
+        ],
+        "additionalProperties": false
       }
     },
     "responses": {

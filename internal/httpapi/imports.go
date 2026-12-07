@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"net/http"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
@@ -31,21 +32,32 @@ type importRequest struct {
 	Name        string `json:"name,omitempty"`
 	EventConfig string `json:"event_config"`
 	DNSState    string `json:"dns_state,omitempty"`
+	// Env is the V1 .env and CustomPing the V1 custom-ping.json manifest
+	// (optional, read only; sensitive .env values are dropped on parse).
+	Env        string `json:"env,omitempty"`
+	CustomPing string `json:"custom_ping,omitempty"`
 }
 
-const importBodyLimit = 2*v1import.MaxInputBytes + (64 << 10)
+const importBodyLimit = 4*v1import.MaxInputBytes + (64 << 10)
 
 func (s *Server) buildImport(w http.ResponseWriter, r *http.Request) (importRequest, v1import.Plan, error) {
 	var req importRequest
 	if err := decodeJSONLimit(r, w, &req, importBodyLimit); err != nil {
 		return req, v1import.Plan{}, err
 	}
-	if req.EventConfig == "" || len(req.EventConfig) > v1import.MaxInputBytes || len(req.DNSState) > v1import.MaxInputBytes {
+	if req.EventConfig == "" || len(req.EventConfig) > v1import.MaxInputBytes || len(req.DNSState) > v1import.MaxInputBytes ||
+		len(req.Env) > v1import.MaxInputBytes || len(req.CustomPing) > v1import.MaxInputBytes {
 		return req, v1import.Plan{}, apperr.Reasoned(apperr.CodeBadRequest, "import_input_invalid", "event_config is required and inputs are at most 4 MiB", nil)
 	}
 	in := v1import.Inputs{EventConfig: []byte(req.EventConfig)}
 	if req.DNSState != "" {
 		in.DNSState = []byte(req.DNSState)
+	}
+	if req.Env != "" {
+		in.Env = []byte(req.Env)
+	}
+	if req.CustomPing != "" {
+		in.CustomPing = []byte(req.CustomPing)
 	}
 	plan, err := v1import.BuildPlan(in)
 	if err != nil {
@@ -79,8 +91,33 @@ func (s *Server) importCandidate(w http.ResponseWriter, r *http.Request, rc *req
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusCreated, envelope{Data: map[string]any{"workspace": ws, "import_run": run, "issues": plan.Issues, "wireless": plan.Wireless}})
+	out := map[string]any{"workspace": ws, "import_run": run, "issues": plan.Issues, "wireless": plan.Wireless, "conversion": plan.Conversion}
+	// The converted Schema 2 aggregate becomes the importing Admin's draft
+	// of the (disabled) candidate: it runs only after its redacted diff
+	// is reviewed, its pre-flight passes and it is applied. Critical rows
+	// keep enabling refused until then (v1import.EnableGateTx).
+	if svc, err := s.configSvc(); err == nil {
+		d, err := s.importDraft(r, rc, svc, ws.ID, plan)
+		if err != nil {
+			out["draft_error"] = apperr.As(err).Reason
+		} else {
+			out["draft"] = d
+		}
+	}
+	writeJSON(w, http.StatusCreated, envelope{Data: out})
 	return nil
+}
+
+func (s *Server) importDraft(r *http.Request, rc *requestContext, svc *wsconfig.Service, ws string, plan v1import.Plan) (wsconfig.Draft, error) {
+	base, rev, err := svc.Active(r.Context(), ws)
+	if err != nil {
+		return wsconfig.Draft{}, err
+	}
+	body, err := json.Marshal(wsconfig.FromV1(base, plan))
+	if err != nil {
+		return wsconfig.Draft{}, err
+	}
+	return svc.SaveDraft(r.Context(), s.configGuard(rc), ws, wsconfig.SaveDraftRequest{Body: body, BaseRevision: rev.Revision})
 }
 
 func (s *Server) configCompare(w http.ResponseWriter, r *http.Request, rc *requestContext) error {

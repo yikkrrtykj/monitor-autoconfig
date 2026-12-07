@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/netip"
@@ -34,10 +35,14 @@ var StageLayouts = map[string][][]int{
 	"tournament-6":         {{1, 2, 3}, {4, 5, 6}},
 }
 
-// Inputs are raw V1 files. DNSState is optional.
+// Inputs are raw V1 files (read only). DNSState, Env (the V1 .env) and
+// CustomPing (the V1 custom-ping.json manifest) are optional. Sensitive
+// .env values are dropped while parsing and never reach the plan.
 type Inputs struct {
 	EventConfig []byte
 	DNSState    []byte
+	Env         []byte
+	CustomPing  []byte
 }
 
 // Issue is a report item for the Owner.
@@ -92,6 +97,10 @@ type Plan struct {
 	Wireless       Wireless           `json:"wireless"`
 	Issues         []Issue            `json:"issues"`
 	Inputs         map[string]string  `json:"inputs"`
+	// Conversion is the Schema 2 aggregate content and its per-field
+	// matrix (C-R04); it supersedes the DEFERRED phases of Mapping for
+	// every row it converts.
+	Conversion Conversion `json:"conversion"`
 }
 
 var (
@@ -138,7 +147,8 @@ func str(v any) string {
 // BuildPlan parses V1 inputs into a plan. It never fails silently: anything
 // not imported is listed in Issues.
 func BuildPlan(in Inputs) (Plan, error) {
-	if len(in.EventConfig) == 0 || len(in.EventConfig) > MaxInputBytes || len(in.DNSState) > MaxInputBytes {
+	if len(in.EventConfig) == 0 || len(in.EventConfig) > MaxInputBytes || len(in.DNSState) > MaxInputBytes ||
+		len(in.Env) > MaxInputBytes || len(in.CustomPing) > MaxInputBytes {
 		return Plan{}, apperr.New(apperr.CodeBadRequest, "event config is required and inputs are limited to 4 MiB")
 	}
 	parsed, err := ParseSimpleYAML(string(in.EventConfig))
@@ -217,6 +227,21 @@ func BuildPlan(in Inputs) (Plan, error) {
 			plan.DNSTargets = targets
 		}
 	}
+	var env map[string]string
+	if len(in.Env) > 0 {
+		plan.Inputs[".env"] = digest(in.Env)
+		env = parseEnv(in.Env)
+	}
+	var custom []CustomTarget
+	var customErr error
+	if len(in.CustomPing) > 0 {
+		plan.Inputs["custom-ping.json"] = digest(in.CustomPing)
+		custom, customErr = parseCustom(in.CustomPing)
+		if customErr != nil {
+			plan.Issues = append(plan.Issues, Issue{"custom-ping.json", customErr.Error(), "needs_decision"})
+		}
+	}
+	plan.Conversion = convert(doc, plan.Mapping, env, len(in.Env) > 0, custom, customErr)
 	return plan, nil
 }
 
@@ -418,19 +443,92 @@ func writeImportTx(ctx context.Context, tx *sql.Tx, id, runID string, plan Plan,
 		return err
 	}
 	inputs, _ := json.Marshal(plan.Inputs)
+	// V1 DNS history is history only: generations still open in V1 are
+	// closed at the import time (the V1 resolver no longer answers for
+	// this Workspace), no endpoint authorization window is created from
+	// them, and new V2 generations are numbered after the highest imported
+	// one (dns_generation_unique).
+	nowEp := float64(now.UnixNano()) / 1e9
+	maxGen := 0
 	for _, t := range plan.DNSTargets {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO dns_targets (workspace_id, id, address, current_generation) VALUES (?, ?, ?, ?)`,
 			id, t.ID, t.Address, t.CurrentGeneration); err != nil {
 			return err
 		}
 		for _, g := range t.Generations {
+			end := g.End
+			if end == nil {
+				e := math.Max(g.Start, nowEp)
+				end = &e
+			}
+			if g.Generation > maxGen {
+				maxGen = g.Generation
+			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO dns_generations (workspace_id, target_id, generation, ip, started_at, ended_at, sample_not_before)
-				VALUES (?, ?, ?, ?, ?, ?, ?)`, id, t.ID, g.Generation, g.IP, g.Start, g.End, g.SampleNotBefore); err != nil {
+				VALUES (?, ?, ?, ?, ?, ?, ?)`, id, t.ID, g.Generation, g.IP, g.Start, end, g.SampleNotBefore); err != nil {
 				return err
 			}
+		}
+	}
+	// V1 custom Ping targets are imported disabled: enabling one is a new,
+	// explicit probe authorization (its endpoint window opens then).
+	ts := timefmt.Format(now)
+	for _, t := range plan.Conversion.CustomTargets {
+		cidrs, _ := json.Marshal(t.PrivateCIDRs)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO custom_ping_targets (workspace_id, id, name, grp, kind, address, private_cidrs, enabled, revision, endpoint_revision, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1, 1, ?, ?)`, id, t.ID, t.Name, t.Group, t.Kind, t.Address, string(cidrs), ts, ts); err != nil {
+			return err
+		}
+	}
+	if len(plan.Conversion.CustomTargets) > 0 || maxGen > 0 {
+		rev := 0
+		if len(plan.Conversion.CustomTargets) > 0 {
+			rev = 1
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO custom_ping_meta (workspace_id, revision, last_generation) VALUES (?, ?, ?)`, id, rev, maxGen); err != nil {
+			return err
 		}
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO import_runs (workspace_id, id, source, inputs, report, created_at) VALUES (?, ?, 'v1', ?, ?, ?)`,
 		id, runID, string(inputs), string(report), timefmt.Format(now))
 	return err
+}
+
+// ReasonImportReviewRequired refuses enabling a V1 import candidate whose
+// conversion has unresolved critical rows and that no reviewed revision
+// has been applied to since the import.
+const ReasonImportReviewRequired = "import_review_required"
+
+// EnableGateTx is the lifecycle in-transaction hook of V1 import
+// candidates (C-R04): enabling is refused while the latest import run of
+// the Workspace reports critical rows (conflicts, missing HA mode or
+// credentials, ...) and no configuration revision has been applied
+// (pre-flight passed, operation Applied) after that import.
+func EnableGateTx(ctx context.Context, tx *sql.Tx, ws, to string) error {
+	if to != "active" {
+		return nil
+	}
+	var blocking int
+	var created string
+	err := tx.QueryRowContext(ctx, `SELECT ifnull(json_extract(report, '$.conversion.blocking'), 0), created_at FROM import_runs
+		WHERE workspace_id=? ORDER BY created_at DESC LIMIT 1`, ws).Scan(&blocking, &created)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if blocking == 0 {
+		return nil
+	}
+	var applied int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM config_operations WHERE workspace_id=? AND state='applied' AND created_at >= ?`,
+		ws, created).Scan(&applied); err != nil {
+		return err
+	}
+	if applied == 0 {
+		return apperr.Reasoned(apperr.CodeConflict, ReasonImportReviewRequired,
+			"the V1 import has unresolved critical items: review the import draft, pass pre-flight and apply it first", map[string]any{"blocking": blocking})
+	}
+	return nil
 }

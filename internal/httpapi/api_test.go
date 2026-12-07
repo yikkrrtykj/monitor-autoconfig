@@ -26,6 +26,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/testutil"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/v1import"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/wsconfig"
 )
@@ -276,6 +277,9 @@ func setup(t *testing.T) *env {
 		ReadFile: func(string) ([]byte, error) { return nil, os.ErrNotExist }, Stat: func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }}}
 	ws.OnLifecycleTx(func(ctx context.Context, tx *sql.Tx, id, _, _ string, _ int64, now time.Time) error {
 		return wsconfig.CancelInFlightTx(ctx, tx, id, now)
+	})
+	ws.OnLifecycleTx(func(ctx context.Context, tx *sql.Tx, id, _, to string, _ int64, _ time.Time) error {
+		return v1import.EnableGateTx(ctx, tx, id, to)
 	})
 	api := httpapi.New(httpapi.Deps{Store: store, Auth: authService, Workspaces: ws, Inventory: a.Inventory, Config: cfgSvc,
 		Snapshots: a.Snapshots, Logger: logger, Ready: func(context.Context) map[string]string { return map[string]string{"storage": "ok"} }})
