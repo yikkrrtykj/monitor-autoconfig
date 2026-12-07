@@ -469,6 +469,12 @@ func (s *Service) evidenceTx(ctx context.Context, tx *sql.Tx, ws string) (Eviden
 	for _, x := range others {
 		a, _, err := ActiveTx(ctx, tx, x.id)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ev, ctx.Err()
+			}
+			// Never skip silently: an unreadable Workspace makes the
+			// cross-Workspace evidence incomplete (pre-flight fails).
+			ev.Others = append(ev.Others, Other{WorkspaceID: x.id, Active: x.active, Unreadable: true})
 			continue
 		}
 		ev.Others = append(ev.Others, Other{WorkspaceID: x.id, Active: x.active, Aggregate: a})
@@ -477,15 +483,143 @@ func (s *Service) evidenceTx(ctx context.Context, tx *sql.Tx, ws string) (Eviden
 	if err != nil {
 		return ev, err
 	}
-	defer rows.Close()
 	for rows.Next() {
 		var a, d string
 		if err := rows.Scan(&a, &d); err != nil {
+			rows.Close()
 			return ev, err
 		}
 		ev.DeviceAddresses[a] = d
 	}
-	return ev, rows.Err()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return ev, err
+	}
+	if err := claimsTx(ctx, tx, ws, &ev); err != nil {
+		return ev, err
+	}
+	self, err := selfDigestTx(ctx, tx, ws)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ev, ctx.Err()
+		}
+		ev.Unavailable = append(ev.Unavailable, "self_state")
+	}
+	ev.Self = self
+	return ev, nil
+}
+
+// claimSources are the runtime claims of other active Workspaces, read in
+// the pre-flight's own read transaction (database only, bounded).
+var claimSources = []struct {
+	kind, query string
+}{
+	{ClaimDevice, `SELECT workspace_id, address FROM management_addresses WHERE valid_to IS NULL AND workspace_id IN (SELECT id FROM workspaces WHERE status='active' AND id <> ?)`},
+	{ClaimPing, `SELECT workspace_id, address FROM ping_target_windows WHERE valid_to IS NULL AND workspace_id IN (SELECT id FROM workspaces WHERE status='active' AND id <> ?)`},
+	{ClaimPlayer, `SELECT workspace_id, ip FROM player_seat_bindings WHERE valid_to IS NULL AND workspace_id IN (SELECT id FROM workspaces WHERE status='active' AND id <> ?)`},
+	{ClaimCustom, `SELECT workspace_id, address FROM custom_ping_targets WHERE enabled=1 AND workspace_id IN (SELECT id FROM workspaces WHERE status='active' AND id <> ?)`},
+	{ClaimCustom, `SELECT workspace_id, ip FROM dns_generations WHERE ended_at IS NULL AND workspace_id IN (SELECT id FROM workspaces WHERE status='active' AND id <> ?)`},
+	{ClaimISP, `SELECT i.workspace_id, coalesce(json_extract(l.value, '$.wan_ip'), '') FROM infra_wan_inventory i, json_each(i.body, '$.lines') l
+		WHERE i.workspace_id IN (SELECT id FROM workspaces WHERE status='active' AND id <> ?)`},
+	{ClaimISP, `SELECT i.workspace_id, coalesce(json_extract(l.value, '$.metric_target'), '') FROM infra_wan_inventory i, json_each(i.body, '$.lines') l
+		WHERE i.workspace_id IN (SELECT id FROM workspaces WHERE status='active' AND id <> ?)`},
+}
+
+// claimsTx reads other active Workspaces' runtime claims. A source that
+// cannot be read, or more than MaxClaims rows, marks the evidence
+// incomplete instead of silently passing.
+func claimsTx(ctx context.Context, tx *sql.Tx, ws string, ev *Evidence) error {
+	n := 0
+	for _, src := range claimSources {
+		rows, err := tx.QueryContext(ctx, src.query+` LIMIT ?`, ws, MaxClaims+1-n)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			ev.Unavailable = appendUnique(ev.Unavailable, "claims:"+src.kind)
+			continue
+		}
+		for rows.Next() {
+			var w, a string
+			if err := rows.Scan(&w, &a); err != nil {
+				ev.Unavailable = appendUnique(ev.Unavailable, "claims:"+src.kind)
+				break
+			}
+			n++
+			ev.AddClaim(a, Holder{WorkspaceID: w, Kind: src.kind})
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			ev.Unavailable = appendUnique(ev.Unavailable, "claims:"+src.kind)
+		}
+		if n > MaxClaims {
+			ev.Unavailable = appendUnique(ev.Unavailable, "claims_truncated")
+			return nil
+		}
+	}
+	return nil
+}
+
+func appendUnique(list []string, s string) []string {
+	for _, x := range list {
+		if x == s {
+			return list
+		}
+	}
+	return append(list, s)
+}
+
+// selfSources is this Workspace's dynamic state that a pre-flight result
+// is bound to: a change between pre-flight and Apply (a Custom Ping CRUD,
+// a DNS generation, a binding, an authorization window, a WAN inventory
+// generation, a runtime load) makes the pre-flight stale.
+var selfSources = []string{
+	`SELECT 'custom', revision, last_generation FROM custom_ping_meta WHERE workspace_id=?`,
+	`SELECT 'dns', target_id, generation, ip FROM dns_generations WHERE workspace_id=? AND ended_at IS NULL ORDER BY target_id, generation`,
+	`SELECT 'port', service_id, device_id, port_id, role FROM port_bindings WHERE workspace_id=? AND valid_to IS NULL ORDER BY service_id, port_id`,
+	`SELECT 'seat', team, seat, network, ip, device_id, port_id FROM player_seat_bindings WHERE workspace_id=? AND valid_to IS NULL ORDER BY team, seat, network`,
+	`SELECT 'window', target_key, address FROM ping_target_windows WHERE workspace_id=? AND valid_to IS NULL ORDER BY target_key`,
+	`SELECT 'wan', generation FROM infra_wan_inventory WHERE workspace_id=?`,
+	`SELECT 'runtime', module, applied_revision, generation FROM config_runtime_state WHERE workspace_id=? ORDER BY module`,
+}
+
+func selfDigestTx(ctx context.Context, tx *sql.Tx, ws string) (string, error) {
+	h := sha256.New()
+	for _, q := range selfSources {
+		rows, err := tx.QueryContext(ctx, q, ws)
+		if err != nil {
+			return "", err
+		}
+		cols, _ := rows.Columns()
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		for rows.Next() {
+			if err := rows.Scan(ptrs...); err != nil {
+				rows.Close()
+				return "", err
+			}
+			for _, v := range vals {
+				if b, ok := v.([]byte); ok {
+					v = string(b)
+				}
+				fmt.Fprintf(h, "%v\x1f", v)
+			}
+			h.Write([]byte{'\n'})
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return "", err
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // PreflightRecord is a stored pre-flight result.

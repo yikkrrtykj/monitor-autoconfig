@@ -10,6 +10,8 @@ V1 → Schema 2 转换（V2.0-C C-R04）：输入为 V1 `event-config.yml`，可
 
 Config Revision 比较、快照、operation 唯一键与状态写入按 [数据合同](DATA-MODEL.md)；Pending 有界复查，确定失败定向恢复，恢复失败提示人工介入。旧 V1 数据中的事故保留原始历史与超限保护。
 
+预检证据（V2.0-C C-R05）只在预检读事务内读数据库，不做网络 I/O：其他启用 Workspace 的已应用配置（采集目标、防火墙/VIP/WAN 发现与固定 WAN 地址、静态选手地址）与运行时持有（活动管理地址、开放 Ping 授权窗口、开放选手绑定、启用的 Custom 目标与开放 DNS generation、动态 ISP 线路的 WAN IP / 指标目标），以及本 Workspace 的动态状态（Custom revision 与 generation、开放 DNS generation、Device/Port 与选手绑定、开放授权窗口、WAN 清单 generation、运行时加载 revision）。任何证据源读取失败或超出上限（`MaxClaims`）都以 `evidence_unavailable` 判预检失败，不当作“无冲突”。采集、基础设施和选手地址与他方持有冲突为失败，Ping 目标与他方持有重叠为警告。Apply 在写事务内重新授权并重算证据摘要，摘要、草稿、base revision 或生命周期 generation 任一变化即 `preflight_stale` / 对应冲突。存在未结束配置操作时 Custom Ping 增删改一律拒绝（`config_operation_in_progress`），其 revision 变化同样使旧预检失效。
+
 ## 归档与切换
 
 Template 剥离历史及凭据；Backup 包含恢复所需状态，保护所需秘密；Archive 保有 SQLite 一致性备份、TSDB 块、拓扑、报告、脱敏配置、窗口与 SHA256SUMS。TSDB Snapshot 的管理端只允许内部隔离调用；包含所需 head 时段，恢复试读确认完整性。原生完整 TSDB 快照限实例级灾备权限。只有证明确含单一已授权 Workspace 的隔离实例才可直接用于 Workspace Archive；共享实例必须生成并复核仅含目标 Workspace 的 SQLite 与时序导出。范围无法证明时阻断导出、跨 Workspace 恢复、清理。通过校验与隔离恢复演练才可归档后清理对应范围。在线保留按 30 天评估，另定归档生命周期。

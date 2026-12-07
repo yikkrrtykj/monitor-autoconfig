@@ -71,17 +71,53 @@ type Other struct {
 	WorkspaceID string
 	Active      bool
 	Aggregate   Aggregate
+	// Unreadable: the Workspace's active revision could not be read; the
+	// pre-flight cannot prove the absence of a conflict and fails.
+	Unreadable bool
+}
+
+// Claim kinds: another Workspace's hold on an address.
+const (
+	ClaimDevice = "device" // active management address (inventory)
+	ClaimPing   = "ping"   // open Ping target authorization window
+	ClaimPlayer = "player" // open player seat binding
+	ClaimCustom = "custom" // enabled Custom Ping target or open DNS generation
+	ClaimISP    = "isp"    // dynamic ISP inventory line (WAN IP / metric target)
+	ClaimConfig = "config" // the other Workspace's applied configuration
+	// MaxClaims bounds the claims read per pre-flight; above it the
+	// evidence is incomplete and the pre-flight fails.
+	MaxClaims = 50000
+)
+
+// Holder is one other Workspace's claim on an address.
+type Holder struct {
+	WorkspaceID string `json:"workspace"`
+	Kind        string `json:"kind"`
 }
 
 // Evidence is the read-only context a pre-flight checks against: other
-// Workspaces, the inventory's active management addresses, and the
-// credential environment. Gathering it never writes.
+// Workspaces (configuration and runtime claims), the inventory's active
+// management addresses, this Workspace's dynamic state, and the credential
+// environment. Gathering it only reads the database (no network I/O).
 type Evidence struct {
 	Others []Other
 	// DeviceAddresses: active management address -> device id in this
 	// Workspace.
 	DeviceAddresses map[string]string
-	Env             collect.Env
+	// Claims: address -> runtime claims of other active or disabled
+	// Workspaces (management addresses, open Ping windows, open player
+	// bindings, enabled Custom targets / open DNS generations, dynamic ISP
+	// lines).
+	Claims map[string][]Holder
+	// Self is the digest of this Workspace's dynamic state a candidate is
+	// applied over: Custom Ping revision and DNS generation, open DNS
+	// generations, Device/Port and player bindings, open authorization
+	// windows, ISP inventory generation and loaded runtime revisions.
+	Self string
+	// Unavailable lists evidence sources that could not be read; any entry
+	// fails the pre-flight (absence of a conflict is not proven).
+	Unavailable []string
+	Env         collect.Env
 }
 
 // Digest hashes the evidence that a candidate's checks depended on.
@@ -91,7 +127,7 @@ func (e Evidence) Digest() string {
 	sort.Slice(others, func(i, j int) bool { return others[i].WorkspaceID < others[j].WorkspaceID })
 	for _, o := range others {
 		d, _ := Digest(o.Aggregate)
-		fmt.Fprintf(h, "o|%s|%v|%s\n", o.WorkspaceID, o.Active, d)
+		fmt.Fprintf(h, "o|%s|%v|%v|%s\n", o.WorkspaceID, o.Active, o.Unreadable, d)
 	}
 	addrs := make([]string, 0, len(e.DeviceAddresses))
 	for a := range e.DeviceAddresses {
@@ -101,7 +137,46 @@ func (e Evidence) Digest() string {
 	for _, a := range addrs {
 		fmt.Fprintf(h, "d|%s|%s\n", a, e.DeviceAddresses[a])
 	}
+	claimed := make([]string, 0, len(e.Claims))
+	for a := range e.Claims {
+		claimed = append(claimed, a)
+	}
+	sort.Strings(claimed)
+	for _, a := range claimed {
+		hs := append([]Holder(nil), e.Claims[a]...)
+		sort.Slice(hs, func(i, j int) bool {
+			if hs[i].WorkspaceID != hs[j].WorkspaceID {
+				return hs[i].WorkspaceID < hs[j].WorkspaceID
+			}
+			return hs[i].Kind < hs[j].Kind
+		})
+		for _, x := range hs {
+			fmt.Fprintf(h, "c|%s|%s|%s\n", a, x.WorkspaceID, x.Kind)
+		}
+	}
+	fmt.Fprintf(h, "s|%s\n", e.Self)
+	un := append([]string(nil), e.Unavailable...)
+	sort.Strings(un)
+	for _, u := range un {
+		fmt.Fprintf(h, "u|%s\n", u)
+	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// AddClaim records a claim (deduplicated).
+func (e *Evidence) AddClaim(addr string, h Holder) {
+	if addr == "" {
+		return
+	}
+	if e.Claims == nil {
+		e.Claims = map[string][]Holder{}
+	}
+	for _, x := range e.Claims[addr] {
+		if x == h {
+			return
+		}
+	}
+	e.Claims[addr] = append(e.Claims[addr], h)
 }
 
 // Preflight checks cand against base without any side effect: it never
@@ -185,7 +260,7 @@ func Preflight(ws string, base Aggregate, baseRevision int, generation int64, ca
 	}
 
 	// Infrastructure.
-	var lineTargets []string
+	var lineTargets, infraAddrs, playerAddrs []string
 	if cand.Infra != nil {
 		var wf infra.WorkspaceFile
 		if err := strictInto(cand.Infra, &wf); err != nil {
@@ -197,6 +272,7 @@ func Preflight(ws string, base Aggregate, baseRevision int, generation int64, ca
 			} else {
 				add("infra", CheckPass, "", nil)
 			}
+			infraAddrs = infraAddresses(wf)
 			if wf.Wireless != nil && wf.Wireless.PublishTargets {
 				// B2 wireless gate: AP target publication stays off.
 				fail("infra.wireless.publish_targets", "ap_publication_gate_closed", nil)
@@ -246,10 +322,13 @@ func Preflight(ws string, base Aggregate, baseRevision int, generation int64, ca
 			for _, t := range c.Targets {
 				pingTargets = append(pingTargets, t.Address)
 			}
-			if _, err := players.Parse(c.Players); err != nil {
+			if pc, err := players.Parse(c.Players); err != nil {
 				fail("monitor.players", "players_invalid", err)
 			} else {
 				add("monitor.players", CheckPass, "", nil)
+				for _, e := range pc.Static {
+					playerAddrs = append(playerAddrs, e.Address)
+				}
 			}
 			if _, err := topology.Parse(c.Topology); err != nil {
 				fail("monitor.topology", "topology_invalid", err)
@@ -275,30 +354,62 @@ func Preflight(ws string, base Aggregate, baseRevision int, generation int64, ca
 		add("notifications", CheckNotApplicable, "notification_runtime_in_v2_0_e", nil)
 	}
 
-	// Cross-Workspace conflicts against other active Workspaces.
-	conflicts := map[string]string{}
+	// Evidence completeness: a source that could not be read never counts
+	// as "no conflict" (UNKNOWN fails closed).
+	unavailable := append([]string(nil), ev.Unavailable...)
 	for _, o := range ev.Others {
-		if !o.Active || o.WorkspaceID == ws || o.Aggregate.Collection == nil {
+		if o.Unreadable {
+			unavailable = append(unavailable, "workspace:"+o.WorkspaceID)
+		}
+	}
+	if len(unavailable) > 0 {
+		sort.Strings(unavailable)
+		add("evidence", CheckFail, "evidence_unavailable", map[string]any{"sources": unavailable})
+	}
+
+	// Cross-Workspace conflicts against other active Workspaces: their
+	// applied configuration and their runtime claims (inventory, Ping
+	// windows, player bindings, Custom Ping, dynamic ISP lines).
+	owners := map[string][]Holder{}
+	for a, hs := range ev.Claims {
+		owners[a] = append(owners[a], hs...)
+	}
+	for _, o := range ev.Others {
+		if !o.Active || o.WorkspaceID == ws || o.Unreadable {
 			continue
 		}
-		var wf collect.WorkspaceFile
-		if strictInto(o.Aggregate.Collection, &wf) != nil {
-			continue
-		}
-		for _, t := range wf.Targets {
-			conflicts[t.Address] = o.WorkspaceID
+		for _, a := range configAddresses(o.Aggregate) {
+			owners[a] = append(owners[a], Holder{WorkspaceID: o.WorkspaceID, Kind: ClaimConfig})
 		}
 	}
-	clash := false
-	for _, a := range collTargets {
-		if other, ok := conflicts[a]; ok {
-			add("cross_workspace.collection", CheckFail, "collection_target_in_other_workspace", map[string]any{"address": a, "workspace": other})
-			clash = true
+	exclusive := map[string]bool{ClaimDevice: true, ClaimConfig: true, ClaimPlayer: true, ClaimISP: true}
+	crossCheck := func(id, reason, status string, addrs []string, kinds map[string]bool, managed bool) {
+		clash := false
+		seen := map[string]bool{}
+		for _, a := range addrs {
+			if seen[a] {
+				continue
+			}
+			seen[a] = true
+			for _, h := range owners[a] {
+				if h.WorkspaceID == ws || !kinds[h.Kind] {
+					continue
+				}
+				add(id, status, reason, map[string]any{"address": a, "workspace": h.WorkspaceID, "claim": h.Kind})
+				clash = true
+				break
+			}
+		}
+		if !clash && managed {
+			add(id, CheckPass, "", nil)
 		}
 	}
-	if !clash && cand.Collection != nil {
-		add("cross_workspace.collection", CheckPass, "", nil)
-	}
+	crossCheck("cross_workspace.collection", "collection_target_in_other_workspace", CheckFail, collTargets, exclusive, cand.Collection != nil)
+	crossCheck("cross_workspace.infra", "infra_address_in_other_workspace", CheckFail, infraAddrs, exclusive, cand.Infra != nil)
+	crossCheck("cross_workspace.players", "player_address_in_other_workspace", CheckFail, playerAddrs,
+		map[string]bool{ClaimDevice: true, ClaimConfig: true, ClaimPlayer: true}, len(playerAddrs) > 0)
+	crossCheck("cross_workspace.ping", "ping_target_claimed_by_other_workspace", CheckWarn, pingTargets,
+		map[string]bool{ClaimDevice: true, ClaimPlayer: true, ClaimPing: true, ClaimCustom: true}, len(pingTargets) > 0)
 
 	// Stable identity of bound devices: a WAN line bound to an address
 	// that is not an active management address of a known device stays
@@ -323,6 +434,61 @@ func Preflight(ws string, base Aggregate, baseRevision int, generation int64, ca
 	r.Diff, _ = Compute(base, cand)
 	r.Impact = impactOf(base, cand, r.Diff, pingTargets)
 	return r
+}
+
+// infraAddresses lists the device addresses an infra section binds
+// (firewall VIP and units, WAN discovery targets, fixed WAN metric
+// targets).
+func infraAddresses(wf infra.WorkspaceFile) []string {
+	var out []string
+	if wf.Firewall != nil {
+		if wf.Firewall.VIP != "" {
+			out = append(out, wf.Firewall.VIP)
+		}
+		for _, u := range wf.Firewall.Units {
+			out = append(out, u.Address)
+		}
+	}
+	out = append(out, wf.ISP.DiscoveryTargets...)
+	for _, l := range wf.ISP.Lines {
+		if l.MetricTarget != "" {
+			out = append(out, l.MetricTarget)
+		}
+	}
+	return out
+}
+
+// configAddresses lists the exclusive addresses another Workspace's
+// applied configuration holds: collection targets, infra device addresses
+// and static player addresses. An unparsable section contributes nothing
+// (it was validated when that revision was applied).
+func configAddresses(a Aggregate) []string {
+	var out []string
+	if a.Collection != nil {
+		var wf collect.WorkspaceFile
+		if strictInto(a.Collection, &wf) == nil {
+			for _, t := range wf.Targets {
+				out = append(out, t.Address)
+			}
+		}
+	}
+	if a.Infra != nil {
+		var wf infra.WorkspaceFile
+		if strictInto(a.Infra, &wf) == nil {
+			out = append(out, infraAddresses(wf)...)
+		}
+	}
+	if a.Monitor != nil {
+		var wf ping.WorkspaceFile
+		if strictInto(a.Monitor, &wf) == nil && len(wf.Players) > 0 {
+			if pc, err := players.Parse(wf.Players); err == nil {
+				for _, e := range pc.Static {
+					out = append(out, e.Address)
+				}
+			}
+		}
+	}
+	return out
 }
 
 func strictInto(raw json.RawMessage, v any) error {

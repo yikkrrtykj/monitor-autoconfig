@@ -375,7 +375,24 @@ func applyChange(t CustomTarget, c CustomChange, create bool, check PolicyFunc) 
 	return t, endpoint, nil
 }
 
+// ReasonConfigInFlight refuses a Custom Ping change while a configuration
+// operation of the Workspace is unfinished: the operation's policy (allowed
+// and reserved ranges, publish) is being loaded and verified, and a change
+// in between would bypass the configuration transaction.
+const ReasonConfigInFlight = "config_operation_in_progress"
+
+// bumpRevision is the single write fence of every Custom Ping CRUD: it
+// refuses while a configuration operation is in flight and advances the
+// Custom revision (part of the pre-flight evidence, so a change after a
+// pre-flight makes it stale).
 func bumpRevision(ctx context.Context, tx *sql.Tx, ws string) (int64, error) {
+	var inflight int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM config_operations WHERE workspace_id=? AND state IN ('pending', 'applying', 'recovering')`, ws).Scan(&inflight); err != nil {
+		return 0, err
+	}
+	if inflight > 0 {
+		return 0, apperr.Reasoned(apperr.CodeConflict, ReasonConfigInFlight, "a configuration operation is in progress", nil)
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO custom_ping_meta (workspace_id, revision) VALUES (?, 0) ON CONFLICT (workspace_id) DO NOTHING`, ws); err != nil {
 		return 0, err
 	}
