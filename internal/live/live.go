@@ -324,6 +324,18 @@ func wrapDomainEvent(domain string, seq int64, state []byte) json.RawMessage {
 
 // ComposeOne composes ws; true when a new snapshot was published.
 func (c *Composer) ComposeOne(ws string) bool {
+	// C-R02: the Workspace generation the domain states are read under;
+	// a removal (and re-add) before the commit discards them, so a state
+	// read before a lifecycle change never enters the new generation.
+	c.mu.Lock()
+	var gen uint64
+	if w := c.ws[ws]; w != nil {
+		gen = w.gen
+	}
+	c.mu.Unlock()
+	if gen == 0 {
+		return false
+	}
 	states := map[string]State{}
 	for _, d := range AllDomains {
 		src := c.Sources[d]
@@ -345,7 +357,7 @@ func (c *Composer) ComposeOne(ws string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	w := c.ws[ws]
-	if w == nil || c.closed {
+	if w == nil || c.closed || w.gen != gen {
 		return false
 	}
 	var changed []string

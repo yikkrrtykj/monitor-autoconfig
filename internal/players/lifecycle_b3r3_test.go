@@ -129,6 +129,12 @@ func TestB3R3PlayerAddressReuseEndToEnd(t *testing.T) {
 	// Event 1: ws-a probes the address.
 	pl.Apply(map[string]Config{"ws-a": ca})
 	prt.Apply([]ping.Config{pa, pb})
+	// C-R02: Apply offers nothing; the first refresh validates the static
+	// target and writes its window before offering it.
+	if got := openPlayerWindows(t, st, "ws-a"); len(got) != 0 || len(pl.PingTargets("ws-a")) != 0 {
+		t.Fatalf("Apply offered an unvalidated static target: %v", got)
+	}
+	pl.Refresh(ctx)
 	if got := openPlayerWindows(t, st, "ws-a"); len(got) != 1 || got[0] != ip {
 		t.Fatalf("ws-a probe window not opened by the runtime: %v", got)
 	}

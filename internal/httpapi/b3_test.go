@@ -56,6 +56,9 @@ func TestB3PingAndPlayersRoutes(t *testing.T) {
 	oper, viewer := e2.login("oper"), e2.login("viewer")
 	oper.do("GET", "/api/v2/workspaces/demo/ping", nil, 503)
 	ctx := context.Background()
+	// C-R02: player targets are offered by the players refresh (after
+	// validation), then the Ping refresh sees them.
+	pl.Refresh(ctx)
 	rt.Refresh(ctx, "demo")
 	pl.Refresh(ctx)
 
