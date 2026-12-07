@@ -75,7 +75,9 @@ func TestComputeUsesV1LabelsPerJob(t *testing.T) {
 	if r := got["infra-core-ping|10.0.0.1"]; r.State != "up" || !r.InfraCounted || len(r.Trend) == 0 {
 		t.Fatalf("core: %+v", r)
 	}
-	if r := got["player-ping|10.9.1.11"]; r.State != "up" || r.InfraCounted || r.WindowSeconds != 300 || r.IntervalSeconds != 5 {
+	// F02: players default to 2 s; a stack still probing every 5 s (V1)
+	// is measured by the time its probes cover (coverage 1, loss known).
+	if r := got["player-ping|10.9.1.11"]; r.State != "up" || r.InfraCounted || r.WindowSeconds != 300 || r.IntervalSeconds != 2 || r.Coverage != 1 || r.Loss == nil {
 		t.Fatalf("player: %+v", r)
 	}
 	if r := got["custom:"+cid+":1"]; r.State != "up" || r.InfraCounted || r.RTTms == nil || *r.RTTms != 20 {

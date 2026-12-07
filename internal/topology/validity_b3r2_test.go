@@ -93,11 +93,12 @@ func (m movingProm) QueryRawSamples(ctx context.Context, q string, at time.Time)
 	return upProm{last: *m.last}.QueryRawSamples(ctx, q, at)
 }
 
-// V2.0-D: node statuses from Ping expire (about one Ping freshness age)
-// well before the next structural refresh (15 s). When Ping has published
-// newer results, the topology refreshes before its statuses lapse, so the
-// view does not turn expired between structural refreshes; without newer
-// Ping results it does not refresh early.
+// V2.0-D F03: node statuses from Ping expire (about one Ping freshness
+// age) well before the next structural refresh (15 s). Node health
+// follows every Ping version as an overlay only: same structure, Seq and
+// ComputedAt, a new Version and PingVersion, no change-log record; the
+// view does not turn expired between structural refreshes, and without a
+// newer Ping version nothing is republished.
 func TestTopologyRefreshesBeforePingStatusesLapse(t *testing.T) {
 	s := testutil.Store(t)
 	testutil.Workspace(t, s, "w")
@@ -126,18 +127,46 @@ func TestTopologyRefreshesBeforePingStatusesLapse(t *testing.T) {
 	if !until.Before(now.Add(15 * time.Second)) {
 		t.Fatalf("premise: statuses valid until %s, past the structural refresh", until)
 	}
-	// Close to the expiry, Ping unchanged: no early refresh.
+	// Close to the expiry, Ping unchanged: nothing is republished.
 	now = until.Add(-time.Second)
 	rt.Refresh(context.Background())
-	if cur, _ := rt.Get("w"); cur.ComputedAt != first.ComputedAt {
-		t.Fatal("refreshed early without newer Ping results")
+	if cur, _ := rt.Get("w"); cur != first || rt.Overlays() != 0 {
+		t.Fatal("republished without a newer Ping version")
 	}
-	// Ping publishes newer samples: refreshed before the statuses lapse.
+	var seqBefore int64
+	if err := s.Reader().QueryRow(`SELECT COUNT(*) FROM topology_changes WHERE workspace_id='w'`).Scan(&seqBefore); err != nil {
+		t.Fatal(err)
+	}
+	// Ping publishes newer samples: an overlay before the statuses lapse.
 	last = now.Add(-time.Second)
 	pr.Refresh(context.Background(), "w")
 	rt.Refresh(context.Background())
 	cur, _ := rt.Get("w")
-	if cur.ComputedAt == first.ComputedAt || cur.Expired(until) {
-		t.Fatalf("topology not refreshed from newer Ping results: computed %s, expired at %s: %v", cur.ComputedAt, until, cur.Expired(until))
+	pv, _ := pr.Get("w")
+	if cur.ComputedAt != first.ComputedAt || cur.Seq != first.Seq || cur.Version <= first.Version || cur.PingVersion != pv.Version || cur.Expired(until) || rt.Overlays() != 1 {
+		t.Fatalf("node health did not follow the Ping version as an overlay: %+v (first %+v), overlays %d", cur, first, rt.Overlays())
+	}
+	if len(cur.Nodes) != len(first.Nodes) || len(cur.Edges) != len(first.Edges) || cur.Nodes[0].Status == "" {
+		t.Fatalf("overlay changed the structure: %+v", cur.Nodes)
+	}
+	var seqAfter int64
+	if err := s.Reader().QueryRow(`SELECT COUNT(*) FROM topology_changes WHERE workspace_id='w'`).Scan(&seqAfter); err != nil {
+		t.Fatal(err)
+	}
+	if seqAfter != seqBefore {
+		t.Fatalf("an overlay wrote the change log: %d -> %d", seqBefore, seqAfter)
+	}
+	// A structural refresh that landed first wins: an overlay built on
+	// the older view is dropped.
+	now = now.Add(20 * time.Second)
+	last = now.Add(-time.Second)
+	pr.Refresh(context.Background(), "w")
+	rt.Refresh(context.Background())
+	after, _ := rt.Get("w")
+	if after.ComputedAt == first.ComputedAt {
+		t.Fatal("no structural refresh when due")
+	}
+	if rt.OverlayOne("w") {
+		t.Fatal("an overlay republished without a newer Ping version than the structure")
 	}
 }

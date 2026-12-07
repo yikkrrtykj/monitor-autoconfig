@@ -18,8 +18,8 @@ import (
 //
 // Quality is a separate fact over the loss window (60 s; 300 s for AP
 // targets) of valid probes (probe_success with up == 1 at the same
-// timestamp): loss needs coverage (valid x interval / window) of at least
-// 0.8; the newest RTT must be a finite value > 0 at the newest probe;
+// timestamp): loss needs coverage (the time valid probes cover, each at
+// most MaxProbeGap, over the window) of at least 0.8; the newest RTT must be a finite value > 0 at the newest probe;
 // mean and standard deviation need at least 30 such RTTs (N/A below).
 // Degraded when loss >= loss_pct or the newest RTT >= rtt_ms (the
 // configured thresholds, V1 BIGSCREEN_PING_QUALITY_LOSS_PCT / _RTT_MS);
@@ -29,7 +29,7 @@ import (
 // (V1 treated an unknown loss as not degraded; labelled difference).
 //
 // ConsecutiveFailures counts the newest failed probes back to the first
-// success or hole (a gap larger than 1.5 intervals or a failed scrape):
+// success or hole (a gap larger than MaxProbeGap or a failed scrape):
 // failures are never counted across unknown holes.
 //
 // An ISP gateway that answers does not prove the public route works.
@@ -47,9 +47,9 @@ type ICMPQuality struct {
 	RTTMs   *float64
 }
 
-// jobInterval is the V1 scrape interval of an ICMP job
-// (prometheus-gen-config.sh: ISP 1 s, AP 5 s, every other 2 s), unless
-// configured.
+// jobInterval is the probe interval of an ICMP job unless configured
+// (V2.0-D F02 defaults: ISP 1 s, AP 5 s, every other job 2 s, players
+// included; V1 probed players every 5 s).
 func jobInterval(job string, configured map[string]time.Duration) time.Duration {
 	if d, ok := configured[job]; ok && d > 0 {
 		return d
@@ -57,10 +57,30 @@ func jobInterval(job string, configured map[string]time.Duration) time.Duration 
 	switch job {
 	case "infra-isp-ping":
 		return time.Second
-	case APPingJob, PlayerPingJob:
+	case APPingJob:
 		return 5 * time.Second
 	}
 	return 2 * time.Second
+}
+
+// legacyInterval is the V1 default interval of a job
+// (prometheus-gen-config.sh): a stack not yet moved to the F02 defaults
+// still probes at this cadence.
+func legacyInterval(job string) time.Duration {
+	if job == PlayerPingJob {
+		return 5 * time.Second
+	}
+	return jobInterval(job, nil)
+}
+
+// MaxProbeGap is the longest gap one valid probe covers: 1.5 x the slower
+// of the configured and the V1 cadence. A window that mixes 5 s and 2 s
+// probes (a stack moving between them) is measured by the time its valid
+// probes actually cover, never by sample count x one assumed interval;
+// a longer gap is a hole (missing samples), never coverage.
+func MaxProbeGap(job string, configured map[string]time.Duration) time.Duration {
+	d := max(jobInterval(job, configured), legacyInterval(job))
+	return d + d/2
 }
 
 // PlayerPingJob is the V1 player ICMP job (instance is the address).
@@ -298,7 +318,15 @@ func ComputeGateways(ts []GatewayTarget, series []Series, fetchErr map[string]st
 		var probes []probe
 		var rtts []float64
 		failed := 0
+		// Time-weighted coverage (F02): each valid probe covers the time
+		// since the previous scrape (or the window start), at most
+		// MaxProbeGap; holes cover nothing.
+		gapCap := MaxProbeGap(t.Job, intervals)
+		var covered, rttCovered time.Duration
+		prev := from
 		for _, u := range ups {
+			span := min(u.At.Sub(prev), gapCap)
+			prev = u.At
 			v, ok := valueAt(ps, u.At)
 			if u.V != 1 || !ok || (v != 0 && v != 1) {
 				// A failed scrape or a missing / invalid probe is a hole:
@@ -307,27 +335,29 @@ func ComputeGateways(ts []GatewayTarget, series []Series, fetchErr map[string]st
 				continue
 			}
 			r.ValidSamples++
+			covered += span
 			probes = append(probes, probe{at: u.At, ok: v == 1})
 			if v == 1 {
 				if x, ok := valueAt(rs, u.At); ok && x > 0 && !math.IsInf(x, 0) && !math.IsNaN(x) {
 					rtts = append(rtts, x*1000)
+					rttCovered += span
 				}
 			} else {
 				failed++
 			}
 		}
 		// Consecutive failures: newest valid probes back to a success or a
-		// hole (failed scrape, missing probe or a gap over 1.5 intervals).
+		// hole (failed scrape, missing probe or a gap over MaxProbeGap).
 		prevAt := time.Time{}
 		for i := len(probes) - 1; i >= 0; i-- {
 			p := probes[i]
-			if p.hole || p.ok || !prevAt.IsZero() && prevAt.Sub(p.at) > interval+interval/2 {
+			if p.hole || p.ok || !prevAt.IsZero() && prevAt.Sub(p.at) > gapCap {
 				break
 			}
 			r.ConsecutiveFailures++
 			prevAt = p.at
 		}
-		r.Coverage = math.Min(1, float64(r.ValidSamples)*interval.Seconds()/window.Seconds())
+		r.Coverage = math.Min(1, covered.Seconds()/window.Seconds())
 		if r.ValidSamples > 0 && r.Coverage >= MinCoverage {
 			l := float64(failed) / float64(r.ValidSamples)
 			r.Loss = &l
@@ -339,7 +369,7 @@ func ComputeGateways(ts []GatewayTarget, series []Series, fetchErr map[string]st
 				r.RTTms = &ms
 			}
 		}
-		rttCoverage := float64(len(rtts)) * interval.Seconds() / window.Seconds()
+		rttCoverage := rttCovered.Seconds() / window.Seconds()
 		if n := len(rtts); n >= MinRTTSamples && rttCoverage >= MinCoverage {
 			var sum float64
 			for _, v := range rtts {

@@ -147,7 +147,8 @@ type Config struct {
 	// monitor_file lists the per-Workspace Ping / player configuration.
 	MonitorEnabled bool   `json:"monitor_enabled"`
 	MonitorFile    string `json:"monitor_file"`
-	// MonitorRefreshInterval is the Ping refresh tick (V1 infra interval).
+	// MonitorRefreshInterval is the Ping and Players compute tick (V2.0-D
+	// F02: 1 s, so a 1 s ISP probe is seen within one tick).
 	MonitorRefreshInterval Duration `json:"monitor_refresh_interval"`
 	// MonitorCustomTargetDir is the controlled directory of the
 	// per-Workspace custom Ping target files (empty: never written). It
@@ -227,7 +228,7 @@ func Default() Config {
 		CollectionReloadInterval: Duration(time.Minute),
 
 		InfraRefreshInterval:   Duration(5 * time.Second),
-		MonitorRefreshInterval: Duration(2 * time.Second),
+		MonitorRefreshInterval: Duration(time.Second),
 		SSEMaxConnections:      256, SSEMaxPerPrincipal: 8, SSEMaxPerWorkspace: 64, SSEMaxEventBytes: 2 << 20,
 		SSEHeartbeat: Duration(15 * time.Second), SSERevalidateInterval: Duration(5 * time.Second),
 		IPerfPath: "iperf3", IPerfTimeout: Duration(90 * time.Second),

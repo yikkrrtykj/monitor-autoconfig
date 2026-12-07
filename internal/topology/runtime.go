@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
@@ -88,6 +89,9 @@ type Published struct {
 	meta           map[string]nodeMeta
 	full, redacted json.RawMessage
 	redactKey      []byte
+	// structNodes and degree are the structure the overlay decorates.
+	structNodes []Node
+	degree      map[string]int
 }
 
 // Body returns the serialised view.
@@ -262,9 +266,11 @@ type Runtime struct {
 	// RedactKey tokenises identity values for readers without them.
 	RedactKey []byte
 
-	mu  sync.Mutex
-	ws  map[string]*wsState
-	gen int64
+	mu sync.Mutex
+	// overlays counts overlay-only republications (V2.0-D F03).
+	overlays atomic.Int64
+	ws       map[string]*wsState
+	gen      int64
 }
 
 func (r *Runtime) now() time.Time {
@@ -335,9 +341,12 @@ func (r *Runtime) Refresh(ctx context.Context) {
 	now := r.now()
 	r.mu.Lock()
 	var due []string
+	var overlay []string
 	for ws, st := range r.ws {
-		if !now.Before(st.next) || r.statusDue(ws, st, now) {
+		if !now.Before(st.next) {
 			due = append(due, ws)
+		} else if st.cur != nil {
+			overlay = append(overlay, ws)
 		}
 	}
 	r.mu.Unlock()
@@ -347,23 +356,12 @@ func (r *Runtime) Refresh(ctx context.Context) {
 			r.Logger.Warn("topology refresh failed", "workspace", ws, "error", err.Error())
 		}
 	}
-}
-
-// statusLead is how long before the node statuses expire a newer Ping
-// view triggers a refresh.
-const statusLead = 3 * time.Second
-
-// statusDue reports whether the published node statuses (from Ping, valid
-// for about one Ping freshness age) expire before the next structural
-// refresh while Ping has published newer results: the view is rebuilt
-// then, so it does not lapse into expired between structural refreshes
-// (V2.0-D). r.mu is held.
-func (r *Runtime) statusDue(ws string, st *wsState, now time.Time) bool {
-	if r.Ping == nil || st.cur == nil || st.cur.statusUntil.IsZero() || now.Before(st.cur.statusUntil.Add(-statusLead)) || !st.cur.statusUntil.Before(st.next) {
-		return false
+	// Node health follows every Ping version between structural
+	// refreshes (overlay only; no I/O).
+	sort.Strings(overlay)
+	for _, ws := range overlay {
+		r.OverlayOne(ws)
 	}
-	pv, ok := r.Ping.Get(ws)
-	return ok && pv.Version > st.cur.PingVersion
 }
 
 func loadNodeMeta(ctx context.Context, tx *sql.Tx, ws string, g Graph, lags map[string]string) (map[string]nodeMeta, error) {
@@ -544,51 +542,17 @@ func (r *Runtime) RefreshOne(ctx context.Context, ws string) error {
 	p.ValidUntil = timefmt.Format(p.validUntil)
 	c := g.canonical()
 	p.Edges = append(p.Edges, c.Edges...)
-	degree := map[string]int{}
+	p.degree = map[string]int{}
 	for _, e := range c.Edges {
-		degree[e.A.Device]++
-		degree[e.B.Device]++
+		p.degree[e.A.Device]++
+		p.degree[e.B.Device]++
 	}
+	p.structNodes = c.Nodes
+	var pv *ping.View
 	if r.Ping != nil {
-		if pv, ok := r.Ping.Get(ws); ok {
-			p.PingVersion = pv.Version
-			// Same tokens as the Ping view the overlay comes from.
-			p.redactKey = pv.RedactKey()
-			// Results past their validity are not current health
-			// (B3-R2-4); node status validity is the earliest
-			// validity of the results still current.
-			var statusVU time.Time
-			for _, t := range ping.ExpireResults(pv.Targets, pv.ValidUntilTime(), now) {
-				if t.DeviceID != "" && t.State != ping.StateExpired && t.ValidUntil != nil {
-					if vu, err := timefmt.Parse(*t.ValidUntil); err == nil && (statusVU.IsZero() || vu.Before(statusVU)) {
-						statusVU = vu
-					}
-				}
-				if t.State == ping.StateExpired {
-					t.State, t.Reason = "stale", "ping_expired"
-				}
-				if t.DeviceID != "" {
-					p.pingTargets[t.DeviceID] = append(p.pingTargets[t.DeviceID], t)
-				}
-			}
-			if !statusVU.IsZero() {
-				p.statusUntil = statusVU
-				vs := timefmt.Format(statusVU)
-				p.StatusValidUntil = &vs
-			}
-		}
+		pv, _ = r.Ping.Get(ws)
 	}
-	rank := map[string]int{"down": 0, "degraded": 1, "stale": 2, "unknown": 3, "up": 4}
-	for i, n := range c.Nodes {
-		status := "unknown"
-		for j, t := range p.pingTargets[n.ID] {
-			if j == 0 || rank[t.State] < rank[status] {
-				status = t.State
-			}
-		}
-		p.Nodes = append(p.Nodes, NodeView{Node: n, Status: status, Degree: degree[n.ID]})
-		p.byNode[n.ID] = i
-	}
+	p.overlay(pv, now)
 	p.ComputeMs = float64(time.Since(began).Microseconds()) / 1000
 	r.mu.Lock()
 	if st = r.ws[ws]; st == nil || st.gen != gen {
@@ -598,24 +562,9 @@ func (r *Runtime) RefreshOne(ctx context.Context, ws string) error {
 	st.ver++
 	p.Version = st.ver
 	r.mu.Unlock()
-	full, err := json.Marshal(p)
-	if err != nil {
+	if err := r.seal(p); err != nil {
 		return err
 	}
-	if p.redactKey == nil {
-		r.mu.Lock()
-		if r.RedactKey == nil {
-			r.RedactKey = make([]byte, 32)
-			_, _ = rand.Read(r.RedactKey)
-		}
-		p.redactKey = r.RedactKey
-		r.mu.Unlock()
-	}
-	red, err := infra.Redact(full, p.redactKey)
-	if err != nil {
-		return err
-	}
-	p.full, p.redacted = full, red
 	r.mu.Lock()
 	if st = r.ws[ws]; st != nil && st.gen == gen && (st.cur == nil || st.cur.Version < p.Version) {
 		st.cur = p
@@ -637,3 +586,125 @@ func (r *Runtime) Run(ctx context.Context, tick time.Duration) {
 		}
 	}
 }
+
+// overlay sets the live node health of p from the Ping view pv (nil: no
+// Ping): node statuses, their validity and the Ping version. Structure,
+// sequence and structural validity are untouched.
+func (p *Published) overlay(pv *ping.View, now time.Time) {
+	p.pingTargets = map[string][]ping.Result{}
+	p.PingVersion, p.statusUntil, p.StatusValidUntil = 0, time.Time{}, nil
+	if pv != nil {
+		p.PingVersion = pv.Version
+		// Same tokens as the Ping view the overlay comes from.
+		p.redactKey = pv.RedactKey()
+		// Results past their validity are not current health
+		// (B3-R2-4); node status validity is the earliest validity of
+		// the results still current.
+		var statusVU time.Time
+		for _, t := range ping.ExpireResults(pv.Targets, pv.ValidUntilTime(), now) {
+			if t.DeviceID != "" && t.State != ping.StateExpired && t.ValidUntil != nil {
+				if vu, err := timefmt.Parse(*t.ValidUntil); err == nil && (statusVU.IsZero() || vu.Before(statusVU)) {
+					statusVU = vu
+				}
+			}
+			if t.State == ping.StateExpired {
+				t.State, t.Reason = "stale", "ping_expired"
+			}
+			if t.DeviceID != "" {
+				p.pingTargets[t.DeviceID] = append(p.pingTargets[t.DeviceID], t)
+			}
+		}
+		if !statusVU.IsZero() {
+			p.statusUntil = statusVU
+			vs := timefmt.Format(statusVU)
+			p.StatusValidUntil = &vs
+		}
+	}
+	rank := map[string]int{"down": 0, "degraded": 1, "stale": 2, "unknown": 3, "up": 4}
+	p.Nodes = make([]NodeView, 0, len(p.structNodes))
+	p.byNode = make(map[string]int, len(p.structNodes))
+	for i, n := range p.structNodes {
+		status := "unknown"
+		for j, t := range p.pingTargets[n.ID] {
+			if j == 0 || rank[t.State] < rank[status] {
+				status = t.State
+			}
+		}
+		p.Nodes = append(p.Nodes, NodeView{Node: n, Status: status, Degree: p.degree[n.ID]})
+		p.byNode[n.ID] = i
+	}
+}
+
+// OverlayOne republishes the current view of ws with the node health of
+// a newer Ping version (V2.0-D F03): no database read, no change-log
+// record, the structure, Seq and structural validity unchanged. It is
+// dropped when a structural refresh or a configuration change published
+// in the meantime, so an overlay never replaces a newer structure.
+func (r *Runtime) OverlayOne(ws string) bool {
+	if r.Ping == nil {
+		return false
+	}
+	r.mu.Lock()
+	st := r.ws[ws]
+	if st == nil || st.cur == nil {
+		r.mu.Unlock()
+		return false
+	}
+	base, gen := st.cur, st.gen
+	r.mu.Unlock()
+	pv, ok := r.Ping.Get(ws)
+	if !ok || pv.Version <= base.PingVersion || base.ConfigGeneration != gen {
+		return false
+	}
+	began := time.Now()
+	p := &Published{Workspace: base.Workspace, ConfigGeneration: base.ConfigGeneration, Seq: base.Seq, ComputedAt: base.ComputedAt,
+		ValidUntil: base.ValidUntil, Edges: base.Edges, validUntil: base.validUntil, meta: base.meta,
+		structNodes: base.structNodes, degree: base.degree, redactKey: base.redactKey}
+	p.overlay(pv, r.now())
+	p.ComputeMs = float64(time.Since(began).Microseconds()) / 1000
+	r.mu.Lock()
+	if st = r.ws[ws]; st == nil || st.gen != gen || st.cur != base {
+		r.mu.Unlock()
+		return false
+	}
+	st.ver++
+	p.Version = st.ver
+	r.mu.Unlock()
+	if err := r.seal(p); err != nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if st = r.ws[ws]; st == nil || st.gen != gen || st.cur != base {
+		return false
+	}
+	st.cur = p
+	r.overlays.Add(1)
+	return true
+}
+
+// seal serialises p and its redacted form.
+func (r *Runtime) seal(p *Published) error {
+	full, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	if p.redactKey == nil {
+		r.mu.Lock()
+		if r.RedactKey == nil {
+			r.RedactKey = make([]byte, 32)
+			_, _ = rand.Read(r.RedactKey)
+		}
+		p.redactKey = r.RedactKey
+		r.mu.Unlock()
+	}
+	red, err := infra.Redact(full, p.redactKey)
+	if err != nil {
+		return err
+	}
+	p.full, p.redacted = full, red
+	return nil
+}
+
+// Overlays counts overlay-only republications.
+func (r *Runtime) Overlays() int64 { return r.overlays.Load() }

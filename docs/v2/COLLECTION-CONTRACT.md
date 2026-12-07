@@ -171,7 +171,7 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 | --- | --- | --- | --- |
 | `monitor_enabled` | false | — | B3 运行时总开关；生产保持关闭或受既有显式门禁控制 |
 | `monitor_file` | — | 绝对路径 | 每个 Workspace 的 Ping / 选手 / 拓扑配置 |
-| `monitor_refresh_interval` | 2 s | 1–30 s | Ping 刷新节拍（V1 infra 间隔） |
+| `monitor_refresh_interval` | 1 s | 1–30 s | Ping 与 Players 计算节拍（V2.0-D F02；V2.0-C 及以前为 2 s） |
 | `monitor_custom_target_dir` | 空（从不写） | 绝对路径；不得与 V1 目标目录重叠 | V2 自定义 Ping file_sd 目录；还需该 Workspace `custom.publish=true` |
 | `monitor_player_target_dir` | 空（从不写） | 绝对路径；不得与自定义 Ping、`infra_ap_target_dir` 或 V1 目标目录重叠 | 选手 Ping file_sd 目录（B3-R04）；只写 `player-ping` 目标（静态、有线 ARP+FDB、无线 ARP），从不写 AP 目标；无线选手不做 AP 定位，B2 无线 / AP 目标发布门禁不变 |
 | `sse_max_connections` | 256 | 1–10000 | 进程级 SSE 连接上限（超出 429） |
@@ -180,6 +180,21 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 | `sse_max_event_bytes` | 2 MiB | 4 KiB–16 MiB | 单个事件编码上限；超出只发 `resync`（`event_too_large`），不发截断数据 |
 | `sse_heartbeat` | 15 s | 1 s–1 m | 心跳注释 |
 | `sse_revalidate_interval` | 5 s | 1 s–1 m | 重新校验会话与权限；登出或权限变化发送 `revoked` 并断开 |
+
+**实时节拍（V2.0-D F02 / F03）**：
+
+| 环节 | 默认 | 来源 |
+| --- | --- | --- |
+| ISP Ping 探测 | 1 s | Prometheus `ISP_PING_SCRAPE_INTERVAL` |
+| Infra / Custom / Player Ping 探测 | 2 s | `INFRA_PING_SCRAPE_INTERVAL`、`custom-ping` job、`PLAYER_PING_SCRAPE_INTERVAL`（Player 此前 5 s） |
+| AP Ping 探测 | 5 s | `infra-ap-ping` job（AP 自动发布仍关闭） |
+| Ping 计算 / Players 计算 | 1 s | `monitor_refresh_interval` |
+| 统一快照合成 | 500 ms | 只比较已发布版本 |
+| 拓扑结构 | 15 s | Workspace `topology.refresh_seconds` |
+| 拓扑节点健康 | 跟随每个 Ping 版本 | 仅叠加：结构、`seq`、`computed_at` 与变更日志不变，`version` 与 `ping_version` 递增；期间若结构已刷新或配置变化，基于旧结构的叠加被丢弃 |
+
+- 覆盖率按有效探测实际覆盖的时间计算：每个有效探测覆盖距上一次抓取（或窗口起点）的时间，最多 `1.5 x max(配置间隔, V1 间隔)`（Player 7.5 s，Infra 3 s）；空洞与失败抓取不计覆盖。5 s 与 2 s 混合的窗口（栈正在切换）按真实覆盖得出丢包；比 job 自身节拍更慢的抓取不会被放大成覆盖（Infra 2 s job 每 5 s 才有样本时覆盖率约 0.6，丢包为 Unknown）。
+- 加速不延长任何有效期：Ping 结果有效期仍为 `max(10 s, 3 x 间隔)`，过期即 stale / expired，不靠更长的 TTL 掩盖。
 
 `monitor_file` 每个 Workspace 的段：
 - `targets`：最多 1000 个（job、地址、名称）；`stage_terms`（≤ 16）；`loss_pct` / `rtt_ms` 阈值（未配置为 Unknown）与 `intervals` 同 B2。
