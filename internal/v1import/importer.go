@@ -587,5 +587,25 @@ func EnableGateTx(ctx context.Context, tx *sql.Tx, ws, to string) error {
 	if state != "applied" {
 		return refuse("operation_" + state)
 	}
+	// The applied revision must still carry the conversion (ReviewGaps):
+	// an import draft emptied of its converted configuration is not a
+	// review, even though its pre-flight would refuse it first.
+	var body string
+	err = tx.QueryRowContext(ctx, `SELECT c.body FROM config_operations o JOIN workspace_config c ON c.workspace_id=o.workspace_id AND c.revision=o.to_revision
+		WHERE o.workspace_id=? AND o.id=?`, ws, opID.String).Scan(&body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return refuse(ReviewNotApplied)
+	}
+	if err != nil {
+		return err
+	}
+	_, plan, err := LatestPlanTx(ctx, tx, ws)
+	if err != nil {
+		return err
+	}
+	if missing, _ := ReviewGaps(plan.Conversion, []byte(body)); len(missing) > 0 {
+		return apperr.Reasoned(apperr.CodeConflict, ReasonImportReviewRequired,
+			"the applied V1 import draft no longer carries the converted configuration", map[string]any{"blocking": blocking, "review": ReviewConversionMissing, "missing": missing})
+	}
 	return nil
 }

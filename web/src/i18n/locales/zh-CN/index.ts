@@ -99,6 +99,8 @@ const zhCN = {
       not_applicable: "不适用",
     },
     checkReason: {
+      import_conversion_missing: "导入草稿缺少原转换配置（{{path}}）：保留该部分或完成该关键项后再应用",
+      import_critical_review: "导入审核项：V1 关键值 {{source}} 无法自动转换，请人工处理（已记录在本次预检中）",
       schema_version_unsupported: "配置版本不受支持",
       config_too_large: "配置过大",
       timezone_invalid: "时区无效",

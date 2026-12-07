@@ -16,7 +16,8 @@ interface Draft { id: string; base_revision: number; version: number; body: unkn
 interface Change { path: string; section: string; op: "added" | "removed" | "changed"; before?: unknown; after?: unknown; secret?: boolean; before_set?: boolean; after_set?: boolean }
 interface Diff { changes: Change[]; total: number; truncated: boolean }
 interface DraftDiff { base_revision: number; active_revision: number; diff?: Diff | null; changed_since_base?: Diff | null }
-interface Check { id: string; status: "pass" | "warn" | "fail" | "not_applicable"; reason?: string }
+// params: structured, language-neutral arguments of the reason (never a secret).
+interface Check { id: string; status: "pass" | "warn" | "fail" | "not_applicable"; reason?: string; params?: Record<string, unknown> }
 interface Preflight { id: string; ok: boolean; checks: Check[]; impact: { modules: string[]; reasons: string[]; risk: "low" | "medium" | "high" } }
 interface Step { persisted: boolean; runtime_loaded: string; published: string; sampled: string; verified: boolean; error?: string }
 interface Operation { id: string; kind: string; state: string; from_revision: number; to_revision: number; steps: Record<string, Step>; error_reason?: string; created_at: string }
@@ -334,7 +335,7 @@ export function ConfigPage({ ws, onDirty }: { ws: string; onDirty?: (dirty: bool
                       <td className="py-1">
                         <Badge tone={checkTone(c.status)}>{t(`config.checkStatus.${c.status}`)}</Badge>
                       </td>
-                      <td className="py-1">{c.reason ? t(`config.checkReason.${c.reason}` as "config.checkReason.monitor_invalid") : ""}</td>
+                      <td className="py-1">{c.reason ? t(`config.checkReason.${c.reason}` as "config.checkReason.monitor_invalid", { ...(c.params ?? {}), interpolation: { escapeValue: false } }) : ""}</td>
                     </tr>
                   ))}
                 </tbody>
