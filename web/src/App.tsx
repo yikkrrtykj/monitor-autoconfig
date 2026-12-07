@@ -13,13 +13,13 @@ import { LoginPage } from "@/pages/Login";
 import { KioskPage, kioskToken } from "@/pages/Kiosk";
 import { cn } from "@/lib/utils";
 import { FixtureProvider, isScenario } from "@/proto/data";
-import { LAYOUTS, SCENARIOS, type ScenarioId } from "@/proto/fixtures";
+import { SCENARIOS, type ScenarioId } from "@/proto/fixtures";
 import { TimeProvider, useHashRoute } from "@/proto/time";
 import { SampleBadge, TimePicker } from "@/proto/ui";
 import { InfraView } from "@/proto/views/Infra";
 import { PingView } from "@/proto/views/Ping";
-import { TournamentScreen, layoutById, rowsFor } from "@/proto/views/Bigscreen";
-import { TeamOrderEditor } from "@/proto/views/TeamOrder";
+import { TournamentScreen, layoutById } from "@/proto/views/Bigscreen";
+import { useEventLayout } from "@/proto/views/TeamOrder";
 import { ControlView } from "@/proto/views/Control";
 import { HealthView } from "@/proto/views/Health";
 import { DiagnosticsView } from "@/proto/views/Diagnostics";
@@ -225,7 +225,7 @@ function Shell() {
   let body: ReactNode = null;
   if (view === "infra") body = <InfraView />;
   else if (view === "ping") body = <PingView />;
-  else if (view === "event") body = <EventView ws={ws} canConfig={role === "admin" || role === "operator"} />;
+  else if (view === "event") body = <EventView ws={ws} />;
   else if (view === "topology") body = (
       <Suspense fallback={<p className="p-2 text-xs text-slate-400">{t("common.loading")}</p>}>
         <TopologyView />
@@ -322,24 +322,14 @@ function StatusStrip({ scenario }: { scenario: ScenarioId }) {
 // The event layout is decided on site (stage differs per event): it is the
 // Workspace's applied configuration (bigscreen.layout), shared by this
 // view, the fullscreen screen and Kiosk. Other tabs are previews only.
-function useEventLayout(ws?: string) {
-  const q = useQuery({
-    queryKey: ["workspace-detail", ws],
-    enabled: !!ws,
-    queryFn: ({ signal }) => api<{ stage_layout?: string; stage_groups?: number[][] }>("GET", `/api/v2/workspaces/${encodeURIComponent(ws ?? "")}`, undefined, signal),
-  });
-  const id = q.data?.stage_layout;
-  return { configured: id && LAYOUTS.some((l) => l.id === id) ? id : null, groups: q.data?.stage_groups ?? null, loading: q.isLoading };
-}
-
-function EventView({ ws, canConfig }: { ws?: string; canConfig: boolean }) {
+// The event view is what the referees watch: the applied event layout and
+// team positions only. Choosing the layout and positions happens in
+// 管理 → 本场布局 (StageSetup), never here.
+function EventView({ ws }: { ws?: string }) {
   const { t } = useTranslation();
   const route = useHashRoute();
   const { configured, groups } = useEventLayout(ws);
-  const layout = layoutById(route.params.get("layout") ?? configured);
-  const [editing, setEditing] = useState(false);
-  const rows = layout.id === configured ? groups : null;
-  const preview = configured !== null && layout.id !== configured;
+  const layout = layoutById(configured);
   const scenario = route.params.get("scenario") ?? undefined;
   const q = (extra: Record<string, string>) => {
     const p = new URLSearchParams(extra);
@@ -347,58 +337,20 @@ function EventView({ ws, canConfig }: { ws?: string; canConfig: boolean }) {
     if (scenario) p.set("scenario", scenario);
     return p.toString();
   };
-  const name = (id: string) => t(`proto.layouts.${id}` as "proto.layouts.match-5v5");
   return (
     <div className="flex h-[calc(100vh-4.25rem)] min-h-[560px] flex-col gap-2" data-testid="view-event" data-configured={configured ?? ""}>
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs" data-testid="event-layout-status">
+      <div className="flex flex-wrap items-center gap-2 text-xs" data-testid="event-layout-status">
         {configured ? (
           <span className="rounded border border-sky-500/50 px-1.5 py-0.5 text-sky-300" title={t("proto.event.configuredSource")} data-testid="event-configured">
-            {t("proto.event.configured", { name: name(configured) })}
+            {t("proto.event.configured", { name: t(`proto.layouts.${configured}` as "proto.layouts.match-5v5") })}
           </span>
         ) : (
           <span className="text-slate-400" data-testid="event-not-configured">
             {t("proto.event.notConfigured")}
           </span>
         )}
-        {preview ? (
-          <span className="inline-flex items-center gap-2 text-state-degraded" data-testid="event-preview">
-            {t("proto.event.preview")}
-            <button type="button" className="rounded border border-bg-3 px-1.5 py-0.5 text-slate-300 hover:bg-bg-2" onClick={() => route.go("/event", scenario ? { scenario } : {})} data-testid="event-back-configured">
-              {t("proto.event.backToConfigured")}
-            </button>
-          </span>
-        ) : null}
-        {canConfig ? (
-          <a className="text-slate-400 underline-offset-2 hover:text-slate-200 hover:underline" href="#/admin?tab=config" data-testid="event-change-layout">
-            {t("proto.event.changeInConfig")}
-          </a>
-        ) : null}
-        {canConfig && ws ? (
-          <button type="button" className="rounded border border-bg-3 px-1.5 py-0.5 text-slate-300 hover:bg-bg-2" onClick={() => setEditing((e) => !e)} aria-expanded={editing} data-testid="event-edit-order">
-            {t("proto.event.editOrder")}
-          </button>
-        ) : null}
-      </div>
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="flex flex-wrap gap-1" role="tablist" aria-label={t("proto.event.layout")}>
-          {LAYOUTS.map((l) => (
-            <button
-              key={l.id}
-              type="button"
-              role="tab"
-              aria-selected={layout.id === l.id}
-              className={cn("inline-flex h-7 items-center gap-1 rounded px-2 text-xs", layout.id === l.id ? "bg-bg-3 text-slate-100" : "text-slate-400 hover:bg-bg-2")}
-              onClick={() => route.go("/event", { layout: l.id, scenario })}
-              data-testid={`layout-${l.id}`}
-              data-configured={l.id === configured ? "true" : "false"}
-            >
-              {l.id === configured ? <span className="h-1.5 w-1.5 rounded-full bg-sky-400" aria-hidden /> : null}
-              {name(l.id)}
-            </button>
-          ))}
-        </div>
         <div className="ml-auto flex flex-wrap gap-1">
-          <a className="inline-flex h-7 items-center gap-1 rounded border border-bg-3 px-2 text-xs text-slate-300 hover:bg-bg-2" href={`#/screen/tournament?${q(preview || !configured ? { layout: layout.id } : {})}`} data-testid="open-screen-tournament">
+          <a className="inline-flex h-7 items-center gap-1 rounded border border-bg-3 px-2 text-xs text-slate-300 hover:bg-bg-2" href={`#/screen/tournament?${q({})}`} data-testid="open-screen-tournament">
             <Maximize className="h-3.5 w-3.5" aria-hidden />
             {t("proto.event.openTournament")}
           </a>
@@ -412,10 +364,9 @@ function EventView({ ws, canConfig }: { ws?: string; canConfig: boolean }) {
           </a>
         </div>
       </div>
-      {editing && ws ? <TeamOrderEditor key={`${layout.id}|${JSON.stringify(rows)}`} ws={ws} layoutId={layout.id} initial={rowsFor(layout, rows)} onCancel={() => setEditing(false)} /> : null}
       <div className="min-h-0 flex-1 overflow-hidden rounded-md border border-bg-3">
         <TimeProvider locked>
-          <TournamentScreen layoutId={layout.id} groups={rows} />
+          <TournamentScreen layoutId={layout.id} groups={groups} />
         </TimeProvider>
       </div>
     </div>

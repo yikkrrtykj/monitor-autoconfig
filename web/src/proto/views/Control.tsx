@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { FileUp, Settings2, ShieldCheck, SlidersHorizontal, Building2 } from "lucide-react";
+import { FileUp, Settings2, ShieldCheck, SlidersHorizontal, Building2, LayoutGrid } from "lucide-react";
 import { api, type Workspace } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { ErrorText } from "@/components/ErrorText";
@@ -11,13 +11,14 @@ import { SettingsPage } from "@/pages/Settings";
 import { cn } from "@/lib/utils";
 import { setParam, useHashRoute } from "../time";
 import { Panel } from "../ui";
+import { StageSetup } from "./TeamOrder";
 
 // D-P05 Control: the V2.0-C configuration UI inside the new shell. The
 // backend is unchanged; ConfigPage keeps every C-R05 protection (unsaved
 // guard, pre-flight binding, request_key reuse, scope reset). Workspace
 // lifecycle and V1 import call the real API.
 
-export type ControlTab = "workspaces" | "config" | "identity" | "import" | "settings";
+export type ControlTab = "stage" | "workspaces" | "config" | "identity" | "import" | "settings";
 
 interface Lifecycle {
   state: string;
@@ -135,6 +136,8 @@ export function ControlView({ ws, scope, role, onDirty, guarded }: { ws?: string
   const canConfig = role === "admin" || role === "operator";
   const isAdmin = role === "admin";
   const tabs: { id: ControlTab; icon: typeof Settings2; show: boolean }[] = [
+    // The event layout and team positions, set on site by an operator.
+    { id: "stage", icon: LayoutGrid, show: canConfig },
     { id: "config", icon: SlidersHorizontal, show: canConfig },
     { id: "identity", icon: ShieldCheck, show: canConfig },
     { id: "workspaces", icon: Building2, show: true },
@@ -162,6 +165,7 @@ export function ControlView({ ws, scope, role, onDirty, guarded }: { ws?: string
           </Button>
         ))}
       </nav>
+      {ws && current === "stage" ? <StageSetup key={scope} ws={ws} onDirty={onDirty} /> : null}
       {ws && current === "config" ? <ConfigPage key={scope} ws={ws} onDirty={onDirty} initialDraft={params.get("draft") ?? undefined} /> : null}
       {ws && current === "identity" ? <IdentityPage key={scope} ws={ws} canDecide={canConfig} /> : null}
       {current === "workspaces" ? <Workspaces canManage={isAdmin} /> : null}

@@ -243,45 +243,37 @@ test("tournament screens: V1 layouts, team order, every seat trend, anomalies in
   await ctx.close();
 });
 
-test("event layout is decided on site: the view, fullscreen and Kiosk follow the applied bigscreen.layout; other layouts are previews", async ({ browser }) => {
+test("event view is read-only for referees: it shows the applied layout; fullscreen and Kiosk follow; no layout or order controls", async ({ browser }) => {
   const { ctx, page } = await open(browser, "1080p", "zh-CN");
   const detail = await (await page.request.get("/api/v2/workspaces/demo")).json();
   const configured: string = detail.data.stage_layout;
   expect(Object.keys(V1_LAYOUTS)).toContain(configured);
   await page.goto("/#/event");
   await expect(page.getByTestId("event-configured")).toBeVisible();
-  await expect(page.getByTestId(`layout-${configured}`)).toHaveAttribute("aria-selected", "true");
-  await expect(page.getByTestId(`layout-${configured}`)).toHaveAttribute("data-configured", "true");
   await expect(page.getByTestId("tournament-screen")).toHaveAttribute("data-layout", configured);
-  await expect(page.getByTestId("event-preview")).toHaveCount(0);
-  // Every stage arrangement is available (2 rows, 233, 332, 6 teams, 5v5).
-  const other = Object.keys(V1_LAYOUTS).find((id) => id !== configured) ?? "match-5v5";
-  for (const id of Object.keys(V1_LAYOUTS)) {
-    await page.getByTestId(`layout-${id}`).click();
-    await expect(page.getByTestId("tournament-screen")).toHaveAttribute("data-layout", id);
-  }
-  await page.getByTestId(`layout-${other}`).click();
-  await expect(page.getByTestId("event-preview")).toBeVisible();
-  await page.getByTestId("event-back-configured").click();
-  await expect(page.getByTestId("tournament-screen")).toHaveAttribute("data-layout", configured);
-  await expect(page.getByTestId("event-change-layout")).toHaveAttribute("href", "#/admin?tab=config");
+  // No configuration on the referees' page, even for an administrator.
+  for (const id of ["event-edit-order", "event-change-layout", "team-order-editor", "event-preview"]) await expect(page.getByTestId(id)).toHaveCount(0);
+  await expect(page.locator("[data-testid^=layout-]")).toHaveCount(0);
+  await expect(page.getByTestId("open-screen-tournament")).not.toHaveAttribute("href", /layout=/);
   // A fullscreen screen without an explicit layout follows the event layout.
   await page.goto("/#/screen/tournament?ws=demo");
   await expect(page.getByTestId("tournament-screen")).toHaveAttribute("data-layout", configured);
   await ctx.close();
-  // A viewer sees the event layout but has no way to change it.
+  // A viewer sees the event layout and has no 本场布局 tab in 管理.
   const v = await open(browser, "1080p", "zh-CN", "view");
   await v.page.goto("/#/event");
   await expect(v.page.getByTestId("event-configured")).toBeVisible();
-  await expect(v.page.getByTestId("event-change-layout")).toHaveCount(0);
+  await v.page.goto("/#/admin?tab=stage");
+  await expect(v.page.getByTestId("nav-stage")).toHaveCount(0);
+  await expect(v.page.getByTestId("stage-setup")).toHaveCount(0);
   await v.ctx.close();
 });
 
-test("team order is set per event on every layout (5v5 included): editor → draft → pre-flight → apply; view, fullscreen and Kiosk follow", async ({ browser }) => {
+test("event layout and team positions are set in 管理 → 本场布局 (all layouts, 5v5 included): draft → pre-flight → apply; event view, fullscreen and Kiosk follow", async ({ browser }) => {
   const { ctx, page } = await open(browser, "1080p", "zh-CN");
   const original = (await (await page.request.get("/api/v2/workspaces/demo")).json()).data.stage_layout as string;
-  const rowOrder = (p: Page, ri: number) =>
-    p.getByTestId(`screen-row-${ri}`).locator("[data-testid^=team-]:not([data-testid$=-chart])").evaluateAll((els) => els.map((e) => Number(e.getAttribute("data-testid")?.slice(5))));
+  const rowOrder = (p: Page, ri: number, scope = "") =>
+    p.locator(`${scope} [data-testid=screen-row-${ri}]`).locator("[data-testid^=team-]:not([data-testid$=-chart])").evaluateAll((els) => els.map((e) => Number(e.getAttribute("data-testid")?.slice(5))));
   const applyDraft = async () => {
     await expect(page).toHaveURL(/#\/admin\?tab=config&draft=/);
     await expect(page.getByTestId("diff-table")).toContainText("/bigscreen/");
@@ -290,21 +282,24 @@ test("team order is set per event on every layout (5v5 included): editor → dra
     await page.getByTestId("apply").click();
     await expect(page.getByTestId("tracked-operation")).toHaveAttribute("data-state", "applied", { timeout: 30_000 });
   };
-  const editAndApply = async (layoutId: string, edit: (ed: ReturnType<Page["getByTestId"]>) => Promise<void>) => {
-    await page.goto(`/#/event?layout=${layoutId}`);
-    await page.getByTestId("event-edit-order").click();
+  const setStage = async (layoutId: string, edit: (ed: ReturnType<Page["getByTestId"]>) => Promise<void>) => {
+    await page.goto("/#/admin?tab=stage");
+    await expect(page.getByTestId("stage-setup")).toBeVisible();
+    await page.getByTestId(`stage-layout-${layoutId}`).click();
     const ed = page.getByTestId("team-order-editor");
     await expect(ed).toHaveAttribute("data-layout", layoutId);
     await edit(ed);
-    await shot(page, `event-team-order-${layoutId}`);
+    await shot(page, `admin-stage-${layoutId}`);
     await ed.getByTestId("order-save").click();
     await applyDraft();
   };
 
-  // 5v5 can be the event layout, with the two sides swapped.
-  await editAndApply("match-5v5", async (ed) => {
+  // 5v5 can be the event layout, with the two sides swapped; the preview
+  // in 管理 shows the order before it is saved.
+  await setStage("match-5v5", async (ed) => {
     await ed.getByTestId("order-slot-0-0").selectOption("2");
     await expect(ed.getByTestId("order-slot-0-1")).toHaveValue("1"); // swapped, still a permutation
+    await expect.poll(() => rowOrder(page, 0, "[data-testid=stage-preview]")).toEqual([2, 1]);
   });
   let detail = (await (await page.request.get("/api/v2/workspaces/demo")).json()).data;
   expect(detail.stage_layout).toBe("match-5v5");
@@ -315,7 +310,7 @@ test("team order is set per event on every layout (5v5 included): editor → dra
 
   // A 64-team arrangement decided on site: rows keep their physical sizes;
   // the order inside them follows the draft, and reset restores V1 order.
-  await editAndApply("tournament-64-233", async (ed) => {
+  await setStage("tournament-64-233", async (ed) => {
     await ed.getByTestId("order-slot-2-0").selectOption("4");
     await ed.getByTestId("order-reset").click();
     await expect(ed.getByTestId("order-slot-2-0")).toHaveValue("1");
@@ -331,9 +326,26 @@ test("team order is set per event on every layout (5v5 included): editor → dra
     await expect(page.getByTestId("tournament-screen")).toHaveAttribute("data-layout", "tournament-64-233");
     for (const [ri, row] of want.entries()) await expect.poll(() => rowOrder(page, ri)).toEqual(row);
   }
-  // A preview of another layout shows its physical order, not this event's.
-  await page.goto("/#/event?layout=tournament-64-332");
-  await expect.poll(() => rowOrder(page, 2)).toEqual(V1_LAYOUTS["tournament-64-332"][2]);
+  await shot(page, "event-referee-233-custom");
+  // Reopening 管理 → 本场布局 starts from the applied order; another layout
+  // starts from its physical order; discarding returns to the applied one.
+  await page.goto("/#/admin?tab=stage");
+  await expect(page.getByTestId("order-slot-0-0")).toHaveValue("16");
+  await expect(page.getByTestId("order-save")).toBeDisabled();
+  await page.getByTestId("stage-layout-tournament-64-332").click();
+  await expect(page.getByTestId("order-slot-0-0")).toHaveValue("13");
+  await page.getByTestId("order-discard").click();
+  await expect(page.getByTestId("team-order-editor")).toHaveAttribute("data-layout", "tournament-64-233");
+  await expect(page.getByTestId("order-slot-0-0")).toHaveValue("16");
+  // Unsaved positions: leaving the tab asks first.
+  await page.getByTestId("order-slot-1-0").selectOption("6");
+  page.once("dialog", (d) => void d.dismiss());
+  await page.getByTestId("nav-config").click();
+  await expect(page.getByTestId("stage-setup")).toBeVisible();
+  await page.getByTestId("order-discard").click();
+  await expect(page.getByTestId("order-slot-1-0")).toHaveValue("5");
+  await page.getByTestId("nav-config").click();
+  await expect(page.getByTestId("config-page")).toBeVisible();
 
   const csrf = await page.evaluate(() => sessionStorage.getItem("monitor.csrf"));
   const issued = await page.request.post("/api/v2/workspaces/demo/kiosk-credentials", { data: { ttl_seconds: 3600 }, headers: { "X-CSRF-Token": csrf ?? "" } });
@@ -346,7 +358,7 @@ test("team order is set per event on every layout (5v5 included): editor → dra
   await kctx.close();
 
   // Restore the layout the other tests expect, in its physical order.
-  await editAndApply(original, async (ed) => {
+  await setStage(original, async (ed) => {
     await ed.getByTestId("order-reset").click();
   });
   await ctx.close();
@@ -442,7 +454,8 @@ test("bilingual screenshots of every view at 1080p, 1440p, 4K and mobile", async
     for (const size of ["1080p", "1440p", "4k", "mobile"] as const) {
       const { ctx, page } = await open(browser, size, lang);
       for (const [name, path] of [
-        ["event", "/#/event?layout=tournament-64-2layer"],
+        ["event", "/#/event"],
+        ["admin-stage", "/#/admin?tab=stage"],
         ["infra", "/#/infra"],
         ["ping", "/#/ping?sel=core:core-1,isp:wan1-gw"],
         ["topology", "/#/topology?edge=e-dist1"],
