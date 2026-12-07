@@ -9,6 +9,7 @@ import { fmtDateTime, fmtMs, fmtPct } from "../format";
 import { setParam, useHashRoute, useTime } from "../time";
 import { Panel, StatePill } from "../ui";
 import { DataState } from "./Bigscreen";
+import { pingCSVHref } from "@/live/wanHistory";
 
 // D2 Ping on the real ping domain and Ping history: V1 fixed groups and
 // the V1 responsive wall (5 / 4 / 3 / 2 / 1 columns), current reading per
@@ -133,6 +134,11 @@ function Compare({ ws, targets }: { ws?: string; targets: PingResult[] }) {
       extra={
         <>
           <span>{t(time.range.mode === "live" ? "proto.ping.modeLive" : "proto.ping.modeHistory")}</span>
+          {ws ? (
+            <a className="rounded border border-bg-3 px-1.5 py-0.5 text-slate-300" href={pingCSVHref(ws, keys, time.range, time.now)} download data-testid="ping-export-csv">
+              {t("proto.ping.exportCsv")}
+            </a>
+          ) : null}
           <button type="button" className="rounded border border-bg-3 px-1.5 py-0.5 text-slate-300" onClick={() => setParam("sel", undefined)} data-testid="ping-compare-clear">
             {t("proto.ping.clear")}
           </button>

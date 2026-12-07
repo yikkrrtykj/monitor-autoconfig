@@ -6,9 +6,10 @@ import { domainView, useLive, useNow } from "@/live/live";
 import type { State } from "@/live/state";
 import { Chart } from "../Chart";
 import { fmtBps, fmtDuration, fmtMs, fmtPct } from "../format";
-import { useTime } from "../time";
+import { setParam, useHashRoute, useTime } from "../time";
 import { Metric, Panel, StatePill } from "../ui";
 import { DataState } from "./Bigscreen";
+import { useWANHistory, WAN_HISTORY_MAX_LINES } from "@/live/wanHistory";
 
 // D2 Infra on the real infra and ping domains: core network at a glance,
 // the V1 overview's device Ping and uptime (network devices and servers)
@@ -168,6 +169,90 @@ function BCList({ r, testId, kind }: { r: BCResult; testId: string; kind: "tunne
   );
 }
 
+const HIST_COLORS = ["#38BDF8", "#F472B6", "#A3E635", "#FBBF24"];
+
+// D-F01 WAN history (V1 Infra history panel): RX and TX of up to four
+// lines over the global time context. Points come from one line
+// generation each; resets, discontinuities and missing samples are gaps.
+function WANHistoryPanel({ ws, lines }: { ws?: string; lines: WanLine[] }) {
+  const { t } = useTranslation();
+  const time = useTime();
+  const { params } = useHashRoute();
+  const known = new Set(lines.map((l) => l.id));
+  const raw = params.get("wanh");
+  const picked = (raw === null ? lines.map((l) => l.id) : raw.split(",")).filter((id) => known.has(id)).slice(0, WAN_HISTORY_MAX_LINES);
+  const q = useWANHistory(ws, picked, time.range, time.now);
+  const toggle = (id: string) => {
+    const next = picked.includes(id) ? picked.filter((x) => x !== id) : [...picked, id];
+    setParam("wanh", next.join(",") || "none");
+  };
+  const r = q.data;
+  const tt = r?.lines[0]?.points.map((p) => Math.floor(Date.parse(p.t) / 1000)) ?? [];
+  const range: [number, number] | undefined = r ? [Date.parse(r.start) / 1000, Date.parse(r.end) / 1000] : undefined;
+  const series = (dir: "in_bps" | "out_bps") => (r?.lines ?? []).map((l, i) => ({ label: l.name, color: HIST_COLORS[i] ?? "#94A3B8", values: l.points.map((p) => p[dir]) }));
+  return (
+    <Panel
+      testId="wan-history"
+      title={t("proto.infra.wanHistory")}
+      state={q.error ? "critical" : r?.partial ? "degraded" : undefined}
+      extra={<span>{t("proto.infra.wanHistoryNote", { max: WAN_HISTORY_MAX_LINES })}</span>}
+    >
+      <div className="mb-2 flex flex-wrap gap-1.5" data-testid="wan-history-lines">
+        {lines.map((l) => {
+          const on = picked.includes(l.id);
+          return (
+            <button
+              key={l.id}
+              type="button"
+              aria-pressed={on}
+              disabled={!on && picked.length >= WAN_HISTORY_MAX_LINES}
+              onClick={() => toggle(l.id)}
+              className={cn("rounded border px-1.5 py-0.5 text-xs", on ? "border-sky-500/70 text-slate-100" : "border-bg-3 text-slate-400", "disabled:opacity-40")}
+              data-testid={`wan-history-pick-${l.id}`}
+            >
+              {l.name}
+            </button>
+          );
+        })}
+      </div>
+      {!picked.length ? (
+        <p className="text-xs text-slate-400">{t("proto.infra.wanHistoryPick")}</p>
+      ) : q.error ? (
+        <p className="text-xs text-state-critical" data-testid="wan-history-error">{q.error instanceof Error ? q.error.message : String(q.error)}</p>
+      ) : !r ? (
+        <DataState status="loading" testId="wan-history-state" />
+      ) : (
+        <>
+          <div className="grid grid-cols-1 gap-2 xl:grid-cols-2" data-testid="wan-history-charts" data-step={r.step_seconds} data-partial={r.partial ? "true" : "false"}>
+            <div className="min-w-0">
+              <h3 className="mb-1 text-xs text-slate-400">{t("proto.infra.rx")}</h3>
+              <Chart testId="wan-history-rx" t={tt} range={range} unit="bps" height={170} series={series("in_bps")} />
+            </div>
+            <div className="min-w-0">
+              <h3 className="mb-1 text-xs text-slate-400">{t("proto.infra.tx")}</h3>
+              <Chart testId="wan-history-tx" t={tt} range={range} unit="bps" height={170} series={series("out_bps")} />
+            </div>
+          </div>
+          <ul className="mt-2 space-y-0.5 text-[11px] text-slate-400" data-testid="wan-history-coverage">
+            {r.lines.map((l, i) => {
+              const gaps = Object.entries(l.gaps ?? {}).filter(([, n]) => n > 0);
+              return (
+                <li key={l.id} data-testid={`wan-history-line-${l.id}`} data-generations={l.generations.length} data-gaps={gaps.reduce((a, [, n]) => a + n, 0)}>
+                  <span className="mr-1 inline-block h-2 w-2 rounded-full" style={{ background: HIST_COLORS[i] }} aria-hidden />
+                  {t("proto.infra.wanHistoryCoverage", { name: l.name, rx: l.in_points, tx: l.out_points, total: l.points.length, gens: l.generations.length })}
+                  {gaps.length ? <span className="ml-1">{t("proto.infra.wanHistoryGaps", { list: gaps.map(([k, n]) => `${t(`proto.infra.gap.${k}` as "proto.infra.gap.no_rate")} ${n}`).join(" · ") })}</span> : null}
+                  {l.error ? <span className="ml-1 font-mono text-state-critical">{l.error}</span> : null}
+                </li>
+              );
+            })}
+          </ul>
+          <p className="mt-1 text-[11px] text-slate-500">{t("proto.infra.wanHistoryStep", { step: r.step_seconds, window: r.rate_window_seconds })}</p>
+        </>
+      )}
+    </Panel>
+  );
+}
+
 export function InfraView({ ws, screen }: { ws?: string; screen?: boolean }) {
   const { t } = useTranslation();
   const now = useNow();
@@ -220,6 +305,8 @@ export function InfraView({ ws, screen }: { ws?: string; screen?: boolean }) {
           <p className="text-xs text-slate-400">{s.wan.error ? <span className="font-mono">{s.wan.error}</span> : t("proto.infra.noLines")}</p>
         </Panel>
       )}
+
+      {!screen && lines.length ? <WANHistoryPanel ws={ws} lines={lines} /> : null}
 
       <DevicePing ping={pv.body} infra={v} screen={screen} />
 

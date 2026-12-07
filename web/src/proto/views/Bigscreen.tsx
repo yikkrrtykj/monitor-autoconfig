@@ -172,28 +172,43 @@ function Team({ team, data, t: times, perSeat, narrow, kiosk, ws }: { team: numb
   );
 }
 
-interface WanLine {
-  id: string;
+// D-F01: the event screen's WAN panel reads the event_wan projection, the
+// only WAN data a Kiosk token receives (name, role, RX/TX, state, trend;
+// no line key, address, device or port). Logged-in screens use the same
+// projection so both show one thing.
+export interface EventWANLine {
   name: string;
-  quality: string;
-  in: { bps: number | null; points?: { t: string; bps: number | null }[] };
-  out: { bps: number | null; points?: { t: string; bps: number | null }[] };
+  role?: string;
+  state: "ok" | "stale" | "unknown";
+  rx_bps: number | null;
+  tx_bps: number | null;
+  rx_trend: { t: string; bps: number | null }[];
+  tx_trend: { t: string; bps: number | null }[];
 }
 
-function WanStrip({ line }: { line: WanLine }) {
+export interface EventWAN {
+  lines: EventWANLine[];
+  total_rx_bps: number | null;
+  total_tx_bps: number | null;
+  complete: boolean;
+  built_at: string;
+}
+
+function WanStrip({ line, index }: { line: EventWANLine; index: number }) {
   const { t } = useTranslation();
-  const rx = line.in.points ?? [];
-  const tx = line.out.points ?? [];
+  const rx = line.rx_trend;
+  const tx = new Map(line.tx_trend.map((p) => [p.t, p.bps]));
   const times = rx.map((p) => Math.floor(Date.parse(p.t) / 1000));
   return (
-    <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-x-2 rounded-md border border-bg-3 bg-bg-1 px-2 py-0.5" data-testid={`screen-wan-${line.id}`} data-quality={line.quality}>
+    <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-x-2 rounded-md border border-bg-3 bg-bg-1 px-2 py-0.5" data-testid={`screen-wan-${index}`} data-state={line.state}>
       <div className="text-[clamp(11px,0.72vw,18px)] tabular-nums">
         <div className="font-semibold text-slate-100">{line.name}</div>
-        <div className="text-slate-300">
-          <span className="text-sky-400">{t("proto.infra.rx")}</span> {fmtBps(line.in.bps)} <span className="text-pink-400">{t("proto.infra.tx")}</span> {fmtBps(line.out.bps)}
+        <div className={line.state === "ok" ? "text-slate-300" : "text-state-stale"}>
+          <span className="text-sky-400">{t("proto.infra.rx")}</span> {fmtBps(line.rx_bps)} <span className="text-pink-400">{t("proto.infra.tx")}</span> {fmtBps(line.tx_bps)}
+          {line.state !== "ok" ? <span className="ml-1">{line.state === "stale" ? t("live.status.stale") : t("status.unknown")}</span> : null}
         </div>
       </div>
-      <Chart t={times} unit="bps" compact failed={line.quality === "source_error"} height={34} series={[{ label: t("proto.infra.rx"), color: "#38BDF8", values: rx.map((p) => p.bps) }, { label: t("proto.infra.tx"), color: "#F472B6", values: times.map((_, i) => tx[i]?.bps ?? null) }]} />
+      <Chart t={times} unit="bps" compact height={34} series={[{ label: t("proto.infra.rx"), color: "#38BDF8", values: rx.map((p) => p.bps) }, { label: t("proto.infra.tx"), color: "#F472B6", values: rx.map((p) => tx.get(p.t) ?? null) }]} />
     </div>
   );
 }
@@ -243,7 +258,7 @@ export function TournamentScreen({ ws, kiosk, actions, preview }: { ws?: string;
   const rows = layout ? rowsForLayout(layout, preview ? preview.groups : stage.data?.stage_groups) : [];
   const tour = domainView<TournamentProjection>(live, "tournament", now);
   const players = kiosk ? undefined : domainView<{ teams?: { team: number; seats: { seat: number; status: string; entries: { address?: string; status: string }[] }[] }[] }>(live, "players", now);
-  const infra = kiosk ? undefined : domainView<{ snapshot?: { wan?: { lines?: WanLine[] } } }>(live, "infra", now);
+  const eventWAN = domainView<EventWAN>(live, "event_wan", now);
 
   const data = useMemo(() => {
     const map = new Map<number, SeatData[]>();
@@ -340,10 +355,10 @@ export function TournamentScreen({ ws, kiosk, actions, preview }: { ws?: string;
           {t("live.stage.mismatch")}
         </p>
       ) : null}
-      {!kiosk && !preview && infra?.body?.snapshot?.wan?.lines?.length ? (
-        <div className="grid gap-1" style={{ gridTemplateColumns: `repeat(${narrow ? 1 : infra.body.snapshot.wan.lines.length}, minmax(0, 1fr))` }} data-testid="screen-traffic" aria-label={t("proto.screen.traffic")}>
-          {infra.body.snapshot.wan.lines.map((l) => (
-            <WanStrip key={l.id} line={l} />
+      {!preview && eventWAN.body?.lines?.length ? (
+        <div className="grid gap-1" style={{ gridTemplateColumns: `repeat(${narrow ? 1 : eventWAN.body.lines.length}, minmax(0, 1fr))` }} data-testid="screen-traffic" data-status={eventWAN.status} aria-label={t("proto.screen.traffic")}>
+          {eventWAN.body.lines.map((l, i) => (
+            <WanStrip key={`${i}-${l.name}`} line={l} index={i} />
           ))}
         </div>
       ) : null}

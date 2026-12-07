@@ -160,6 +160,20 @@ test("Infra on real data: configured lines without a traffic source are unknown 
   await expect(page.getByTestId("gw-icmp:core|192.0.2.1")).toContainText("ms");
   // The summary is not healthy while a key domain is unknown (D-R02).
   await expect(page.getByTestId("infra-health")).not.toHaveAttribute("data-state", "normal");
+  // D-F01 WAN history: unbound lines have no attributed generation, so the
+  // whole range is gaps (never zero traffic).
+  await expect(page.getByTestId("wan-history-charts")).toBeVisible();
+  for (const id of ["manual:ISP-A", "manual:ISP-B"]) {
+    await expect(page.getByTestId(`wan-history-pick-${id}`)).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId(`wan-history-line-${id}`)).not.toHaveAttribute("data-gaps", "0");
+  }
+  const hist = await page.request.get("/api/v2/workspaces/demo/infra/wan/history?line=manual:ISP-A&range=15m");
+  expect(hist.status()).toBe(200);
+  const hb = (await hist.json()).data;
+  expect(hb.lines[0].in_points).toBe(0);
+  expect(hb.lines[0].points.every((p: { in_bps: number | null }) => p.in_bps === null)).toBe(true);
+  await page.getByTestId("wan-history-pick-manual:ISP-B").click();
+  await expect(page.getByTestId("wan-history-line-manual:ISP-B")).toHaveCount(0);
   await shot(page, "infra-1080p-zh-CN", true);
   await ctx.close();
 });
@@ -190,6 +204,12 @@ test("Ping: V1 groups and 5/4/1 columns, compare at most 4, real states, lost vs
       await expect(page.getByTestId("ping-stats").locator("tbody tr")).toHaveCount(4);
       // A fifth target cannot join the comparison (V1 maxCompared = 4).
       await expect(page.getByTestId(`ping-card-${key("ISP-A")}`)).toBeDisabled();
+      // D-F01: the V1 CSV export of the compared targets over the range.
+      const href = await page.getByTestId("ping-export-csv").getAttribute("href");
+      expect(href).toContain("/ping/history.csv?target=");
+      const csv = await page.request.get(href ?? "");
+      expect(csv.status()).toBe(200);
+      expect(csv.headers()["content-type"]).toContain("text/csv");
       await expect(page.getByTestId("ping-custom-empty")).toBeVisible();
       await shot(page, "ping-1080p-en-US", true);
     }
@@ -276,8 +296,13 @@ async function tournamentLayouts(browser: Browser, sess: Awaited<ReturnType<type
   await page.goto("/#/diag?team=1&seat=1");
   await expect(page.getByTestId("diag-address")).toContainText(STATIC_SEATS["1-1"] ?? "");
   await expect(page.getByTestId("diag-no-outages")).toBeVisible();
-  // V2 has no DHCP / iPerf runtime: N/A, no simulated data.
-  await expect(page.getByTestId("diag-dhcp-na")).toBeVisible();
+  // D-F01: real DHCP / iPerf panels. The E2E stack configures no DHCP
+  // server and leaves iPerf off: honest states, never simulated data.
+  await expect(page.getByTestId("dhcp-state")).toHaveAttribute("data-state", "unconfigured");
+  await expect(page.getByTestId("dhcp-unconfigured")).toBeVisible();
+  await expect(page.getByTestId("dhcp-pools")).toHaveCount(0);
+  await expect(page.getByTestId("iperf-disabled")).toBeVisible();
+  await expect(page.getByTestId("iperf-start")).toHaveCount(0);
   await ctx.close();
 }
 
@@ -455,6 +480,11 @@ test("event layout and team positions are set in 管理 → 本场布局 (all la
   await expect(kiosk.getByTestId("seat-2-1")).toHaveAttribute("data-state", "critical", { timeout: 45_000 });
   await expect(kiosk.locator("[data-testid$=-ip], [data-testid$=-link]")).toHaveCount(0);
   await expect(kiosk.locator("body")).not.toContainText(/\b10\.99\.\d+\.\d+\b/);
+  // D-F01: the Kiosk WAN panel comes from event_wan (names and rates only).
+  await expect(kiosk.getByTestId("screen-traffic")).toBeVisible();
+  await expect(kiosk.getByTestId("screen-wan-0")).toContainText("ISP-");
+  await expect(kiosk.getByTestId("screen-wan-0")).toHaveAttribute("data-state", "unknown");
+  await expect(kiosk.locator("[data-testid^=screen-wan-manual]")).toHaveCount(0);
   await kctx.close();
 
   // Restore the layout the other tests expect, in its physical order.

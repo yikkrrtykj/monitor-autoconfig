@@ -16,8 +16,8 @@
 | 10 骨干拓扑/Inspector | `generate-topology-edges.py`、`lag_ownership.py`、`librenms_client.py`、BS `topology.js`、`charts/{topology-panel,port-panel}.js`、API `network_{inspector,ports,port_history}.py`。LLDP/CDP、聚合、换线、缓存、RRD 回退及 FDB 服务器归属。#27–#33/#50/#75/#103/#131 | `test_fixture_behaviors.py`、`test_topology_{edges,librenms,server_librenms}.py`、`test_platform_network_port_history.py` | V2.0 骨干对等、版本化与稳定布局；V2.1 深度下钻和三层拓扑；AP 图节点和定位正式退役 |
 | 11 发现和生命周期 | `discover-switch-targets.py`、`discover-stackwise-targets.py`、Collector 和 Bridge；SNMP 身份、宽限、离线补偿、MAC 代次、retire／dry-run。#13/#83/#95/#131/#133/#150 | `test_switch_discovery.py`、`test_stackwise_discovery.py`、`test_bridge_device_identity.py`、`test_bridge_auto_delete.py` | V2.0 稳定 Device/Port 与自动纳管；V2.1 关联事件；实际 IP 复用和型号负载等待自然证据 |
 | 12 事故库 | API `incidents.py`、BS `control/incident-registry.js`；存量事故、限制与审计，旧页 410。#22/#85/#107 | `test_platform_incidents.py`、`test_platform_write_api.py` | V2.0 无损导入，保持超限/损坏失败原子性；V2.1 新事件系统 |
-| 13 DHCP | BS `dhcp/`、API `dhcp_{runtime,settings,telnet}.py`、`cisco_dhcp.py`；池/绑定、认证后刷新、有界连接。#85 | `test_platform_dhcp_runtime.py`、`test_platform_dhcp_telnet.py`、`test_bigscreen_dhcp_model.js` | 兼容薄层，保留工具、权限和失败语义 |
-| 14 iPerf3 | BS `iperf.js`、`control/iperf-controller.js`、API `iperf{,_runtime}.py`；出口任务、约束目标、时间预算、停止与历史。#85 | `test_platform_iperf.py`、`test_platform_iperf_runtime.py`、`test_bigscreen_iperf_controller.js` | 兼容薄层；保留授权与受控任务 |
+| 13 DHCP | BS `dhcp/`、API `dhcp_{runtime,settings,telnet}.py`、`cisco_dhcp.py`；池/绑定、认证后刷新、有界连接。#85 | `test_platform_dhcp_runtime.py`、`test_platform_dhcp_telnet.py`、`test_bigscreen_dhcp_model.js` | Go 原生迁移（D-F01：Cisco IOS Telnet + Kea），保留工具、权限和失败语义 |
+| 14 iPerf3 | BS `iperf.js`、`control/iperf-controller.js`、API `iperf{,_runtime}.py`；出口任务、约束目标、时间预算、停止与历史。#85 | `test_platform_iperf.py`、`test_platform_iperf_runtime.py`、`test_bigscreen_iperf_controller.js` | Go 原生迁移（D-F01）；保留授权与受控任务 |
 
 ## HTTP 入口
 
@@ -97,6 +97,11 @@ B3 只新增 V2 代码，不修改 V1 运行时与双语补丁；V1 继续是生
 | 选手发现 | `generate-player-targets.py`：舞台交换机端口描述（ifAlias）`team X-Y` 定座位，网关 ARP（IP→MAC）+ BRIDGE/Q-BRIDGE FDB（MAC→端口）关联，链路 down 的座位端口跳过（`require_link_up`） | 同一条链（B3-R04）：ifAlias 用 V1 `TEAM_RE` 解析（golden 对拍，另拒绝队号 > 999、座位 > 99），SNMP ARP + FDB 关联，链路 down 跳过并计数；静态目标仍可用且优先，ifAlias 端口不覆盖配置端口。采集运行时启用时 `discovery=arp_fdb`、`arp_source=true`，否则退回 `static_only` | 一致；ARP 新鲜度（默认 5 min）与 ARP/FDB 时间差（≤ 2 min）**更严格** | `seat_alias_golden_test.go`、`dynamic_golden_test.go`、`seats_test.go` |
 | 座位位置 | FDB 命中即显示端口 | 只有 Confirmed 的边缘端口可确认位置；共享/LAG/上联口为 suspected；同一 MAC 在另一边缘口确认为 conflict；VLAN 范围外、陈旧、身份变化为 unknown/historical | **更严格** | `fdb_evidence_test.go`、`seats_test.go` |
 | 赛事大屏投影 | 大屏读取选手状态 | Kiosk 只能读 `projections/tournament`（无地址、无 MAC） | **更严格** | `TestB3LiveSnapshotAndSSE` |
+| 大屏 WAN 面板 | 大屏读取线路速率与趋势 | Kiosk 与登录大屏都读 `event_wan` 投影：当前逻辑线路的名称、角色、RX/TX、状态、15 分钟趋势；无线路键、地址、设备、端口、容量；未绑定线路只显示名称与 unknown（D-F01） | 一致；字段 **更严格** | `TestKioskWANProjection`、`TestB3LiveSnapshotAndSSE`、E2E Kiosk |
+| WAN 历史流量 | Infra 历史面板：RX/TX 多线路对比、预设与自定义范围 | `GET /infra/wan/history`：≤ 4 条线路、预设 5m–24h 或 7 d 内自定义、≤ 240 点；每点只取同一线路代次（设备 + 端口）且无重叠段；计数器复位、不连续、缺样本、未归属都是断点（null），不插值、不当 0（D-F01） | 一致；复位处 **更严格**（V1 `rate()` 在复位点给出假值） | `wan_history_test.go`、`TestRealPrometheusWANHistory`（2.53.1 / 3.5.0）、`TestD1WANHistoryRoute` |
+| Ping CSV 导出 | 对比面板导出 CSV | 对比面板「导出 CSV」：同一历史查询参数，`metrics.read`，公式单元格中和（D-F01） | 一致 | `b3_remediation_test.go`、E2E Ping |
+| DHCP 地址池 | `/dhcp`：Cisco IOS Telnet 池/绑定/冲突、认证后刷新 | Go 原生：Cisco IOS（Telnet）与 Kea Control Agent；GET 读服务端缓存（每 30 s 最多一次设备会话），刷新/租约/登录测试需 `diagnostics.run`；输出与时长有界；未配置显示「未配置」，不显示模拟值（D-F01） | 一致；权限与上限 **更严格** | `internal/dhcp` 测试、`TestD1Diagnostics` |
+| iPerf3 | 出口任务、约束目标、时间预算、停止与历史 | Go 原生：仅 Admin/Operator、服务器白名单（自定义与内网目标需显式允许）、参数白名单直接 argv（无 shell）、全实例单任务、总时长上限、可停止、审计、Workspace 隔离；从不自动运行（D-F01） | 一致；隔离 **更严格** | `internal/iperf` 测试、`TestD1Diagnostics` |
 | 骨干拓扑 | Collector `generate-topology-edges.py` 每次全量生成 | 来自 B0/B1 已确认的链路与证据；排除 AP 与 retired 设备；变更日志 + 检查点（摘要校验）可回放任意时刻；Inspector 按节点 | **更严格**；AP 拓扑退役 | `topology_test.go`、`TestB3TopologyRoutes` |
 | 实时更新 | 页面轮询 | 统一不可变快照 + SSE（单调 ID、`Last-Event-ID` 有界重放，超出则 resync；URL 不带令牌） | 新能力 | `live_test.go`、`sse_test.go` |
 | AP 自动目标发布 | Collector 写 `ap-ping-targets.json` | 继续关闭；统一快照与选手模块不发布 AP 目标（`ap_target_publication_v2=false`） | 维持关闭 | System Health 能力项 |

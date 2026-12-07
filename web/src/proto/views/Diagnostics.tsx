@@ -10,12 +10,13 @@ import { flatten, outages as findOutages, useHistory, windowOf } from "@/live/hi
 import type { PlayersView } from "@/live/readiness";
 import { useStage } from "@/live/tournament";
 import { DataState } from "./Bigscreen";
+import { DHCPPanel, IPerfPanel } from "./DiagTools";
 
 // Diagnostics: the V1 latency query (team / seat → latency and
 // disconnections over the global range) on the real Ping history of the
 // seat's deciding target (B3-3: raw probes up to 1 h, buckets beyond, real
-// timestamps; unattributed ranges are not data). DHCP and iPerf have no V2
-// runtime: shown as N/A, never simulated.
+// timestamps; unattributed ranges are not data), the V1 DHCP pool view and
+// iPerf3 on their Go runtimes (D-F01; never simulated).
 
 export function DiagnosticsView({ ws }: { ws?: string }) {
   const { t, i18n } = useTranslation();
@@ -140,14 +141,8 @@ export function DiagnosticsView({ ws }: { ws?: string }) {
         {body}
       </Panel>
       <div className="grid content-start gap-2">
-        <Panel testId="diag-dhcp" title={t("proto.diag.dhcp")}>
-          <p className="text-xs text-slate-400" data-testid="diag-dhcp-na">
-            {t("live.diag.dhcpNa")}
-          </p>
-        </Panel>
-        <Panel testId="diag-iperf" title={t("proto.diag.iperf")}>
-          <p className="text-xs text-slate-400">{t("proto.diag.iperfNa")}</p>
-        </Panel>
+        <DHCPPanel ws={ws} />
+        <IPerfPanel ws={ws} />
       </div>
     </div>
   );

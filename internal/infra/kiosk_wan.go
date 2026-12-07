@@ -46,8 +46,15 @@ func kioskState(q string) string {
 	return "unknown"
 }
 
-// KioskWANOf projects the counted WAN lines of s (logical lines only:
-// never HA member views, historical or unbound lines).
+// kioskShown reports whether a line is on the event screen: the current
+// logical lines (V1 shows every configured line). HA member views,
+// historical, duplicate and ambiguous lines never are; an unbound line is
+// shown by name with state unknown and no rate or trend.
+func kioskShown(l Line) bool {
+	return l.State != LineHistorical && l.Observation == ObservationLogical && l.DuplicateOf == "" && !l.Ambiguous
+}
+
+// KioskWANOf projects the event-screen WAN lines of s.
 func KioskWANOf(s *Snapshot) KioskWAN {
 	out := KioskWAN{Lines: []KioskWANLine{}, BuiltAt: s.BuiltAt}
 	for _, d := range s.Summary.Domains {
@@ -56,18 +63,21 @@ func KioskWANOf(s *Snapshot) KioskWAN {
 		}
 	}
 	for _, l := range s.WAN.Lines {
-		if !l.Counted() {
+		if !kioskShown(l.Line) {
 			continue
 		}
 		kl := KioskWANLine{Name: l.Name, Role: l.Role, State: kioskState(l.Quality), RXTrend: []Point{}, TXTrend: []Point{}}
+		if !l.Counted() {
+			kl.State = "unknown"
+		}
 		if kl.State != "unknown" {
 			kl.RXBPS, kl.TXBPS = l.In.BPS, l.Out.BPS
-		}
-		if l.In.Points != nil {
-			kl.RXTrend = l.In.Points
-		}
-		if l.Out.Points != nil {
-			kl.TXTrend = l.Out.Points
+			if l.In.Points != nil {
+				kl.RXTrend = l.In.Points
+			}
+			if l.Out.Points != nil {
+				kl.TXTrend = l.Out.Points
+			}
 		}
 		out.Lines = append(out.Lines, kl)
 	}
