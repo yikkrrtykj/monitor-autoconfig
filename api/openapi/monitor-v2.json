@@ -5572,6 +5572,558 @@
           }
         }
       }
+    },
+    "/api/v2/workspaces/{ws}/diagnostics/dhcp": {
+      "get": {
+        "operationId": "getDHCP",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DHCPView"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "metrics.read",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/workspaces/{ws}/diagnostics/dhcp/refresh": {
+      "post": {
+        "operationId": "refreshDHCP",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DHCPView"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "diagnostics.run",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/workspaces/{ws}/diagnostics/dhcp/leases": {
+      "post": {
+        "operationId": "readDHCPLeases",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DHCPLeases"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "diagnostics.run",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/workspaces/{ws}/diagnostics/dhcp/test": {
+      "post": {
+        "operationId": "testDHCP",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DHCPTest"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "diagnostics.run",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/workspaces/{ws}/diagnostics/iperf": {
+      "get": {
+        "operationId": "getIPerf",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/IPerfStatus"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "diagnostics.run",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      },
+      "post": {
+        "operationId": "startIPerf",
+        "responses": {
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/IPerfTask"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "diagnostics.run",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IPerfRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/workspaces/{ws}/diagnostics/iperf/{id}": {
+      "get": {
+        "operationId": "getIPerfTask",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/IPerfTask"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "diagnostics.run",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/workspaces/{ws}/diagnostics/iperf/{id}/stop": {
+      "post": {
+        "operationId": "stopIPerf",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/IPerfTask"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "diagnostics.run",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -9599,6 +10151,81 @@
             "required": [
               "feishu"
             ]
+          },
+          "diagnostics": {
+            "type": "object",
+            "properties": {
+              "dhcp": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "",
+                      "cisco_telnet",
+                      "kea"
+                    ]
+                  },
+                  "address": {
+                    "type": "string"
+                  },
+                  "port": {
+                    "type": "integer"
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "username": {
+                    "type": "string"
+                  },
+                  "password": {
+                    "$ref": "#/components/schemas/ConfigSecret"
+                  },
+                  "enable_password": {
+                    "$ref": "#/components/schemas/ConfigSecret"
+                  },
+                  "refresh_seconds": {
+                    "type": "integer"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "kind"
+                ]
+              },
+              "iperf": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "allow_custom": {
+                    "type": "boolean"
+                  },
+                  "allow_internal": {
+                    "type": "boolean"
+                  },
+                  "servers": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "$ref": "#/components/schemas/IPerfServer"
+                    }
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "enabled"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "dhcp",
+              "iperf"
+            ]
           }
         },
         "additionalProperties": false,
@@ -10410,6 +11037,682 @@
           "blocking"
         ],
         "additionalProperties": false
+      },
+      "DHCPPool": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "subnet": {
+            "type": "string"
+          },
+          "range": {
+            "type": "string"
+          },
+          "total": {
+            "type": "integer"
+          },
+          "leased": {
+            "type": "integer"
+          },
+          "excluded": {
+            "type": "integer"
+          },
+          "declined": {
+            "type": "integer"
+          },
+          "available": {
+            "type": "integer"
+          },
+          "utilization": {
+            "type": "number"
+          },
+          "level": {
+            "type": "string",
+            "enum": [
+              "good",
+              "warn",
+              "bad"
+            ]
+          },
+          "excluded_addresses": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "conflicts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "range",
+          "total",
+          "leased",
+          "excluded",
+          "available",
+          "utilization",
+          "level"
+        ]
+      },
+      "DHCPDashboard": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "pools": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/DHCPPool"
+            }
+          },
+          "conflicts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "statistics": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "automatic_bindings": {
+                "type": "integer"
+              },
+              "manual_bindings": {
+                "type": "integer"
+              },
+              "expired_bindings": {
+                "type": "integer"
+              },
+              "malformed_messages": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false
+          },
+          "summary": {
+            "type": "object",
+            "properties": {
+              "pool_count": {
+                "type": "integer"
+              },
+              "total": {
+                "type": "integer"
+              },
+              "leased": {
+                "type": "integer"
+              },
+              "excluded": {
+                "type": "integer"
+              },
+              "available": {
+                "type": "integer"
+              },
+              "utilization": {
+                "type": "number"
+              },
+              "conflict_count": {
+                "type": "integer"
+              },
+              "attention": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "pool_count",
+              "total",
+              "leased",
+              "excluded",
+              "available",
+              "utilization",
+              "conflict_count",
+              "attention"
+            ]
+          },
+          "warnings": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "pools",
+          "conflicts",
+          "statistics",
+          "summary",
+          "warnings"
+        ]
+      },
+      "DHCPView": {
+        "type": "object",
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "valid",
+              "stale",
+              "error",
+              "unknown",
+              "unconfigured"
+            ]
+          },
+          "dashboard": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "captured_at": {
+            "type": "string"
+          },
+          "valid_until": {
+            "type": "string"
+          },
+          "cache_age_seconds": {
+            "type": "number"
+          },
+          "collection_ms": {
+            "type": "integer"
+          },
+          "cached": {
+            "type": "boolean"
+          },
+          "refreshing": {
+            "type": "boolean"
+          },
+          "refresh_seconds": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "string"
+          },
+          "error_at": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "configured",
+          "state",
+          "dashboard",
+          "cache_age_seconds",
+          "collection_ms",
+          "cached",
+          "refreshing",
+          "refresh_seconds"
+        ],
+        "description": "Read-only pool view (V1 /dhcp). Cached per Workspace: a GET refreshes at most once per 30 s; data older than 3x refresh is stale; error carries a stable dhcp_* code, never device text."
+      },
+      "DHCPLeases": {
+        "type": "object",
+        "properties": {
+          "bindings": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object",
+              "properties": {
+                "ip": {
+                  "type": "string"
+                },
+                "detail": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "ip",
+                "detail"
+              ]
+            }
+          },
+          "arp": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object",
+              "properties": {
+                "ip": {
+                  "type": "string"
+                },
+                "detail": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "ip",
+                "detail"
+              ]
+            }
+          },
+          "arp_warning": {
+            "type": "string"
+          },
+          "captured_at": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "bindings",
+          "arp",
+          "captured_at"
+        ]
+      },
+      "DHCPTest": {
+        "type": "object",
+        "properties": {
+          "login": {
+            "type": "boolean"
+          },
+          "privileged": {
+            "type": "boolean"
+          },
+          "privilege_level": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "latency_ms": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "login",
+          "privileged",
+          "privilege_level",
+          "latency_ms"
+        ]
+      },
+      "IPerfServer": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "server": {
+            "type": "string"
+          },
+          "ports": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "label",
+          "server",
+          "ports"
+        ]
+      },
+      "IPerfResult": {
+        "type": "object",
+        "properties": {
+          "direction": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer"
+          },
+          "mbps": {
+            "type": "number"
+          },
+          "seconds": {
+            "type": "number"
+          },
+          "retransmits": {
+            "type": "integer"
+          },
+          "bytes": {
+            "type": "integer"
+          },
+          "sender": {
+            "type": "object",
+            "properties": {
+              "mbps": {
+                "type": "number"
+              },
+              "bytes": {
+                "type": "integer"
+              },
+              "seconds": {
+                "type": "number"
+              },
+              "retransmits": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "mbps",
+              "bytes",
+              "seconds",
+              "retransmits"
+            ]
+          },
+          "receiver": {
+            "type": "object",
+            "properties": {
+              "mbps": {
+                "type": "number"
+              },
+              "bytes": {
+                "type": "integer"
+              },
+              "seconds": {
+                "type": "number"
+              },
+              "retransmits": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "mbps",
+              "bytes",
+              "seconds",
+              "retransmits"
+            ]
+          },
+          "intervals": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object",
+              "properties": {
+                "start": {
+                  "type": "number"
+                },
+                "end": {
+                  "type": "number"
+                },
+                "seconds": {
+                  "type": "number"
+                },
+                "bytes": {
+                  "type": "integer"
+                },
+                "mbps": {
+                  "type": "number"
+                },
+                "retransmits": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "start",
+                "end",
+                "seconds",
+                "bytes",
+                "mbps",
+                "retransmits"
+              ]
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "direction",
+          "port",
+          "mbps",
+          "seconds",
+          "retransmits",
+          "bytes",
+          "sender",
+          "receiver",
+          "intervals"
+        ]
+      },
+      "IPerfTask": {
+        "type": "object",
+        "properties": {
+          "task_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "complete",
+              "failed",
+              "cancelled"
+            ]
+          },
+          "phase": {
+            "type": "string"
+          },
+          "direction": {
+            "type": "string"
+          },
+          "direction_index": {
+            "type": "integer"
+          },
+          "direction_total": {
+            "type": "integer"
+          },
+          "current_port": {
+            "type": "integer"
+          },
+          "attempt": {
+            "type": "integer"
+          },
+          "total_attempts": {
+            "type": "integer"
+          },
+          "percent": {
+            "type": "number"
+          },
+          "message": {
+            "type": "string"
+          },
+          "attempts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "server": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "address": {
+            "type": "string"
+          },
+          "requested_ports": {
+            "type": "string"
+          },
+          "duration": {
+            "type": "integer"
+          },
+          "parallel": {
+            "type": "integer"
+          },
+          "results": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/IPerfResult"
+            }
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "finished_at": {
+            "type": "string"
+          },
+          "elapsed_seconds": {
+            "type": "number"
+          },
+          "max_seconds": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "task_id",
+          "state",
+          "phase",
+          "direction_index",
+          "direction_total",
+          "attempt",
+          "total_attempts",
+          "percent",
+          "server",
+          "requested_ports",
+          "duration",
+          "parallel",
+          "results",
+          "started_at",
+          "elapsed_seconds",
+          "max_seconds"
+        ]
+      },
+      "IPerfStatus": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "allow_custom": {
+            "type": "boolean"
+          },
+          "allow_internal": {
+            "type": "boolean"
+          },
+          "servers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IPerfServer"
+            }
+          },
+          "busy": {
+            "type": "boolean"
+          },
+          "busy_elsewhere": {
+            "type": "boolean"
+          },
+          "current": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IPerfTask"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "history": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/IPerfTask"
+            }
+          },
+          "limits": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "enabled",
+          "allow_custom",
+          "allow_internal",
+          "servers",
+          "busy",
+          "busy_elsewhere",
+          "current",
+          "history",
+          "limits"
+        ]
+      },
+      "IPerfRequest": {
+        "type": "object",
+        "properties": {
+          "server": {
+            "type": "string"
+          },
+          "ports": {
+            "type": "string"
+          },
+          "duration": {
+            "type": "integer"
+          },
+          "parallel": {
+            "type": "integer"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "upload",
+              "download",
+              "both"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "server"
+        ]
       }
     },
     "responses": {

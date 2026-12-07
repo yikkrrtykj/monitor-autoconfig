@@ -22,9 +22,11 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/auth"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect/sched"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/dhcp"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/iperf"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/live"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
@@ -104,6 +106,11 @@ type Deps struct {
 	TopologyLog TopologyLog
 	// Config is the V2.0-C configuration transaction service.
 	Config *wsconfig.Service
+	// DHCP, IPerf and IPerfSettings are the operator diagnostics (V2.0-D
+	// F01); nil disables them.
+	DHCP          *dhcp.Service
+	IPerf         *iperf.Runner
+	IPerfSettings func(ctx context.Context, ws string) (iperf.Settings, error)
 	// HistoryAfterReadHook is an optional test hook invoked after
 	// History.Read completes and before post-query revalidation runs.
 	HistoryAfterReadHook func()

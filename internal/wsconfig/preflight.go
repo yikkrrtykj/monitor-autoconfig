@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/dhcp"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/iperf"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/players"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/topology"
@@ -376,6 +378,26 @@ func Preflight(ws string, base Aggregate, baseRevision int, generation int64, ca
 			fail("integrations."+name, "integration_url_invalid", nil)
 		}
 	}
+	// Diagnostics (V2.0-D F01): read on request, validated here.
+	d := cand.Diagnostics.DHCP
+	if d.Kind != "" {
+		if codes := dhcp.Validate(d.Kind, d.Address, d.Port, d.URL, d.Username, d.RefreshSeconds); len(codes) > 0 {
+			for _, c := range codes {
+				fail("diagnostics.dhcp", c, nil)
+			}
+		} else if d.Kind == dhcp.KindCiscoTelnet && len(d.Password) == 0 {
+			add("diagnostics.dhcp", CheckWarn, "dhcp_password_not_set", nil)
+		} else {
+			add("diagnostics.dhcp", CheckPass, "", nil)
+		}
+	}
+	if codes := iperf.ValidateSettings(cand.Diagnostics.IPerf); len(codes) > 0 {
+		for _, c := range codes {
+			fail("diagnostics.iperf", c, nil)
+		}
+	} else if cand.Diagnostics.IPerf.Enabled && cand.Diagnostics.IPerf.AllowInternal {
+		add("diagnostics.iperf", CheckWarn, "iperf_internal_allowed", nil)
+	}
 	if cand.Notifications.Feishu.Enabled {
 		add("notifications", CheckNotApplicable, "notification_runtime_in_v2_0_e", nil)
 	}
@@ -568,6 +590,7 @@ var ModuleOf = map[string][]string{
 	"business_vlan": {"projection"},
 	"integrations":  {},
 	"notifications": {},
+	"diagnostics":   {},
 }
 
 func impactOf(base, cand Aggregate, d Diff, _ []string) Impact {

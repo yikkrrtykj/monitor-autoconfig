@@ -125,3 +125,23 @@ func secretObject(v any) (json.RawMessage, bool) {
 	raw, _ := json.Marshal(x)
 	return raw, true
 }
+
+// OpenField opens the stored secret field at path (a JSON pointer such as
+// /diagnostics/dhcp/password) of a sealed aggregate. An absent or empty
+// field is not set (ok false); anything else that is not a sealed secret
+// is an error, never used as plaintext.
+func OpenField(s Sealer, ws, path string, raw json.RawMessage) (string, bool, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", false, nil
+	}
+	var w map[string]Sealed
+	if err := json.Unmarshal(raw, &w); err != nil {
+		return "", false, errors.New("secret field is not sealed")
+	}
+	sealed, ok := w[SecretKey]
+	if !ok || len(w) != 1 || sealed.Data == "" {
+		return "", false, errors.New("secret field is not sealed")
+	}
+	v, err := Open(s, ws, path, sealed)
+	return v, err == nil, err
+}

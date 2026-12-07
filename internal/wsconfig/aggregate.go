@@ -19,6 +19,8 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/iperf"
 )
 
 // SchemaVersion is the aggregate document version. Schema 1 bodies (V2.0-A
@@ -101,6 +103,27 @@ type Notifications struct {
 	Feishu Notification `json:"feishu"`
 }
 
+// DHCPSource is the Workspace's DHCP server for the read-only pool view
+// (V1 /dhcp; V2.0-D F01). Kind "" disables it; Password and
+// EnablePassword are secrets ({"$secret": ...}).
+type DHCPSource struct {
+	Kind           string          `json:"kind"`
+	Address        string          `json:"address,omitempty"`
+	Port           int             `json:"port,omitempty"`
+	URL            string          `json:"url,omitempty"`
+	Username       string          `json:"username,omitempty"`
+	Password       json.RawMessage `json:"password,omitempty"`
+	EnablePassword json.RawMessage `json:"enable_password,omitempty"`
+	RefreshSeconds int             `json:"refresh_seconds,omitempty"`
+}
+
+// Diagnostics are the operator diagnostics of a Workspace (V1 /dhcp and
+// iPerf3). They run only on request; an Apply reloads nothing.
+type Diagnostics struct {
+	DHCP  DHCPSource     `json:"dhcp"`
+	IPerf iperf.Settings `json:"iperf"`
+}
+
 // Aggregate is the whole configuration of one Workspace revision.
 //
 // Collection, Infra and Monitor carry the per-Workspace sections of the
@@ -120,10 +143,11 @@ type Aggregate struct {
 	Bigscreen     Bigscreen       `json:"bigscreen"`
 	Integrations  Integrations    `json:"integrations"`
 	Notifications Notifications   `json:"notifications"`
+	Diagnostics   Diagnostics     `json:"diagnostics"`
 }
 
 // Sections lists the top-level sections in diff and impact order.
-var Sections = []string{"basics", "collection", "infra", "monitor", "remote_ob", "business_vlan", "bigscreen", "integrations", "notifications"}
+var Sections = []string{"basics", "collection", "infra", "monitor", "remote_ob", "business_vlan", "bigscreen", "integrations", "notifications", "diagnostics"}
 
 // Default is the configuration of a new (not imported) Workspace: Remote
 // OB and Business VLAN off, no managed runtime sections, AP target

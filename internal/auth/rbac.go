@@ -35,6 +35,10 @@ const (
 	// ActionWorkspaceManage changes a Workspace's lifecycle state, name and
 	// metadata (V2.0-C C1); Admin only.
 	ActionWorkspaceManage Action = "instance.workspace.manage"
+	// ActionDiagnosticsRun starts operator diagnostics that touch the
+	// network on request (DHCP lease reads, iPerf3 tests): Admin and
+	// Operator only, never automatic.
+	ActionDiagnosticsRun Action = "diagnostics.run"
 )
 
 // instanceActions apply to the whole instance and are only granted to Admin.
@@ -50,6 +54,7 @@ var Matrix = map[Role]map[Action]bool{
 		ActionWorkspaceRead: true, ActionInventoryRead: true, ActionIdentityValuesRead: true,
 		ActionReviewRead: true, ActionSnapshotRead: true, ActionProjectionRead: true,
 		ActionConfigWrite: true, ActionKioskManage: true, ActionReviewResolve: true, ActionMetricsRead: true,
+		ActionDiagnosticsRun: true,
 	},
 	RoleViewer: {
 		ActionWorkspaceRead: true, ActionInventoryRead: true, ActionSnapshotRead: true,
