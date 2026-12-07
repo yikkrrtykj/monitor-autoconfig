@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/netip"
 	"testing"
 	"time"
@@ -191,4 +192,36 @@ func (f *fx) sqlExec(q string, args ...any) error {
 		_, err := tx.Exec(q, args...)
 		return err
 	})
+}
+
+// C-R05: a committed revision (Apply, recovery) notifies the snapshot
+// publisher once; an idempotent repeat and a refused Apply do not.
+func TestCR05RevisionNotifiesSnapshot(t *testing.T) {
+	ctx := context.Background()
+	f := newFx(t)
+	var told []string
+	f.svc.OnRevision = func(ws string) { told = append(told, "apply:"+ws) }
+	f.exec.OnRevision = func(ws string) { told = append(told, "recovery:"+ws) }
+	d, pf := f.draftAndPreflight(t, body(t, func(m map[string]any) { m["monitor"] = json.RawMessage(monitorV1) }))
+	req := wsconfig.ApplyRequest{DraftID: d.ID, PreflightID: pf.ID, ExpectedRevision: 1, RequestKey: "req-notify-01"}
+	if _, _, err := f.svc.Apply(ctx, f.g(), "ev", req); err != nil {
+		t.Fatal(err)
+	}
+	if _, repeated, err := f.svc.Apply(ctx, f.g(), "ev", req); err != nil || !repeated {
+		t.Fatalf("repeat: %v %v", repeated, err)
+	}
+	if len(told) != 1 || told[0] != "apply:ev" {
+		t.Fatalf("notifications after apply: %v", told)
+	}
+	// A definite runtime failure commits a recovery revision.
+	f.drv.loadErr = func(rev int) error {
+		if rev == 2 {
+			return errors.New("runtime rejected the plan")
+		}
+		return nil
+	}
+	f.step(ctx, time.Second, 3)
+	if len(told) != 2 || told[1] != "recovery:ev" {
+		t.Fatalf("notifications after recovery: %v", told)
+	}
 }

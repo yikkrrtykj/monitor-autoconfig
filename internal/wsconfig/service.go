@@ -56,6 +56,10 @@ type Service struct {
 	Now    func() time.Time
 	// Kick wakes the operation executor (optional).
 	Kick func()
+	// OnRevision is told after a new active revision is committed
+	// (optional): the published snapshot (big-screen projection) is
+	// refreshed promptly instead of on its next periodic pass.
+	OnRevision func(ws string)
 }
 
 func (s *Service) now() time.Time {
@@ -863,6 +867,9 @@ func (s *Service) Apply(ctx context.Context, g Guard, ws string, req ApplyReques
 	})
 	if err == nil && !repeated && s.Kick != nil {
 		s.Kick()
+	}
+	if err == nil && !repeated && s.OnRevision != nil {
+		s.OnRevision(ws)
 	}
 	return op, repeated, err
 }

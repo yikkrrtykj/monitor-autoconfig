@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FilePlus2, Play, RefreshCw, ShieldCheck, Undo2 } from "lucide-react";
-import { api, requestKey } from "@/lib/api";
+import { api, ApiError, loadJSON, requestKey, storeJSON } from "@/lib/api";
 import { Card, CardBody, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/input";
@@ -31,32 +31,60 @@ function show(v: unknown, secret: boolean | undefined, set: boolean | undefined,
   return v === undefined ? "" : JSON.stringify(v);
 }
 
-export function ConfigPage({ ws }: { ws: string }) {
+// A pre-flight result is bound to the exact saved draft version it checked.
+interface BoundPreflight { draftId: string; version: number; result: Preflight }
+// A pending Apply keeps its request key so any retry (button or after a
+// refresh) is the same idempotent request (C-R05).
+interface PendingApply { draft_id: string; preflight_id: string; expected_revision: number; request_key: string }
+
+export function ConfigPage({ ws, onDirty }: { ws: string; onDirty?: (dirty: boolean) => void }) {
   const { t, i18n } = useTranslation();
   const qc = useQueryClient();
   const base = `/api/v2/workspaces/${encodeURIComponent(ws)}/config`;
-  const active = useQuery({ queryKey: ["config", ws], queryFn: () => api<Active>("GET", base) });
-  const drafts = useQuery({ queryKey: ["drafts", ws], queryFn: () => api<Draft[]>("GET", `${base}/drafts`) });
+  const pendingKey = `monitor.apply.${ws}`;
+  const trackedKey = `monitor.op.${ws}`;
+  const active = useQuery({ queryKey: ["config", ws], queryFn: ({ signal }) => api<Active>("GET", base, undefined, signal) });
+  const drafts = useQuery({ queryKey: ["drafts", ws], queryFn: ({ signal }) => api<Draft[]>("GET", `${base}/drafts`, undefined, signal) });
   const ops = useQuery({
     queryKey: ["operations", ws],
-    queryFn: () => api<Operation[]>("GET", `${base}/operations?limit=10`),
+    queryFn: ({ signal }) => api<Operation[]>("GET", `${base}/operations?limit=10`, undefined, signal),
     refetchInterval: (q) => (q.state.data?.some((o) => !TERMINAL.has(o.state)) ? 1000 : false),
   });
-  const revisions = useQuery({ queryKey: ["revisions", ws], queryFn: () => api<Revision[]>("GET", `${base}/revisions?limit=20`) });
+  const revisions = useQuery({ queryKey: ["revisions", ws], queryFn: ({ signal }) => api<Revision[]>("GET", `${base}/revisions?limit=20`, undefined, signal) });
   const [draftId, setDraftId] = useState<string>();
   const [text, setText] = useState("");
+  // loaded: the draft id/version the editor text was loaded from.
+  const [loaded, setLoaded] = useState("");
   const [jsonError, setJsonError] = useState(false);
-  const [preflight, setPreflight] = useState<Preflight>();
+  const [bound, setBound] = useState<BoundPreflight>();
+  const [pending, setPending] = useState<PendingApply | null>(() => loadJSON<PendingApply>(pendingKey));
+  const [trackedId, setTrackedId] = useState<string | null>(() => loadJSON<string>(trackedKey));
   const draft = drafts.data?.find((d) => d.id === draftId);
+  const draftKey = draft ? `${draft.id}@${draft.version}` : "";
 
-  // A new Workspace selection starts from its own drafts.
   useEffect(() => {
-    setDraftId(undefined);
-    setPreflight(undefined);
-  }, [ws]);
-  useEffect(() => {
-    if (draft) setText(JSON.stringify(draft.body, null, 2));
+    if (!draft) return;
+    setText(JSON.stringify(draft.body, null, 2));
+    setLoaded(`${draft.id}@${draft.version}`);
   }, [draft?.id, draft?.version]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Unsaved: the editor differs from the saved draft version it shows.
+  const dirty = !!draft && loaded === draftKey && text !== JSON.stringify(draft.body, null, 2);
+  useEffect(() => onDirty?.(dirty), [dirty, onDirty]);
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
+
+  // Only the pre-flight of the saved version shown, with no unsaved edit,
+  // is current; anything else is stale and cannot be applied.
+  const preflight = bound && draft && bound.draftId === draft.id && bound.version === draft.version && !dirty ? bound.result : undefined;
+  const stalePreflight = !!bound && !preflight;
 
   const refreshAll = () => {
     void qc.invalidateQueries({ queryKey: ["config", ws] });
@@ -64,35 +92,77 @@ export function ConfigPage({ ws }: { ws: string }) {
     void qc.invalidateQueries({ queryKey: ["operations", ws] });
     void qc.invalidateQueries({ queryKey: ["revisions", ws] });
   };
+  const selectDraft = (id: string | undefined) => {
+    if (id === draftId) return;
+    if (dirty && !window.confirm(t("config.leaveUnsaved"))) return;
+    setDraftId(id);
+    setBound(undefined);
+  };
   const create = useMutation({
     mutationFn: () => api<Draft>("POST", `${base}/drafts`, { expected_version: 0, base_revision: active.data?.revision.revision, body: active.data?.config }),
     onSuccess: (d) => {
       setDraftId(d.id);
-      setPreflight(undefined);
+      setBound(undefined);
       refreshAll();
     },
   });
   const save = useMutation({
     mutationFn: (body: unknown) => api<Draft>("PUT", `${base}/drafts/${draftId}`, { expected_version: draft?.version, base_revision: draft?.base_revision, body }),
-    onSuccess: () => {
-      setPreflight(undefined);
+    onSuccess: (d) => {
+      // Load the saved version immediately (no dirty flash while refetching).
+      qc.setQueryData<Draft[]>(["drafts", ws], (list) => list?.map((x) => (x.id === d.id ? d : x)));
+      setBound(undefined);
       refreshAll();
     },
   });
-  const diff = useQuery({ queryKey: ["diff", ws, draftId, draft?.version], enabled: !!draftId, queryFn: () => api<DraftDiff>("GET", `${base}/drafts/${draftId}/diff`) });
-  const runPreflight = useMutation({ mutationFn: () => api<Preflight>("POST", `${base}/drafts/${draftId}/preflight`), onSuccess: setPreflight });
+  const diff = useQuery({ queryKey: ["diff", ws, draftId, draft?.version], enabled: !!draftId, queryFn: ({ signal }) => api<DraftDiff>("GET", `${base}/drafts/${draftId}/diff`, undefined, signal) });
+  const runPreflight = useMutation({
+    mutationFn: (d: Draft) => api<Preflight>("POST", `${base}/drafts/${d.id}/preflight`).then((result) => ({ draftId: d.id, version: d.version, result })),
+    onSuccess: setBound,
+  });
+  const track = (id: string | null) => {
+    setTrackedId(id);
+    storeJSON(trackedKey, id);
+  };
   const apply = useMutation({
-    mutationFn: () => api<{ operation: Operation; repeated: boolean }>("POST", `${base}/apply`, { draft_id: draftId, preflight_id: preflight?.id, expected_revision: active.data?.revision.revision, request_key: requestKey("ui-apply") }),
-    onSuccess: () => {
+    mutationFn: (p: PendingApply) => api<{ operation: Operation; repeated: boolean }>("POST", `${base}/apply`, p),
+    onSuccess: (r) => {
+      setPending(null);
+      storeJSON(pendingKey, null);
+      track(r.operation.id);
       setDraftId(undefined);
-      setPreflight(undefined);
+      setBound(undefined);
       refreshAll();
     },
+    onError: (e) => {
+      // A definite refusal ends the pending request; a network failure
+      // keeps it so the retry reuses the same request key.
+      if (e instanceof ApiError && e.status !== 0) {
+        setPending(null);
+        storeJSON(pendingKey, null);
+      }
+    },
+  });
+  const startApply = () => {
+    if (!preflight?.ok || !draft || !active.data) return;
+    const p: PendingApply = { draft_id: draft.id, preflight_id: preflight.id, expected_revision: active.data.revision.revision, request_key: requestKey("ui-apply") };
+    setPending(p);
+    storeJSON(pendingKey, p);
+    apply.mutate(p);
+  };
+  // The operation started by this browser tab is restored by its id after
+  // a refresh, even when it is no longer among the latest operations.
+  const tracked = useQuery({
+    queryKey: ["operation", ws, trackedId],
+    enabled: !!trackedId,
+    queryFn: ({ signal }) => api<Operation>("GET", `${base}/operations/${trackedId}`, undefined, signal),
+    refetchInterval: (q) => (q.state.data && TERMINAL.has(q.state.data.state) ? false : 1000),
   });
   const restore = useMutation({
     mutationFn: (rev: number) => api<Draft>("POST", `${base}/revisions/${rev}/restore`),
     onSuccess: (d) => {
       setDraftId(d.id);
+      setBound(undefined);
       refreshAll();
     },
   });
@@ -161,7 +231,7 @@ export function ConfigPage({ ws }: { ws: string }) {
         <CardBody className="space-y-2">
           <div className="flex flex-wrap gap-1">
             {(drafts.data ?? []).map((d) => (
-              <Button key={d.id} size="sm" variant={d.id === draftId ? "outline" : "ghost"} data-testid="draft-item" onClick={() => setDraftId(d.id)}>
+              <Button key={d.id} size="sm" variant={d.id === draftId ? "outline" : "ghost"} data-testid="draft-item" onClick={() => selectDraft(d.id)}>
                 <span className="font-mono">{d.id.slice(0, 8)}</span>
               </Button>
             ))}
@@ -174,22 +244,35 @@ export function ConfigPage({ ws }: { ws: string }) {
                 <Textarea data-testid="draft-body" rows={16} value={text} onChange={(e) => setText(e.target.value)} spellCheck={false} />
               </label>
               {jsonError ? <p className="text-xs text-state-critical">{t("config.invalidJson")}</p> : null}
+              {dirty ? (
+                <p className="text-xs text-state-degraded" data-testid="draft-dirty">
+                  {t("config.unsavedChanges")}
+                </p>
+              ) : null}
               <ErrorText error={save.error} />
               <div className="flex flex-wrap gap-2">
                 <Button size="sm" variant="outline" data-testid="save-draft" onClick={onSave} disabled={save.isPending}>
                   {t("common.save")}
                 </Button>
-                <Button size="sm" variant="outline" data-testid="run-preflight" onClick={() => runPreflight.mutate()} disabled={runPreflight.isPending}>
+                <Button size="sm" variant="outline" data-testid="run-preflight" onClick={() => runPreflight.mutate(draft)} disabled={runPreflight.isPending || dirty}>
                   <ShieldCheck className="h-3.5 w-3.5" aria-hidden />
                   {t("config.preflight")}
                 </Button>
-                <Button size="sm" data-testid="apply" onClick={() => apply.mutate()} disabled={!preflight?.ok || apply.isPending}>
+                <Button size="sm" data-testid="apply" onClick={startApply} disabled={!preflight?.ok || apply.isPending || !!pending}>
                   <Play className="h-3.5 w-3.5" aria-hidden />
                   {apply.isPending ? t("config.applying") : t("config.apply")}
                 </Button>
               </div>
               <ErrorText error={runPreflight.error ?? apply.error} />
             </>
+          ) : null}
+          {pending && !apply.isPending ? (
+            <div className="flex flex-wrap items-center gap-2 text-xs" data-testid="apply-pending" data-request-key={pending.request_key}>
+              <span className="text-state-degraded">{t("config.applyPending")}</span>
+              <Button size="sm" variant="outline" data-testid="apply-retry" onClick={() => apply.mutate(pending)}>
+                {t("config.retryApply")}
+              </Button>
+            </div>
           ) : null}
         </CardBody>
       </Card>
@@ -223,6 +306,11 @@ export function ConfigPage({ ws }: { ws: string }) {
                 ))}
               </tbody>
             </table>
+          ) : null}
+          {stalePreflight ? (
+            <p className="text-xs text-state-degraded" data-testid="preflight-stale">
+              {t("config.preflightStale")}
+            </p>
           ) : null}
           {preflight ? (
             <div className="space-y-2" data-testid="preflight-result" data-ok={preflight.ok}>
@@ -261,7 +349,21 @@ export function ConfigPage({ ws }: { ws: string }) {
           <CardTitle>{t("config.operations")}</CardTitle>
         </CardHeader>
         <CardBody className="space-y-3">
-          <ErrorText error={ops.error ?? recheck.error} />
+          <ErrorText error={ops.error ?? recheck.error ?? tracked.error} />
+          {tracked.data ? (
+            <div className="flex flex-wrap items-center gap-2 rounded border border-bg-3 p-2 text-xs" data-testid="tracked-operation" data-op-id={tracked.data.id} data-state={tracked.data.state}>
+              <span className="text-slate-400">{t("config.trackedOperation")}</span>
+              <Badge tone={opTone(tracked.data.state)}>{t(`config.opState.${tracked.data.state}` as "config.opState.pending")}</Badge>
+              <span className="font-mono text-slate-400">
+                r{tracked.data.from_revision} → r{tracked.data.to_revision}
+              </span>
+              {TERMINAL.has(tracked.data.state) ? (
+                <Button size="sm" variant="ghost" onClick={() => track(null)}>
+                  {t("config.dismiss")}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
           {(ops.data ?? []).map((o) => (
             <div key={o.id} className="space-y-1 rounded border border-bg-3 p-2" data-testid="operation" data-op-id={o.id} data-state={o.state}>
               <div className="flex flex-wrap items-center gap-2 text-xs">

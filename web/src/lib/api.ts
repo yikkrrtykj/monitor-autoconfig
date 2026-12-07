@@ -32,7 +32,9 @@ function csrf(): string | null {
   }
 }
 
-export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
+// signal: a Workspace, user or permission change aborts the requests of
+// the previous scope (C-R05) so an old response never lands in a new one.
+export async function api<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (method !== "GET") {
@@ -41,8 +43,9 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
   }
   let res: Response;
   try {
-    res = await fetch(path, { method, headers, credentials: "same-origin", body: body === undefined ? undefined : JSON.stringify(body) });
-  } catch {
+    res = await fetch(path, { method, headers, credentials: "same-origin", signal, body: body === undefined ? undefined : JSON.stringify(body) });
+  } catch (e) {
+    if (signal?.aborted) throw e;
     throw new ApiError(0, "network", undefined, null);
   }
   if (res.status === 204) return undefined as T;
@@ -73,6 +76,26 @@ export interface Workspace {
 export interface Preferences {
   language?: string;
   current_workspace?: string;
+}
+
+// Per-tab session storage of small UI recovery state (pending Apply with
+// its request key, tracked operation id). Failures fall back to memory.
+export function loadJSON<T>(key: string): T | null {
+  try {
+    const v = sessionStorage.getItem(key);
+    return v ? (JSON.parse(v) as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function storeJSON(key: string, v: unknown) {
+  try {
+    if (v === null || v === undefined) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key, JSON.stringify(v));
+  } catch {
+    /* storage unavailable */
+  }
 }
 
 export function requestKey(prefix: string): string {

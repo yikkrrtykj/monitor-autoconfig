@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { LogOut, Settings2, ShieldCheck, SlidersHorizontal } from "lucide-react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type Workspace } from "@/lib/api";
 import { roleFor, useLogout, usePreferences, useSession, useSetPreferences } from "@/lib/session";
 import { LANGUAGES, type Language } from "@/i18n";
@@ -35,19 +35,48 @@ function Shell() {
   const prefs = usePreferences(true);
   const setPrefs = useSetPreferences();
   const logout = useLogout();
-  const workspaces = useQuery({ queryKey: ["workspaces"], queryFn: () => api<Workspace[]>("GET", "/api/v2/workspaces") });
+  const qc = useQueryClient();
+  const workspaces = useQuery({ queryKey: ["workspaces"], queryFn: ({ signal }) => api<Workspace[]>("GET", "/api/v2/workspaces", undefined, signal) });
   // UI state lives here: a language switch re-renders text only and never
   // resets the Workspace, tab or any page state.
   const [ws, setWs] = useState<string>();
   const [tab, setTab] = useState<Tab>("config");
+  // dirty: the configuration page holds unsaved draft text.
+  const [dirty, setDirty] = useState(false);
 
+  // The stored Workspace is restored only once preferences have settled
+  // (success or failure): choosing the first Workspace before the
+  // preference arrives would override it.
   useEffect(() => {
-    if (ws || !workspaces.data?.length) return;
+    if (ws || !workspaces.data?.length || !prefs.isFetched) return;
     const stored = prefs.data?.current_workspace;
     setWs(workspaces.data.find((w) => w.id === stored)?.id ?? workspaces.data[0]?.id);
-  }, [workspaces.data, prefs.data, ws]);
+  }, [workspaces.data, prefs.data, prefs.isFetched, ws]);
 
   const role = roleFor(session.data, ws);
+  // scope: Workspace × principal × role. A change cancels the previous
+  // scope's requests and drops its cache; pages remount (keyed) so a late
+  // response of the old scope never renders in the new one.
+  const scope = `${session.data?.id ?? ""}|${ws ?? ""}|${role ?? ""}`;
+  const last = useRef({ scope, ws });
+  if (last.current.scope !== scope) {
+    // Synchronously, before the new scope's pages subscribe (idempotent).
+    const old = last.current.ws;
+    if (old) {
+      const mine = { predicate: (q: { queryKey: readonly unknown[] }) => q.queryKey[1] === old };
+      void qc.cancelQueries(mine);
+      qc.removeQueries(mine);
+    }
+    last.current = { scope, ws };
+  }
+  useEffect(() => setDirty(false), [scope]);
+
+  // Leaving unsaved draft text (Workspace, tab, sign-out) asks first.
+  const guarded = (fn: () => void) => () => {
+    if (dirty && !window.confirm(t("config.leaveUnsaved"))) return;
+    setDirty(false);
+    fn();
+  };
   const canConfig = role === "admin" || role === "operator";
   const tabs: { id: Tab; icon: typeof Settings2; show: boolean }[] = [
     { id: "config", icon: SlidersHorizontal, show: canConfig },
@@ -61,10 +90,11 @@ function Shell() {
     void i18n.changeLanguage(l);
     setPrefs.mutate({ language: l });
   };
-  const changeWs = (id: string) => {
-    setWs(id);
-    setPrefs.mutate({ current_workspace: id });
-  };
+  const changeWs = (id: string) =>
+    guarded(() => {
+      setWs(id);
+      setPrefs.mutate({ current_workspace: id });
+    })();
 
   return (
     <div className="flex min-h-screen flex-col">
@@ -83,7 +113,7 @@ function Shell() {
         )}
         <nav className="flex flex-wrap gap-1" aria-label={t("common.appName")}>
           {visible.map(({ id, icon: Icon }) => (
-            <Button key={id} data-testid={`nav-${id}`} size="sm" variant={current === id ? "outline" : "ghost"} onClick={() => setTab(id)} aria-current={current === id ? "page" : undefined}>
+            <Button key={id} data-testid={`nav-${id}`} size="sm" variant={current === id ? "outline" : "ghost"} onClick={guarded(() => setTab(id))} aria-current={current === id ? "page" : undefined}>
               <Icon className="h-3.5 w-3.5" aria-hidden />
               {t(`common.nav.${id}`)}
             </Button>
@@ -99,7 +129,7 @@ function Shell() {
           />
           {role ? <Badge testId="role-badge">{t(`common.roles.${role}` as "common.roles.viewer")}</Badge> : null}
           <span className="text-xs text-slate-400" data-testid="signed-in">{t("common.signedInAs", { name: session.data?.username ?? "" })}</span>
-          <Button size="sm" variant="ghost" data-testid="logout" onClick={() => logout.mutate()}>
+          <Button size="sm" variant="ghost" data-testid="logout" onClick={guarded(() => logout.mutate())}>
             <LogOut className="h-3.5 w-3.5" aria-hidden />
             {t("common.signOut")}
           </Button>
@@ -107,8 +137,8 @@ function Shell() {
       </header>
       <main className="mx-auto w-full max-w-6xl flex-1 space-y-3 p-4">
         <p className="text-xs text-slate-500" data-testid="prototype-notice">{t("common.prototypeNotice")}</p>
-        {ws && current === "config" ? <ConfigPage ws={ws} /> : null}
-        {ws && current === "identity" ? <IdentityPage ws={ws} canDecide={canConfig} /> : null}
+        {ws && current === "config" ? <ConfigPage key={scope} ws={ws} onDirty={setDirty} /> : null}
+        {ws && current === "identity" ? <IdentityPage key={scope} ws={ws} canDecide={canConfig} /> : null}
         {current === "settings" ? <SettingsPage /> : null}
       </main>
     </div>

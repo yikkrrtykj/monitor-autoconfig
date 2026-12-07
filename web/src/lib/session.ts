@@ -49,8 +49,12 @@ export function useLogin() {
     mutationFn: (c: { username: string; password: string }) => api<{ principal: Principal; csrf_token: string }>("POST", "/api/v2/auth/login", c),
     onSuccess: (r) => {
       setCsrf(r.csrf_token);
+      // A new principal never sees the previous user's cached data (the
+      // session query itself stays: the shell observes it).
+      const others = { predicate: (q: { queryKey: readonly unknown[] }) => q.queryKey[0] !== "session" };
+      void qc.cancelQueries(others);
+      qc.removeQueries(others);
       qc.setQueryData(["session"], r.principal);
-      void qc.invalidateQueries({ queryKey: ["preferences"] });
     },
   });
 }

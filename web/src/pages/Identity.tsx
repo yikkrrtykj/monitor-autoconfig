@@ -34,7 +34,7 @@ export function IdentityPage({ ws, canDecide }: { ws: string; canDecide: boolean
   const qc = useQueryClient();
   const base = `/api/v2/workspaces/${encodeURIComponent(ws)}/identity-reviews`;
   const [state, setState] = useState("pending");
-  const reviews = useQuery({ queryKey: ["reviews", ws, state], queryFn: () => api<Review[]>("GET", `${base}?state=${state}&limit=100`) });
+  const reviews = useQuery({ queryKey: ["reviews", ws, state], queryFn: ({ signal }) => api<Review[]>("GET", `${base}?state=${state}&limit=100`, undefined, signal) });
   const [open, setOpen] = useState<Review>();
   const [decision, setDecision] = useState<Decision>("confirmed_same");
   const [target, setTarget] = useState("");

@@ -83,7 +83,7 @@ test("configuration transaction through the UI: draft, redacted diff, pre-flight
     const [applied] = await Promise.all([page.waitForResponse((r) => r.url().endsWith("/config/apply") && r.status() === 202), page.getByTestId("apply").click()]);
     const opId = (await applied.json()).data.operation.id as string;
     // This operation (not an earlier one) reaches Applied.
-    await expect(page.locator(`[data-op-id="${opId}"]`)).toHaveAttribute("data-state", "applied", { timeout: 30_000 });
+    await expect(page.locator(`[data-testid="operation"][data-op-id="${opId}"]`)).toHaveAttribute("data-state", "applied", { timeout: 30_000 });
     await shot(page, `config-applied-${lang}`);
     const ws = await (await page.request.get("/api/v2/workspaces/demo")).json();
     expect(ws.data.event_name).toBe(`E2E ${lang}`);

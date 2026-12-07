@@ -57,7 +57,9 @@ type Executor struct {
 	// Audit records system-initiated changes (recovery revisions) in the
 	// same transaction.
 	Audit func(ctx context.Context, tx *sql.Tx, ws, action, object, result string, detail map[string]any) (int64, error)
-	wake  chan struct{}
+	// OnRevision is told after a recovery revision is committed (optional).
+	OnRevision func(ws string)
+	wake       chan struct{}
 	// epoch is when this executor (process) started: an unfinished
 	// operation last saved before it is re-loaded and re-verified against
 	// what this process actually runs, never trusted from the steps a
@@ -313,7 +315,9 @@ func (e *Executor) verify(ctx context.Context, op Operation, active bool, now ti
 // revision (restoring never rewrites history) and applied to the same
 // modules only.
 func (e *Executor) fail(ctx context.Context, op Operation, reason string, now time.Time) error {
-	return e.Store.Write(ctx, func(tx *sql.Tx) error {
+	committed := false
+	err := e.Store.Write(ctx, func(tx *sql.Tx) error {
+		committed = false
 		if err := setStateTx(ctx, tx, op, OpFailed, reason, nil, now); err != nil {
 			return err
 		}
@@ -351,9 +355,16 @@ func (e *Executor) fail(ctx context.Context, op Operation, reason string, now ti
 		if _, err := tx.ExecContext(ctx, `UPDATE config_operations SET state='recovering' WHERE workspace_id=? AND id=?`, op.WorkspaceID, rop.ID); err != nil {
 			return err
 		}
-		_, err = storage.BumpState(ctx, tx, op.WorkspaceID, now)
-		return err
+		if _, err = storage.BumpState(ctx, tx, op.WorkspaceID, now); err != nil {
+			return err
+		}
+		committed = true
+		return nil
 	})
+	if err == nil && committed && e.OnRevision != nil {
+		e.OnRevision(op.WorkspaceID)
+	}
+	return err
 }
 
 func (e *Executor) applied(ctx context.Context, op Operation, final string, active bool, now time.Time) error {

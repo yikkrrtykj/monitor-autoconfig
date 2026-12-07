@@ -391,8 +391,15 @@ func (a *App) configDrivers() map[string]wsconfig.Driver {
 // registers the lifecycle hook that cancels in-flight operations in the
 // lifecycle transaction.
 func (a *App) newConfig() {
-	a.Exec = &wsconfig.Executor{Store: a.Store, Audit: a.Auth.SystemAudit}
-	a.ConfigSvc = &wsconfig.Service{Store: a.Store, Sealer: keyringSealer{a.Keys}, Env: collect.OSEnv(), Kick: a.Exec.Kick}
+	// A committed revision (Apply or recovery) refreshes the published
+	// snapshot promptly: the big-screen language and layout follow it.
+	onRevision := func(ws string) {
+		if a.Snapshots != nil {
+			a.Snapshots.Notify(ws)
+		}
+	}
+	a.Exec = &wsconfig.Executor{Store: a.Store, Audit: a.Auth.SystemAudit, OnRevision: onRevision}
+	a.ConfigSvc = &wsconfig.Service{Store: a.Store, Sealer: keyringSealer{a.Keys}, Env: collect.OSEnv(), Kick: a.Exec.Kick, OnRevision: onRevision}
 	a.Workspaces.OnLifecycleTx(func(ctx context.Context, tx *sql.Tx, ws, _, _ string, _ int64, now time.Time) error {
 		return wsconfig.CancelInFlightTx(ctx, tx, ws, now)
 	})
