@@ -427,6 +427,12 @@ const zhCN = {
       openLatency: "{{player}}（{{ip}}）：查看延迟分析",
     },
     event: {
+      configured: "本场布局：{{name}}",
+      configuredSource: "来自已应用配置（bigscreen.layout），Kiosk 与全屏大屏同样使用",
+      notConfigured: "本场布局未配置，默认显示 64 人两层",
+      preview: "预览中，不是本场布局",
+      backToConfigured: "回到本场布局",
+      changeInConfig: "在配置中更改本场布局",
       layout: "布局",
       openTournament: "赛事大屏",
       openInfra: "基础设施大屏",

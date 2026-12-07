@@ -427,6 +427,12 @@ const enUS: Messages = {
       openLatency: "{{player}} ({{ip}}): open latency analysis",
     },
     event: {
+      configured: "Event layout: {{name}}",
+      configuredSource: "From the applied configuration (bigscreen.layout); Kiosk and fullscreen screens use it too",
+      notConfigured: "No event layout configured; showing 64 players · 2 rows",
+      preview: "Preview, not the event layout",
+      backToConfigured: "Back to the event layout",
+      changeInConfig: "Change the event layout in configuration",
       layout: "Layout",
       openTournament: "Tournament screen",
       openInfra: "Infra screen",

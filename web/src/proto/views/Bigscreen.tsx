@@ -99,18 +99,17 @@ function Team({ team, data, perSeat, narrow, layoutId, kiosk }: { team: number; 
               <span className="text-slate-500" aria-label={t("proto.screen.seat", { seat: d.seat.seat })}>
                 {d.seat.seat}
               </span>
-              <span className="min-w-0 leading-tight">
-                <span className="block truncate text-slate-200">{d.seat.player}</span>
-                <span className="block truncate text-[0.82em] text-slate-500" data-testid={`seat-${team}-${d.seat.seat}-ip`}>
-                  {d.seat.address}
-                </span>
-              </span>
+              <span className="truncate leading-tight text-slate-200">{d.seat.player}</span>
               <span className={cn("text-right font-semibold", stateText[d.state])}>{d.seat.bound ? (d.cur === null ? t("proto.ping.reading.lost") : fmtMs(d.cur)) : t("proto.screen.unbound")}</span>
               <span className="w-[3.6em] text-right text-slate-400">{fmtPct(d.loss, 0)}</span>
+              {/* Address on its own row across name, RTT and loss: never squeezed by a wide RTT. */}
+              <span className="col-span-3 col-start-3 truncate text-[0.82em] leading-tight text-slate-500" data-testid={`seat-${team}-${d.seat.seat}-ip`}>
+                {d.seat.address}
+              </span>
             </>
           );
           const cls = cn(
-            "grid grid-cols-[auto_auto_minmax(0,1fr)_auto_auto] items-center gap-x-1.5 rounded px-1 text-[clamp(11px,0.72vw,18px)] tabular-nums",
+            "grid grid-cols-[auto_auto_minmax(0,1fr)_auto_auto] items-center gap-x-1.5 gap-y-0 rounded px-1 text-[clamp(11px,0.72vw,18px)] tabular-nums",
             d.state === "critical" ? "bg-state-critical/15" : d.state === "degraded" ? "bg-state-degraded/10" : "",
           );
           // Kiosk is read only: no navigation into the operator console.

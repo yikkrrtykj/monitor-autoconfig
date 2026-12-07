@@ -71,15 +71,17 @@ function Screen({ kind, params }: { kind: string; params: URLSearchParams }) {
     <I18nextProvider i18n={inst}>
       <TimeProvider locked>
         <FixtureProvider scenario={scenarioOf(params)} workspace={params.get("ws") ?? "demo"}>
-          <ScreenFrame kind={kind} layout={params.get("layout")} />
+          <ScreenFrame kind={kind} layout={params.get("layout")} ws={params.get("ws") ?? undefined} />
         </FixtureProvider>
       </TimeProvider>
     </I18nextProvider>
   );
 }
 
-function ScreenFrame({ kind, layout }: { kind: string; layout: string | null }) {
+function ScreenFrame({ kind, layout, ws }: { kind: string; layout: string | null; ws?: string }) {
   const { t } = useTranslation();
+  // Without an explicit layout the screen follows the event layout.
+  const { configured } = useEventLayout(layout ? undefined : ws);
   const [full, setFull] = useState(!!document.fullscreenElement);
   useEffect(() => {
     const on = () => setFull(!!document.fullscreenElement);
@@ -104,7 +106,7 @@ function ScreenFrame({ kind, layout }: { kind: string; layout: string | null }) 
   return (
     <div className={cn("flex h-screen flex-col overflow-hidden", kind !== "tournament" && "overflow-y-auto")} data-testid={`screen-${kind}`}>
       {kind !== "tournament" && actions ? <div className="flex justify-end px-2 pt-1">{actions}</div> : null}
-      {kind === "tournament" ? <TournamentScreen layoutId={layout} actions={actions} /> : kind === "ping" ? <PingView screen /> : <InfraView screen />}
+      {kind === "tournament" ? <TournamentScreen layoutId={layout ?? configured} actions={actions} /> : kind === "ping" ? <PingView screen /> : <InfraView screen />}
     </div>
   );
 }
@@ -222,7 +224,7 @@ function Shell() {
   let body: ReactNode = null;
   if (view === "infra") body = <InfraView />;
   else if (view === "ping") body = <PingView />;
-  else if (view === "event") body = <EventView />;
+  else if (view === "event") body = <EventView ws={ws} canConfig={role === "admin" || role === "operator"} />;
   else if (view === "topology") body = (
       <Suspense fallback={<p className="p-2 text-xs text-slate-400">{t("common.loading")}</p>}>
         <TopologyView />
@@ -316,18 +318,59 @@ function StatusStrip({ scenario }: { scenario: ScenarioId }) {
 
 // Event monitor: the tournament screen preview with V1 layouts and the
 // three fullscreen entries.
-function EventView() {
+// The event layout is decided on site (stage differs per event): it is the
+// Workspace's applied configuration (bigscreen.layout), shared by this
+// view, the fullscreen screen and Kiosk. Other tabs are previews only.
+function useEventLayout(ws?: string) {
+  const q = useQuery({
+    queryKey: ["workspace-detail", ws],
+    enabled: !!ws,
+    queryFn: ({ signal }) => api<{ stage_layout?: string }>("GET", `/api/v2/workspaces/${encodeURIComponent(ws ?? "")}`, undefined, signal),
+  });
+  const id = q.data?.stage_layout;
+  return { configured: id && LAYOUTS.some((l) => l.id === id) ? id : null, loading: q.isLoading };
+}
+
+function EventView({ ws, canConfig }: { ws?: string; canConfig: boolean }) {
   const { t } = useTranslation();
   const route = useHashRoute();
-  const layout = layoutById(route.params.get("layout"));
+  const { configured } = useEventLayout(ws);
+  const layout = layoutById(route.params.get("layout") ?? configured);
+  const preview = configured !== null && layout.id !== configured;
   const scenario = route.params.get("scenario") ?? undefined;
   const q = (extra: Record<string, string>) => {
     const p = new URLSearchParams(extra);
+    if (ws) p.set("ws", ws);
     if (scenario) p.set("scenario", scenario);
     return p.toString();
   };
+  const name = (id: string) => t(`proto.layouts.${id}` as "proto.layouts.match-5v5");
   return (
-    <div className="flex h-[calc(100vh-4.25rem)] min-h-[560px] flex-col gap-2" data-testid="view-event">
+    <div className="flex h-[calc(100vh-4.25rem)] min-h-[560px] flex-col gap-2" data-testid="view-event" data-configured={configured ?? ""}>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs" data-testid="event-layout-status">
+        {configured ? (
+          <span className="rounded border border-sky-500/50 px-1.5 py-0.5 text-sky-300" title={t("proto.event.configuredSource")} data-testid="event-configured">
+            {t("proto.event.configured", { name: name(configured) })}
+          </span>
+        ) : (
+          <span className="text-slate-400" data-testid="event-not-configured">
+            {t("proto.event.notConfigured")}
+          </span>
+        )}
+        {preview ? (
+          <span className="inline-flex items-center gap-2 text-state-degraded" data-testid="event-preview">
+            {t("proto.event.preview")}
+            <button type="button" className="rounded border border-bg-3 px-1.5 py-0.5 text-slate-300 hover:bg-bg-2" onClick={() => route.go("/event", scenario ? { scenario } : {})} data-testid="event-back-configured">
+              {t("proto.event.backToConfigured")}
+            </button>
+          </span>
+        ) : null}
+        {canConfig ? (
+          <a className="text-slate-400 underline-offset-2 hover:text-slate-200 hover:underline" href="#/admin?tab=config" data-testid="event-change-layout">
+            {t("proto.event.changeInConfig")}
+          </a>
+        ) : null}
+      </div>
       <div className="flex flex-wrap items-center gap-2">
         <div className="flex flex-wrap gap-1" role="tablist" aria-label={t("proto.event.layout")}>
           {LAYOUTS.map((l) => (
@@ -336,11 +379,13 @@ function EventView() {
               type="button"
               role="tab"
               aria-selected={layout.id === l.id}
-              className={cn("h-7 rounded px-2 text-xs", layout.id === l.id ? "bg-bg-3 text-slate-100" : "text-slate-400 hover:bg-bg-2")}
+              className={cn("inline-flex h-7 items-center gap-1 rounded px-2 text-xs", layout.id === l.id ? "bg-bg-3 text-slate-100" : "text-slate-400 hover:bg-bg-2")}
               onClick={() => route.go("/event", { layout: l.id, scenario })}
               data-testid={`layout-${l.id}`}
+              data-configured={l.id === configured ? "true" : "false"}
             >
-              {t(`proto.layouts.${l.id}` as "proto.layouts.match-5v5")}
+              {l.id === configured ? <span className="h-1.5 w-1.5 rounded-full bg-sky-400" aria-hidden /> : null}
+              {name(l.id)}
             </button>
           ))}
         </div>

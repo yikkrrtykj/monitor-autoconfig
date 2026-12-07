@@ -41,13 +41,18 @@ async function open(browser: Browser, size: Size, lang: "zh-CN" | "en-US", user 
   await page.getByTestId("login-submit").click();
   await prefs;
   await expect(page.getByTestId("language-select")).toBeVisible();
-  // The stored preference may be another language: set this one.
+  // The stored preference may be another language and applies after the
+  // first render: set this one until it sticks.
   const want = lang === "zh-CN" ? "中文" : "English";
-  if (!((await page.getByTestId("language-select").textContent()) ?? "").includes(want)) {
-    await page.getByTestId("language-select").click();
-    await page.getByTestId(`language-select-${lang}`).click();
-  }
-  await expect(page.getByTestId("language-select")).toContainText(want);
+  await expect(async () => {
+    if (!((await page.getByTestId("language-select").textContent()) ?? "").includes(want)) {
+      await page.getByTestId("language-select").click();
+      await page.getByTestId(`language-select-${lang}`).click();
+    }
+    await expect(page.getByTestId("language-select")).toContainText(want, { timeout: 1000 });
+    await page.waitForTimeout(300);
+    await expect(page.getByTestId("language-select")).toContainText(want, { timeout: 100 });
+  }).toPass({ timeout: 10_000 });
   return { ctx, page };
 }
 
@@ -236,6 +241,40 @@ test("tournament screens: V1 layouts, team order, every seat trend, anomalies in
   await page.goto("/#/event");
   await expect(page.getByTestId("top-event")).toHaveText(/赛事监控/);
   await ctx.close();
+});
+
+test("event layout is decided on site: the view, fullscreen and Kiosk follow the applied bigscreen.layout; other layouts are previews", async ({ browser }) => {
+  const { ctx, page } = await open(browser, "1080p", "zh-CN");
+  const detail = await (await page.request.get("/api/v2/workspaces/demo")).json();
+  const configured: string = detail.data.stage_layout;
+  expect(Object.keys(V1_LAYOUTS)).toContain(configured);
+  await page.goto("/#/event");
+  await expect(page.getByTestId("event-configured")).toBeVisible();
+  await expect(page.getByTestId(`layout-${configured}`)).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId(`layout-${configured}`)).toHaveAttribute("data-configured", "true");
+  await expect(page.getByTestId("tournament-screen")).toHaveAttribute("data-layout", configured);
+  await expect(page.getByTestId("event-preview")).toHaveCount(0);
+  // Every stage arrangement is available (2 rows, 233, 332, 6 teams, 5v5).
+  const other = Object.keys(V1_LAYOUTS).find((id) => id !== configured) ?? "match-5v5";
+  for (const id of Object.keys(V1_LAYOUTS)) {
+    await page.getByTestId(`layout-${id}`).click();
+    await expect(page.getByTestId("tournament-screen")).toHaveAttribute("data-layout", id);
+  }
+  await page.getByTestId(`layout-${other}`).click();
+  await expect(page.getByTestId("event-preview")).toBeVisible();
+  await page.getByTestId("event-back-configured").click();
+  await expect(page.getByTestId("tournament-screen")).toHaveAttribute("data-layout", configured);
+  await expect(page.getByTestId("event-change-layout")).toHaveAttribute("href", "#/admin?tab=config");
+  // A fullscreen screen without an explicit layout follows the event layout.
+  await page.goto("/#/screen/tournament?ws=demo");
+  await expect(page.getByTestId("tournament-screen")).toHaveAttribute("data-layout", configured);
+  await ctx.close();
+  // A viewer sees the event layout but has no way to change it.
+  const v = await open(browser, "1080p", "zh-CN", "view");
+  await v.page.goto("/#/event");
+  await expect(v.page.getByTestId("event-configured")).toBeVisible();
+  await expect(v.page.getByTestId("event-change-layout")).toHaveCount(0);
+  await v.ctx.close();
 });
 
 test("infra and Ping fullscreen screens: no navigation, LIVE locked, no overflow; no layout jump on live updates", async ({ browser }) => {
