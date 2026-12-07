@@ -246,6 +246,7 @@ type Server struct {
 	cursors   cursorCodec
 	sse       sseLimiter
 	httpStats httpMetrics
+	trend     trendCache
 }
 
 type requestContext struct {

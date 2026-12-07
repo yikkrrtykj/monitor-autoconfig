@@ -123,6 +123,16 @@ func TestV2TeamOrderOnEveryLayout(t *testing.T) {
 	}
 }
 
+// V1 import decodes with UseNumber: json.Number team numbers are V1's
+// Number(team) like any other numeric value.
+func TestTeamOrderAcceptsJSONNumber(t *testing.T) {
+	l, _ := LayoutByID("tournament-6")
+	got := l.TeamOrder([]any{json.Number("6"), json.Number("5"), json.Number("4"), json.Number("3"), json.Number("2"), json.Number("1")})
+	if !reflect.DeepEqual(got, []int{6, 5, 4, 3, 2, 1}) {
+		t.Fatalf("json.Number order ignored: %v", got)
+	}
+}
+
 func TestCheckRows(t *testing.T) {
 	l, _ := LayoutByID("tournament-64-233")
 	ok := [][]int{{16, 15, 14, 13, 12, 11}, {5, 6, 7, 8, 9, 10}, {4, 3, 2, 1}}

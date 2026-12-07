@@ -2934,6 +2934,95 @@
         "description": "Kiosk projection of the players view: layout rows and seat status, latency level and RTT only (no address, MAC, port or evidence)."
       }
     },
+    "/api/v2/workspaces/{ws}/projections/tournament/trend": {
+      "get": {
+        "operationId": "getTournamentTrend",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "expired": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "data",
+                    "expired"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "projection.bigscreen.read",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "range",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "5m",
+                "15m",
+                "30m"
+              ],
+              "default": "15m"
+            }
+          }
+        ],
+        "description": "V2.0-D seat latency trend of the tournament screen (event view, fullscreen and Kiosk share it): team/seat keyed points [unix seconds, rtt ms|null, loss 0..1|null] of each seat's deciding entry, no address, MAC, port, target key or name. Shared for 10 s per Workspace and players version; seats whose history cannot be attributed are reported as unavailable."
+      }
+    },
     "/api/v2/workspaces/{ws}/topology": {
       "get": {
         "operationId": "getTopology",

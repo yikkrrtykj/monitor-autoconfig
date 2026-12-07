@@ -335,11 +335,22 @@ func Preflight(ws string, base Aggregate, baseRevision int, generation int64, ca
 				fail("monitor.players", "players_invalid", err)
 			} else {
 				add("monitor.players", CheckPass, "", nil)
-				// The seat runtime and the big screen must show the same
-				// stage: otherwise seats land in teams the screen does not
-				// draw. A warning, as the screen still renders.
-				if pc.Enabled && bsKnown && (pc.Layout.ID != bs.Layout || (len(bs.StageGroups) > 0 && !reflect.DeepEqual(pc.Rows, bs.StageGroups))) {
-					add("monitor.players.layout", CheckWarn, "players_stage_mismatch", map[string]any{"bigscreen": bs.Layout, "players": pc.Layout.ID})
+				// D-R03: with player monitoring on, the seat runtime and the
+				// event screen must show the same stage, or seats land in
+				// teams the screen does not draw (or draws elsewhere). An
+				// unset order on either side is the layout's physical
+				// default. A mismatch blocks Apply; the stage editor writes
+				// both sides in one draft, so they are applied atomically.
+				if pc.Enabled && bs.Layout == "" {
+					add("monitor.players.layout", CheckWarn, "players_stage_unset", map[string]any{"players": pc.Layout.ID})
+				} else if pc.Enabled && bsKnown {
+					want := bs.StageGroups
+					if len(want) == 0 {
+						want = bsLayout.Groups
+					}
+					if pc.Layout.ID != bs.Layout || !reflect.DeepEqual(pc.Rows, want) {
+						add("monitor.players.layout", CheckFail, "players_stage_mismatch", map[string]any{"bigscreen": bs.Layout, "players": pc.Layout.ID})
+					}
 				}
 				for _, e := range pc.Static {
 					playerAddrs = append(playerAddrs, e.Address)

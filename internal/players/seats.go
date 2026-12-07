@@ -125,9 +125,10 @@ type View struct {
 	Extra    []Seat         `json:"unplaced_seats"`
 	Counts   map[string]int `json:"counts"`
 	Warnings []string       `json:"warnings,omitempty"`
-	// Discovery is how seats are found: static configuration only (V2 has
-	// no ARP capability; V1's SNMP ARP join stays with V1 until a V2 ARP
-	// source exists).
+	// Discovery is how seats are found: "static" (configured entries) or
+	// "arp_fdb" (V1 parity, B3-R04: seat ports by ifAlias "team X-Y",
+	// addresses by SNMP ARP, MACs by FDB on the seat port), or
+	// "arp_fdb_wireless" (plus wireless seats by a known seat MAC in ARP).
 	Discovery string `json:"discovery"`
 	FDBErrors int    `json:"fdb_errors"`
 }

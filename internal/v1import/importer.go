@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/players"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
@@ -176,6 +177,17 @@ func BuildPlan(in Inputs) (Plan, error) {
 		plan.Settings.StageGroups = groups
 	} else if layout != "" {
 		plan.Issues = append(plan.Issues, Issue{"event.default_layout", "layout " + layout + " has no frozen stage order", "needs_decision"})
+	}
+	// V1 team_orders[layout] is the big screen's team order on that stage;
+	// the seat runtime uses the same order (D-R03: they must agree).
+	if orders, ok := event["team_orders"].(map[string]any); ok {
+		if order, ok := orders[layout].([]any); ok {
+			if l, ok := players.LayoutByID(layout); ok {
+				if rows := l.Rows(order); l.CheckRows(rows) == nil {
+					plan.Settings.StageGroups = rows
+				}
+			}
+		}
 	}
 	plan.Settings.RemoteOB, plan.Settings.BusinessVLAN = importTraffic(section(doc, "traffic"), &plan.Issues)
 	plan.Seeds = importSeeds(section(doc, "devices"), &plan.Issues)

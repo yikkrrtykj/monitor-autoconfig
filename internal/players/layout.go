@@ -6,6 +6,7 @@
 package players
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
@@ -93,6 +94,8 @@ func jsNumber(v any) (float64, bool) {
 		return x, true
 	case int:
 		return float64(x), true
+	case json.Number: // decoded with UseNumber (V1 import keeps integers exact)
+		return jsNumber(string(x))
 	case string:
 		s := strings.TrimSpace(x)
 		if s == "" {
