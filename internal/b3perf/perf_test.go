@@ -178,6 +178,7 @@ type report struct {
 	PingRefresh    dist            `json:"ping_refresh_ms"`
 	PlayersRefresh dist            `json:"players_refresh_ms"`
 	TopoRefresh    dist            `json:"topology_refresh_ms"`
+	TopoOverlay    dist            `json:"topology_overlay_ms"`
 	Compose        dist            `json:"compose_ms"`
 	Reads          map[string]dist `json:"reads_ms"`
 	History        dist            `json:"history_ms"`
@@ -342,7 +343,24 @@ func run(t *testing.T, n int) report {
 	resp.Body.Close()
 
 	rep := report{Devices: n, Workspaces: W, Players: 64, Reads: map[string]dist{}}
-	var pingD, plD, topoD, compD []time.Duration
+	var pingD, plD, topoD, compD, overlayD []time.Duration
+	// D-F03: between structural refreshes, node health follows each Ping
+	// version as an overlay only.
+	overlayTick := func() {
+		for _, ws := range wss {
+			s := time.Now()
+			rt.Refresh(ctx, ws)
+			pingD = append(pingD, time.Since(s))
+			s = time.Now()
+			if !topo.OverlayOne(ws) {
+				t.Errorf("no overlay for %s after a new Ping version", ws)
+			}
+			overlayD = append(overlayD, time.Since(s))
+		}
+		s := time.Now()
+		comp.Compose()
+		compD = append(compD, time.Since(s))
+	}
 	refreshAll := func() {
 		for _, ws := range wss {
 			s := time.Now()
@@ -419,6 +437,7 @@ func run(t *testing.T, n int) report {
 	stop := make(chan struct{})
 	var bg sync.WaitGroup
 	bg.Add(1)
+	tick := 0
 	go func() {
 		defer bg.Done()
 		tk := time.NewTicker(200 * time.Millisecond)
@@ -428,9 +447,13 @@ func run(t *testing.T, n int) report {
 			case <-stop:
 				return
 			case <-tk.C:
-				now = now.Add(2 * time.Second)
+				now = now.Add(time.Second)
 				mp.at = now
-				refreshAll()
+				if tick++; tick%2 == 0 {
+					refreshAll()
+				} else {
+					overlayTick()
+				}
 			}
 		}
 	}()
@@ -520,6 +543,10 @@ func run(t *testing.T, n int) report {
 		}
 	}
 	rep.PingRefresh, rep.PlayersRefresh, rep.TopoRefresh, rep.Compose = summarise(pingD), summarise(plD), summarise(topoD), summarise(compD)
+	rep.TopoOverlay = summarise(overlayD)
+	if rep.TopoOverlay.N == 0 {
+		rep.Violations = append(rep.Violations, "no topology overlay measured")
+	}
 	// Composition must not be held by slow SSE clients.
 	if rep.Compose.Max > readBudgetMs {
 		rep.Violations = append(rep.Violations, fmt.Sprintf("compose max %.1f ms (blocked by subscribers?)", rep.Compose.Max))
