@@ -20,6 +20,7 @@ import { InfraView } from "@/proto/views/Infra";
 import { PingView } from "@/proto/views/Ping";
 import { TournamentScreen, layoutById } from "@/proto/views/Bigscreen";
 import { useEventLayout } from "@/proto/views/TeamOrder";
+import { ReadinessBoard } from "@/proto/views/Readiness";
 import { ControlView } from "@/proto/views/Control";
 import { HealthView } from "@/proto/views/Health";
 import { DiagnosticsView } from "@/proto/views/Diagnostics";
@@ -331,6 +332,8 @@ function EventView({ ws }: { ws?: string }) {
   const { configured, groups } = useEventLayout(ws);
   const layout = layoutById(configured);
   const scenario = route.params.get("scenario") ?? undefined;
+  // 比赛中 (live screen) or 赛前检查 (is every seat on the LAN?).
+  const precheck = route.params.get("mode") === "precheck";
   const q = (extra: Record<string, string>) => {
     const p = new URLSearchParams(extra);
     if (ws) p.set("ws", ws);
@@ -340,6 +343,21 @@ function EventView({ ws }: { ws?: string }) {
   return (
     <div className="flex h-[calc(100vh-4.25rem)] min-h-[560px] flex-col gap-2" data-testid="view-event" data-configured={configured ?? ""}>
       <div className="flex flex-wrap items-center gap-2 text-xs" data-testid="event-layout-status">
+        <div className="flex gap-1" role="tablist" aria-label={t("proto.precheck.modes")}>
+          {(["live", "precheck"] as const).map((m) => (
+            <button
+              key={m}
+              type="button"
+              role="tab"
+              aria-selected={precheck === (m === "precheck")}
+              className={cn("inline-flex h-7 items-center rounded px-2.5 text-xs", precheck === (m === "precheck") ? "bg-bg-3 text-slate-100" : "text-slate-400 hover:bg-bg-2")}
+              onClick={() => route.go("/event", { ...(m === "precheck" ? { mode: m } : {}), ...(scenario ? { scenario } : {}) })}
+              data-testid={`event-mode-${m}`}
+            >
+              {t(`proto.precheck.mode.${m}`)}
+            </button>
+          ))}
+        </div>
         {configured ? (
           <span className="rounded border border-sky-500/50 px-1.5 py-0.5 text-sky-300" title={t("proto.event.configuredSource")} data-testid="event-configured">
             {t("proto.event.configured", { name: t(`proto.layouts.${configured}` as "proto.layouts.match-5v5") })}
@@ -365,9 +383,7 @@ function EventView({ ws }: { ws?: string }) {
         </div>
       </div>
       <div className="min-h-0 flex-1 overflow-hidden rounded-md border border-bg-3">
-        <TimeProvider locked>
-          <TournamentScreen layoutId={layout.id} groups={groups} />
-        </TimeProvider>
+        <TimeProvider locked>{precheck ? <ReadinessBoard layoutId={layout.id} groups={groups} /> : <TournamentScreen layoutId={layout.id} groups={groups} />}</TimeProvider>
       </div>
     </div>
   );

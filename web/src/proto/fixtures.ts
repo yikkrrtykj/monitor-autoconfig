@@ -15,6 +15,7 @@ export type ScenarioId =
   | "zeroTraffic"
   | "highUtil"
   | "playerLoss"
+  | "preMatch"
   | "ispFault"
   | "tunnelFault"
   | "sourceDown"
@@ -34,6 +35,7 @@ export const SCENARIOS: ScenarioId[] = [
   "zeroTraffic",
   "highUtil",
   "playerLoss",
+  "preMatch",
   "ispFault",
   "tunnelFault",
   "sourceDown",
@@ -306,6 +308,12 @@ export const LAYOUTS: Layout[] = [
   { id: "tournament-64-332", kind: "tournament", teamSize: 4, groups: [[13, 14, 15, 16], [7, 8, 9, 10, 11, 12], [1, 2, 3, 4, 5, 6]] },
 ];
 
+// Pre-match connection check, along V1's (and the V2 backend's) chain:
+// the stage switch port whose description reads "team X-Y" is the seat;
+// its link must be up; ARP + the switch MAC table must give it an address;
+// that address must answer Ping.
+export type Readiness = "ready" | "no_port" | "link_down" | "no_address" | "no_ping";
+
 export interface Seat {
   team: number;
   seat: number;
@@ -314,6 +322,21 @@ export interface Seat {
   // bad: high latency / loss in the playerLoss scenario.
   bad: boolean;
   bound: boolean;
+  // The seat's stage switch port and its description (ifAlias).
+  switchName: string;
+  port: string;
+  description: string;
+  readiness: Readiness;
+}
+
+function readinessFor(f: Fixture, n: number, bound: boolean): Readiness {
+  if (!bound) return "no_port";
+  if (f.scenario !== "preMatch") return "ready";
+  if (n === 50) return "no_port";
+  if (n % 13 === 1) return "link_down";
+  if (n % 23 === 4) return "no_address";
+  if (n === 37) return "no_ping";
+  return "ready";
 }
 
 export function seats(f: Fixture, layout: Layout): Seat[] {
@@ -321,13 +344,18 @@ export function seats(f: Fixture, layout: Layout): Seat[] {
   for (const team of layout.groups.flat()) {
     for (let s = 1; s <= layout.teamSize; s++) {
       const n = (team - 1) * layout.teamSize + s;
+      const bound = !(f.scenario === "unconfigured" && n % 9 === 0);
       out.push({
         team,
         seat: s,
         player: `P${String(team).padStart(2, "0")}-${s}`,
         address: `192.0.2.${100 + (n % 150)}`,
         bad: f.scenario === "playerLoss" && (n % 11 === 3 || n % 17 === 5),
-        bound: !(f.scenario === "unconfigured" && n % 9 === 0),
+        bound,
+        switchName: `STAGE-SW${Math.ceil(team / 4)}`,
+        port: `Gi1/0/${((team - 1) % 4) * layout.teamSize + s}`,
+        description: `team ${team}-${s}`,
+        readiness: readinessFor(f, n, bound),
       });
     }
   }

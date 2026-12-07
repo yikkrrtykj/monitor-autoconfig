@@ -269,6 +269,50 @@ test("event view is read-only for referees: it shows the applied layout; fullscr
   await v.ctx.close();
 });
 
+test("pre-match check: referees see whether every seat is on the LAN (port description → link → address → Ping), in stage order", async ({ browser }) => {
+  const { ctx, page } = await open(browser, "1080p", "zh-CN");
+  const layout = (await (await page.request.get("/api/v2/workspaces/demo")).json()).data.stage_layout as string;
+  const total = V1_LAYOUTS[layout].flat().length * (layout === "match-5v5" ? 5 : layout === "tournament-6" ? 3 : 4);
+  await page.goto("/#/event");
+  await page.getByTestId("event-mode-precheck").click();
+  await expect(page).toHaveURL(/mode=precheck/);
+  const board = page.getByTestId("precheck");
+  await expect(board).toHaveAttribute("data-total", String(total));
+  await expect(board).toHaveAttribute("data-ready", String(total));
+  await expect(page.getByTestId("precheck-verdict")).toHaveText("全部座位已接入，可以开赛");
+  await expect(page.getByTestId("precheck-problems")).toHaveCount(0);
+  // Teams in the stage order of the event layout.
+  const order = await page.getByTestId("precheck-row-0").locator("[data-testid^=precheck-team-]").evaluateAll((els) => els.map((e) => Number(e.getAttribute("data-testid")?.split("-")[2])));
+  expect(order).toEqual(V1_LAYOUTS[layout][0]);
+  await shot(page, "event-precheck-ready");
+
+  // Not everyone plugged in yet: each seat says why, with its port.
+  await page.goto("/#/event?mode=precheck&scenario=preMatch");
+  await expect(page.getByTestId("precheck-verdict")).toContainText("个座位未就绪");
+  const problems = page.locator("[data-testid^=precheck-problem-]");
+  const n = await problems.count();
+  expect(n).toBeGreaterThan(0);
+  await expect(board).toHaveAttribute("data-ready", String(total - n));
+  for (const r of ["link_down", "no_address", "no_port"]) {
+    expect(await page.locator(`[data-testid^=precheck-seat-][data-readiness=${r}]`).count()).toBeGreaterThan(0);
+  }
+  const down = page.locator("[data-testid^=precheck-seat-][data-readiness=link_down]").first();
+  const id = (await down.getAttribute("data-testid"))?.replace("precheck-seat-", "") ?? "";
+  await expect(page.getByTestId(`precheck-problem-${id}`)).toContainText("网线未连接");
+  await expect(page.getByTestId(`precheck-problem-${id}`)).toContainText(`team ${id}`);
+  await noOverflow(page, false);
+  await shot(page, "event-precheck-prematch");
+  // Back to the live screen.
+  await page.getByTestId("event-mode-live").click();
+  await expect(page.getByTestId("tournament-screen")).toBeVisible();
+  await ctx.close();
+  // A viewer (referee account without configuration rights) has the check too.
+  const v = await open(browser, "1080p", "en-US", "view");
+  await v.page.goto("/#/event?mode=precheck&scenario=preMatch");
+  await expect(v.page.getByTestId("precheck-summary")).toContainText("Connected");
+  await v.ctx.close();
+});
+
 test("event layout and team positions are set in 管理 → 本场布局 (all layouts, 5v5 included): draft → pre-flight → apply; event view, fullscreen and Kiosk follow", async ({ browser }) => {
   const { ctx, page } = await open(browser, "1080p", "zh-CN");
   const original = (await (await page.request.get("/api/v2/workspaces/demo")).json()).data.stage_layout as string;
@@ -455,6 +499,7 @@ test("bilingual screenshots of every view at 1080p, 1440p, 4K and mobile", async
       const { ctx, page } = await open(browser, size, lang);
       for (const [name, path] of [
         ["event", "/#/event"],
+        ["event-precheck", "/#/event?mode=precheck&scenario=preMatch"],
         ["admin-stage", "/#/admin?tab=stage"],
         ["infra", "/#/infra"],
         ["ping", "/#/ping?sel=core:core-1,isp:wan1-gw"],

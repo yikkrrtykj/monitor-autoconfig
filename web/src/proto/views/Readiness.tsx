@@ -1,0 +1,126 @@
+import { useMemo } from "react";
+import { useTranslation } from "react-i18next";
+import { Check } from "lucide-react";
+import { cn } from "@/lib/utils";
+import { seats, teamName, type Readiness, type Seat } from "../fixtures";
+import { useFixture } from "../data";
+import { layoutById, rowsFor } from "./Bigscreen";
+
+// Pre-match check for the referees: is every seat connected to the LAN?
+// One answer per seat along the discovery chain (port description "team
+// X-Y" → link up → address from ARP + MAC table → Ping). No event history:
+// players unplug all the time during a match; this is the before-the-start
+// confirmation.
+
+const ORDER: Readiness[] = ["no_port", "link_down", "no_address", "no_ping"];
+
+const tone: Record<Readiness, string> = {
+  ready: "border-state-normal/50 text-state-normal",
+  no_ping: "border-state-critical/70 bg-state-critical/10 text-state-critical",
+  no_address: "border-state-degraded/70 bg-state-degraded/10 text-state-degraded",
+  link_down: "border-state-critical/70 bg-state-critical/10 text-state-critical",
+  no_port: "border-slate-500/60 bg-slate-500/10 text-slate-300",
+};
+
+export function ReadinessBoard({ layoutId, groups }: { layoutId: string | null; groups?: number[][] | null }) {
+  const { t } = useTranslation();
+  const f = useFixture();
+  const layout = layoutById(layoutId);
+  const rows = rowsFor(layout, groups);
+  const all = useMemo(() => seats(f, layout), [f, layout]);
+  const byTeam = useMemo(() => {
+    const m = new Map<number, Seat[]>();
+    for (const s of all) m.set(s.team, [...(m.get(s.team) ?? []), s]);
+    return m;
+  }, [all]);
+  const ready = all.filter((s) => s.readiness === "ready").length;
+  const problems = ORDER.flatMap((r) => all.filter((s) => s.readiness === r));
+  const allReady = problems.length === 0;
+  return (
+    <div className="flex h-full min-h-0 flex-col gap-2 overflow-auto p-2" data-testid="precheck" data-ready={ready} data-total={all.length}>
+      <header className={cn("flex flex-wrap items-center gap-x-6 gap-y-1 rounded-md border px-3 py-2", allReady ? "border-state-normal/60 bg-state-normal/10" : "border-state-critical/60 bg-state-critical/10")}>
+        <span className="text-[clamp(18px,1.6vw,40px)] font-semibold tabular-nums text-slate-100" data-testid="precheck-summary">
+          {t("proto.precheck.connected", { n: ready, total: all.length })}
+        </span>
+        <span className={cn("text-[clamp(13px,1vw,24px)] font-semibold", allReady ? "text-state-normal" : "text-state-critical")} data-testid="precheck-verdict">
+          {allReady ? t("proto.precheck.allReady") : t("proto.precheck.notReady", { n: problems.length })}
+        </span>
+        <span className="flex flex-wrap gap-3 text-[clamp(11px,0.8vw,18px)] text-slate-400">
+          {ORDER.map((r) => (
+            <span key={r} data-testid={`precheck-count-${r}`}>
+              {t(`proto.precheck.reason.${r}`)} {all.filter((s) => s.readiness === r).length}
+            </span>
+          ))}
+        </span>
+      </header>
+      <p className="text-xs text-slate-400">{t("proto.precheck.hint")}</p>
+      <div className="grid gap-1.5">
+        {rows.map((row, ri) => (
+          <div key={ri} className="grid gap-1.5" style={{ gridTemplateColumns: `repeat(auto-fit, minmax(${layout.teamSize > 4 ? 300 : 200}px, 1fr))` }} data-testid={`precheck-row-${ri}`}>
+            {row.map((team) => {
+              const ss = byTeam.get(team) ?? [];
+              const ok = ss.every((s) => s.readiness === "ready");
+              return (
+                <section key={team} className={cn("rounded-md border bg-bg-1 p-1.5", ok ? "border-bg-3" : "border-state-critical/70")} data-testid={`precheck-team-${team}`} data-ready={ok}>
+                  <h3 className="mb-1 flex items-center justify-between text-[clamp(12px,0.9vw,22px)] font-semibold text-slate-100">
+                    {teamName(team)}
+                    <span className={cn("text-[0.85em] tabular-nums", ok ? "text-state-normal" : "text-state-critical")}>
+                      {ss.filter((s) => s.readiness === "ready").length}/{ss.length}
+                    </span>
+                  </h3>
+                  <ul className="grid gap-1" style={{ gridTemplateColumns: `repeat(${Math.min(ss.length, 5)}, minmax(0, 1fr))` }}>
+                    {ss.map((s) => (
+                      <li
+                        key={s.seat}
+                        className={cn("flex min-w-0 flex-col items-center rounded border px-1 py-0.5 text-center", tone[s.readiness])}
+                        title={`${s.player} · ${s.switchName} ${s.port} "${s.description}"`}
+                        data-testid={`precheck-seat-${team}-${s.seat}`}
+                        data-readiness={s.readiness}
+                      >
+                        <span className="text-[clamp(12px,0.9vw,22px)] font-semibold tabular-nums">{s.seat}</span>
+                        <span className="w-full truncate text-[clamp(10px,0.65vw,15px)]">
+                          {s.readiness === "ready" ? <Check className="mx-auto h-[1.1em] w-[1.1em]" aria-label={t("proto.precheck.reason.ready")} /> : t(`proto.precheck.short.${s.readiness}`)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              );
+            })}
+          </div>
+        ))}
+      </div>
+      {problems.length ? (
+        <section className="rounded-md border border-bg-3 bg-bg-1 p-2" data-testid="precheck-problems">
+          <h2 className="mb-1 text-sm font-semibold text-slate-100">{t("proto.precheck.problemsTitle")}</h2>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead className="text-left text-slate-500">
+                <tr>
+                  <th className="py-0.5 pr-3 font-normal">{t("proto.precheck.col.seat")}</th>
+                  <th className="py-0.5 pr-3 font-normal">{t("proto.precheck.col.reason")}</th>
+                  <th className="py-0.5 pr-3 font-normal">{t("proto.precheck.col.port")}</th>
+                  <th className="py-0.5 pr-3 font-normal">{t("proto.precheck.col.address")}</th>
+                  <th className="py-0.5 font-normal">{t("proto.precheck.col.action")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {problems.map((s) => (
+                  <tr key={`${s.team}-${s.seat}`} className="border-t border-bg-3 text-slate-300" data-testid={`precheck-problem-${s.team}-${s.seat}`}>
+                    <td className="py-0.5 pr-3 whitespace-nowrap">
+                      {teamName(s.team)} · {s.seat}
+                    </td>
+                    <td className="py-0.5 pr-3 whitespace-nowrap">{t(`proto.precheck.reason.${s.readiness}`)}</td>
+                    <td className="py-0.5 pr-3 whitespace-nowrap">{s.readiness === "no_port" ? "—" : `${s.switchName} ${s.port} "${s.description}"`}</td>
+                    <td className="py-0.5 pr-3 whitespace-nowrap">{s.readiness === "no_ping" ? s.address : "—"}</td>
+                    <td className="py-0.5">{t(`proto.precheck.action.${s.readiness}` as "proto.precheck.action.link_down")}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      ) : null}
+    </div>
+  );
+}
