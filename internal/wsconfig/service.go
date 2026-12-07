@@ -706,6 +706,9 @@ func (s *Service) RunPreflight(ctx context.Context, g Guard, ws, draftID string)
 			return err
 		}
 		res = Preflight(ws, base, br.Revision, lc.Generation, cand, ev, now)
+		if err := importReviewTx(ctx, tx, ws, draftID, cand, &res); err != nil {
+			return err
+		}
 		red, err := redactDiff(res.Diff)
 		if err != nil {
 			return err

@@ -101,6 +101,8 @@ const enUS: Messages = {
     checkReason: {
       stage_groups_layout_mismatch: "Team order does not match the stage layout (rows, per-row count or team numbers)",
       players_stage_mismatch: "Player seat layout/order differs from the big-screen event layout",
+      import_conversion_missing: "The import draft lost converted configuration ({{path}}): keep it or complete this critical item before applying",
+      import_critical_review: "Import review item: the critical V1 value {{source}} could not be converted; handle it manually (recorded in this pre-flight)",
       schema_version_unsupported: "Unsupported configuration version",
       config_too_large: "Configuration too large",
       timezone_invalid: "Invalid time zone",

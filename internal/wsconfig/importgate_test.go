@@ -31,6 +31,11 @@ func gateHook(ctx context.Context, tx *sql.Tx, ws, _, to string, _ int64, _ time
 
 func importFx(t *testing.T, blocking bool) *fx {
 	t.Helper()
+	return importFxWith(t, blocking, nil)
+}
+
+func importFxWith(t *testing.T, blocking bool, mutate func(*v1import.Plan)) *fx {
+	t.Helper()
 	f := newFx(t, gateHook)
 	dir := filepath.Join("..", "..", "fixtures", "v2", "v1-import", "full")
 	read := func(n string) []byte {
@@ -51,6 +56,9 @@ func importFx(t *testing.T, blocking bool) *fx {
 	if !blocking {
 		// A conversion without critical rows (all inputs complete).
 		plan.Conversion.Blocking = 0
+	}
+	if mutate != nil {
+		mutate(&plan)
 	}
 	if _, _, err := v1import.ApplyCandidate(context.Background(), f.ws, f.auth.TrustedGuard(f.adm, auth.ActionWorkspaceCreate), cand, "C", plan, f.now); err != nil {
 		t.Fatal(err)
