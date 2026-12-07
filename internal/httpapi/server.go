@@ -29,6 +29,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/wsconfig"
 )
 
 // SessionCookie is the session cookie name.
@@ -98,6 +99,8 @@ type Deps struct {
 	// replay (bounded history reads).
 	Topology    TopologyView
 	TopologyLog TopologyLog
+	// Config is the V2.0-C configuration transaction service.
+	Config *wsconfig.Service
 	// HistoryAfterReadHook is an optional test hook invoked after
 	// History.Read completes and before post-query revalidation runs.
 	HistoryAfterReadHook func()
@@ -533,10 +536,16 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func decodeJSON(r *http.Request, w http.ResponseWriter, v any) error {
+	return decodeJSONLimit(r, w, v, maxBodyBytes)
+}
+
+// decodeJSONLimit is decodeJSON with an explicit body bound (configuration
+// drafts are bounded by the aggregate's own limit).
+func decodeJSONLimit(r *http.Request, w http.ResponseWriter, v any, limit int64) error {
 	if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
 		return apperr.New(apperr.CodeBadRequest, "content type must be application/json")
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		return apperr.Wrap(apperr.CodeBadRequest, "invalid JSON body", err)

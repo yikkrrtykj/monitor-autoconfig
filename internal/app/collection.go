@@ -33,27 +33,50 @@ func (a *App) newCollection() (*collect.Engine, *sched.Scheduler, error) {
 	return e, s, nil
 }
 
-// applyCollectionFile re-reads the collection file and applies it. A file
-// that does not parse keeps the current plan (its error names no secret).
+// applyCollectionFile re-reads the collection file and applies it composed
+// with the managed (database) sections of active Workspaces (C4). A file
+// that does not parse keeps its last parsed plan (its error names no
+// secret); managed sections still apply.
 func (a *App) applyCollectionFile(ctx context.Context) {
 	a.applyMu.Lock()
 	defer a.applyMu.Unlock()
-	f, err := os.Open(a.Config.CollectionFile)
-	if err != nil {
+	file := a.last.collectionFile
+	if f, err := os.Open(a.Config.CollectionFile); err != nil {
 		a.Logger.Warn("collection file unreadable; keeping the current plan", "error", err.Error())
 		a.Collection.PlanRejected("collection file unreadable")
-		return
+	} else {
+		plan, err := collect.ParseFile(f, collect.OSEnv())
+		_ = f.Close()
+		if err != nil {
+			a.Logger.Warn("collection file rejected; keeping the current plan", "error", err.Error())
+			a.Collection.PlanRejected("collection file rejected")
+		} else {
+			file = &plan
+		}
 	}
-	plan, err := collect.ParseFile(f, collect.OSEnv())
-	_ = f.Close()
-	if err != nil {
-		a.Logger.Warn("collection file rejected; keeping the current plan", "error", err.Error())
-		a.Collection.PlanRejected("collection file rejected")
-		return
+	var base collect.Plan
+	if file != nil {
+		base = *file
 	}
+	a.last.collectionFile = file
+	plan, revs, errs := a.composeCollection(base, a.managedConfigs(ctx))
+	now := time.Now()
 	if err := a.Collection.Apply(ctx, plan); err != nil {
 		a.Logger.Warn("collection plan not applied", "error", err.Error())
+		for ws := range revs {
+			errs[ws] = "collection_plan_rejected"
+		}
+	} else {
+		a.last.collection = map[string]collect.Workspace{}
+		for _, w := range plan.Workspaces {
+			a.last.collection[w.ID] = w
+		}
 	}
+	configured := map[string]bool{}
+	for _, w := range plan.Workspaces {
+		configured[w.ID] = len(w.Targets) > 0
+	}
+	a.track("collection", revs, configured, errs, now)
 }
 
 // runCollection applies the file at start and on every reload interval

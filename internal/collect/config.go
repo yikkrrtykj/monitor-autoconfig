@@ -288,3 +288,10 @@ func validateWorkspace(w WorkspaceFile, env Env) (Workspace, error) {
 	sort.Slice(ws.Targets, func(i, j int) bool { return ws.Targets[i].Address.Less(ws.Targets[j].Address) })
 	return ws, nil
 }
+
+// ValidateWorkspace validates one Workspace collection section (V2.0-C
+// configuration aggregate). Credential references are resolved only to
+// check they exist; nothing is written.
+func ValidateWorkspace(w WorkspaceFile, env Env) (Workspace, error) {
+	return validateWorkspace(w, env)
+}

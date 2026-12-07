@@ -1,0 +1,425 @@
+package wsconfig
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/netip"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/players"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/topology"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/v1import"
+)
+
+// Check statuses.
+const (
+	CheckPass          = "pass"
+	CheckFail          = "fail"
+	CheckWarn          = "warn"
+	CheckNotApplicable = "not_applicable"
+)
+
+// PreflightTTL bounds how long a pre-flight result can be applied.
+const PreflightTTL = 10 * time.Minute
+
+// Check is one pre-flight result. Reason is a stable code; Params are
+// structured, language-neutral arguments (never a secret).
+type Check struct {
+	ID     string         `json:"id"`
+	Status string         `json:"status"`
+	Reason string         `json:"reason,omitempty"`
+	Params map[string]any `json:"params,omitempty"`
+}
+
+// Impact summarises which runtime modules an apply touches and its risk.
+type Impact struct {
+	Modules []string `json:"modules"`
+	Risk    string   `json:"risk"` // low, medium, high
+	Reasons []string `json:"reasons"`
+}
+
+// Result is a pre-flight report. It is bound to the candidate digest, the
+// base revision, the lifecycle generation and an evidence digest and
+// expires: apply re-checks all four.
+type Result struct {
+	OK              bool    `json:"ok"`
+	Checks          []Check `json:"checks"`
+	Errors          int     `json:"errors"`
+	Warnings        int     `json:"warnings"`
+	CandidateDigest string  `json:"candidate_digest"`
+	BaseRevision    int     `json:"base_revision"`
+	Generation      int64   `json:"lifecycle_generation"`
+	EvidenceDigest  string  `json:"evidence_digest"`
+	CheckedAt       string  `json:"checked_at"`
+	ExpiresAt       string  `json:"expires_at"`
+	Impact          Impact  `json:"impact"`
+	Diff            Diff    `json:"diff"`
+}
+
+// Other is another Workspace's managed configuration (cross-Workspace
+// conflict checks).
+type Other struct {
+	WorkspaceID string
+	Active      bool
+	Aggregate   Aggregate
+}
+
+// Evidence is the read-only context a pre-flight checks against: other
+// Workspaces, the inventory's active management addresses, and the
+// credential environment. Gathering it never writes.
+type Evidence struct {
+	Others []Other
+	// DeviceAddresses: active management address -> device id in this
+	// Workspace.
+	DeviceAddresses map[string]string
+	Env             collect.Env
+}
+
+// Digest hashes the evidence that a candidate's checks depended on.
+func (e Evidence) Digest() string {
+	h := sha256.New()
+	others := append([]Other(nil), e.Others...)
+	sort.Slice(others, func(i, j int) bool { return others[i].WorkspaceID < others[j].WorkspaceID })
+	for _, o := range others {
+		d, _ := Digest(o.Aggregate)
+		fmt.Fprintf(h, "o|%s|%v|%s\n", o.WorkspaceID, o.Active, d)
+	}
+	addrs := make([]string, 0, len(e.DeviceAddresses))
+	for a := range e.DeviceAddresses {
+		addrs = append(addrs, a)
+	}
+	sort.Strings(addrs)
+	for _, a := range addrs {
+		fmt.Fprintf(h, "d|%s|%s\n", a, e.DeviceAddresses[a])
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// Preflight checks cand against base without any side effect: it never
+// writes, publishes, probes or reloads anything.
+func Preflight(ws string, base Aggregate, baseRevision int, generation int64, cand Aggregate, ev Evidence, now time.Time) Result {
+	r := Result{BaseRevision: baseRevision, Generation: generation, CheckedAt: now.UTC().Format(time.RFC3339Nano),
+		ExpiresAt: now.Add(PreflightTTL).UTC().Format(time.RFC3339Nano)}
+	r.CandidateDigest, _ = Digest(cand)
+	r.EvidenceDigest = ev.Digest()
+	add := func(id, status, reason string, params map[string]any) {
+		r.Checks = append(r.Checks, Check{ID: id, Status: status, Reason: reason, Params: params})
+	}
+	fail := func(id, reason string, err error) {
+		p := map[string]any{}
+		if err != nil {
+			p["detail"] = sanitize(err.Error())
+		}
+		add(id, CheckFail, reason, p)
+	}
+
+	// Schema and limits.
+	if cand.SchemaVersion != SchemaVersion {
+		fail("schema", "schema_version_unsupported", nil)
+	} else {
+		add("schema", CheckPass, "", nil)
+	}
+	if raw, err := Encode(cand); err != nil || len(raw) > MaxBytes {
+		fail("limits", "config_too_large", nil)
+	} else {
+		add("limits", CheckPass, "", map[string]any{"bytes": len(raw)})
+	}
+
+	// Basics.
+	if tz := cand.Basics.Timezone; tz != "" {
+		if _, err := time.LoadLocation(tz); err != nil || strings.Contains(tz, "..") {
+			fail("basics.timezone", "timezone_invalid", nil)
+		} else {
+			add("basics.timezone", CheckPass, "", nil)
+		}
+	}
+	if len(cand.Basics.EventName) > 128 {
+		fail("basics.event_name", "event_name_too_long", nil)
+	}
+
+	// Big screen: frozen V1 stage layouts, its own language.
+	bs := cand.Bigscreen
+	switch {
+	case bs.Language != "zh-CN" && bs.Language != "en-US":
+		fail("bigscreen.language", "unsupported_language", nil)
+	case bs.Layout != "" && v1import.StageLayouts[bs.Layout] == nil:
+		add("bigscreen.layout", CheckFail, "stage_layout_unknown", map[string]any{"layout": bs.Layout})
+	default:
+		if err := checkStageGroups(bs.StageGroups); err != nil {
+			fail("bigscreen.stage_groups", "stage_groups_invalid", err)
+		} else {
+			add("bigscreen", CheckPass, "", nil)
+		}
+	}
+
+	// Collection: the collection runtime's own validator; credential
+	// references are only checked to exist.
+	var collTargets []string
+	if cand.Collection != nil {
+		var wf collect.WorkspaceFile
+		if err := strictInto(cand.Collection, &wf); err != nil {
+			fail("collection", "collection_invalid", err)
+		} else {
+			wf.ID = ws
+			w, err := collect.ValidateWorkspace(wf, ev.Env)
+			if err != nil {
+				fail("collection", "collection_invalid", err)
+			} else {
+				add("collection", CheckPass, "", map[string]any{"targets": len(w.Targets)})
+				for _, t := range w.Targets {
+					collTargets = append(collTargets, t.Address.String())
+				}
+			}
+		}
+	} else {
+		add("collection", CheckNotApplicable, "section_not_managed", nil)
+	}
+
+	// Infrastructure.
+	var lineTargets []string
+	if cand.Infra != nil {
+		var wf infra.WorkspaceFile
+		if err := strictInto(cand.Infra, &wf); err != nil {
+			fail("infra", "infra_invalid", err)
+		} else {
+			wf.ID = ws
+			if _, err := infra.Validate(wf); err != nil {
+				fail("infra", "infra_invalid", err)
+			} else {
+				add("infra", CheckPass, "", nil)
+			}
+			if wf.Wireless != nil && wf.Wireless.PublishTargets {
+				// B2 wireless gate: AP target publication stays off.
+				fail("infra.wireless.publish_targets", "ap_publication_gate_closed", nil)
+			}
+			for _, l := range wf.ISP.Lines {
+				if l.MetricTarget != "" {
+					lineTargets = append(lineTargets, l.MetricTarget)
+				}
+			}
+			if cand.RemoteOB.Enabled && len(cand.RemoteOB.Mappings) == 0 && len(wf.Tunnels) == 0 {
+				add("remote_ob", CheckWarn, "remote_ob_unconfigured", nil)
+			}
+		}
+	} else {
+		add("infra", CheckNotApplicable, "section_not_managed", nil)
+		if cand.RemoteOB.Enabled && len(cand.RemoteOB.Mappings) == 0 {
+			add("remote_ob", CheckWarn, "remote_ob_unconfigured", nil)
+		}
+	}
+	if cand.BusinessVLAN.Enabled && len(cand.BusinessVLAN.Mappings) == 0 {
+		add("business_vlan", CheckWarn, "business_vlan_unconfigured", nil)
+	}
+	for name, m := range map[string]Module{"remote_ob": cand.RemoteOB, "business_vlan": cand.BusinessVLAN} {
+		for _, mp := range m.Mappings {
+			if mp.Name == "" || mp.Interface == "" {
+				fail(name+".mappings", "mapping_incomplete", nil)
+				break
+			}
+			if _, err := netip.ParseAddr(mp.Target); err != nil {
+				fail(name+".mappings", "mapping_target_invalid", nil)
+				break
+			}
+		}
+	}
+
+	// Monitoring: Ping targets, thresholds, groups, custom policy / DNS,
+	// players (seats, stages, teams) and topology bindings.
+	var pingTargets []string
+	if cand.Monitor != nil {
+		var wf ping.WorkspaceFile
+		if err := strictInto(cand.Monitor, &wf); err != nil {
+			fail("monitor", "monitor_invalid", err)
+		} else if c, err := ping.Validate(ws, wf); err != nil {
+			fail("monitor", "monitor_invalid", err)
+		} else {
+			add("monitor.ping", CheckPass, "", map[string]any{"targets": len(c.Targets)})
+			for _, t := range c.Targets {
+				pingTargets = append(pingTargets, t.Address)
+			}
+			if _, err := players.Parse(c.Players); err != nil {
+				fail("monitor.players", "players_invalid", err)
+			} else {
+				add("monitor.players", CheckPass, "", nil)
+			}
+			if _, err := topology.Parse(c.Topology); err != nil {
+				fail("monitor.topology", "topology_invalid", err)
+			} else {
+				add("monitor.topology", CheckPass, "", nil)
+			}
+		}
+	} else {
+		add("monitor", CheckNotApplicable, "section_not_managed", nil)
+	}
+
+	// Integrations and notifications.
+	for name, in := range map[string]Integration{"librenms": cand.Integrations.LibreNMS, "unpoller": cand.Integrations.Unpoller} {
+		if !in.Enabled {
+			continue
+		}
+		u, err := url.Parse(in.URL)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil {
+			fail("integrations."+name, "integration_url_invalid", nil)
+		}
+	}
+	if cand.Notifications.Feishu.Enabled {
+		add("notifications", CheckNotApplicable, "notification_runtime_in_v2_0_e", nil)
+	}
+
+	// Cross-Workspace conflicts against other active Workspaces.
+	conflicts := map[string]string{}
+	for _, o := range ev.Others {
+		if !o.Active || o.WorkspaceID == ws || o.Aggregate.Collection == nil {
+			continue
+		}
+		var wf collect.WorkspaceFile
+		if strictInto(o.Aggregate.Collection, &wf) != nil {
+			continue
+		}
+		for _, t := range wf.Targets {
+			conflicts[t.Address] = o.WorkspaceID
+		}
+	}
+	clash := false
+	for _, a := range collTargets {
+		if other, ok := conflicts[a]; ok {
+			add("cross_workspace.collection", CheckFail, "collection_target_in_other_workspace", map[string]any{"address": a, "workspace": other})
+			clash = true
+		}
+	}
+	if !clash && cand.Collection != nil {
+		add("cross_workspace.collection", CheckPass, "", nil)
+	}
+
+	// Stable identity of bound devices: a WAN line bound to an address
+	// that is not an active management address of a known device stays
+	// unbound (Unknown) at runtime.
+	for _, t := range lineTargets {
+		if _, ok := ev.DeviceAddresses[t]; !ok {
+			add("identity.bindings", CheckWarn, "binding_device_unknown", map[string]any{"address": t})
+		}
+	}
+
+	add("prometheus_rules", CheckNotApplicable, "no_generated_rules", nil)
+
+	for _, c := range r.Checks {
+		switch c.Status {
+		case CheckFail:
+			r.Errors++
+		case CheckWarn:
+			r.Warnings++
+		}
+	}
+	r.OK = r.Errors == 0
+	r.Diff, _ = Compute(base, cand)
+	r.Impact = impactOf(base, cand, r.Diff, pingTargets)
+	return r
+}
+
+func strictInto(raw json.RawMessage, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if dec.More() {
+		return fmt.Errorf("trailing data")
+	}
+	return nil
+}
+
+func checkStageGroups(groups [][]int) error {
+	if len(groups) > 64 {
+		return fmt.Errorf("at most 64 stage groups")
+	}
+	seen := map[int]bool{}
+	for _, g := range groups {
+		if len(g) > 64 {
+			return fmt.Errorf("at most 64 teams per group")
+		}
+		for _, t := range g {
+			if t < 1 || t > 256 || seen[t] {
+				return fmt.Errorf("team numbers must be unique and 1-256")
+			}
+			seen[t] = true
+		}
+	}
+	return nil
+}
+
+// sanitize bounds a validator message; validators never include secrets
+// (collection errors name no community), but the text is diagnostic only.
+func sanitize(s string) string {
+	if len(s) > 240 {
+		s = s[:240]
+	}
+	return s
+}
+
+// ModuleOf maps a section to the runtime modules an apply must reload.
+var ModuleOf = map[string][]string{
+	"collection":    {"collection"},
+	"infra":         {"infra"},
+	"monitor":       {"ping", "players", "topology"},
+	"basics":        {"projection"},
+	"bigscreen":     {"projection"},
+	"remote_ob":     {"projection"},
+	"business_vlan": {"projection"},
+	"integrations":  {},
+	"notifications": {},
+}
+
+func impactOf(base, cand Aggregate, d Diff, _ []string) Impact {
+	im := Impact{Modules: []string{}, Reasons: []string{}, Risk: "low"}
+	mods := map[string]bool{}
+	for _, s := range d.Sections {
+		for _, m := range ModuleOf[s] {
+			mods[m] = true
+		}
+	}
+	for m := range mods {
+		im.Modules = append(im.Modules, m)
+	}
+	sort.Strings(im.Modules)
+	for _, c := range d.Changes {
+		if c.Op == "removed" && (c.Section == "collection" || c.Section == "monitor" || c.Section == "infra") {
+			im.Risk = "high"
+			im.Reasons = appendOnce(im.Reasons, "monitoring_removed")
+		}
+		if c.Secret {
+			im.Reasons = appendOnce(im.Reasons, "secret_changed")
+		}
+	}
+	if (base.Collection != nil) != (cand.Collection != nil) || (base.Monitor != nil) != (cand.Monitor != nil) || (base.Infra != nil) != (cand.Infra != nil) {
+		im.Risk = "high"
+		im.Reasons = appendOnce(im.Reasons, "section_management_changed")
+	}
+	if im.Risk == "low" {
+		for _, m := range im.Modules {
+			if m != "projection" {
+				im.Risk = "medium"
+				im.Reasons = appendOnce(im.Reasons, "runtime_reload")
+				break
+			}
+		}
+	}
+	return im
+}
+
+func appendOnce(list []string, s string) []string {
+	for _, x := range list {
+		if x == s {
+			return list
+		}
+	}
+	return append(list, s)
+}

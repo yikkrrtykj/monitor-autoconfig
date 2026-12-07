@@ -29,6 +29,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/topology"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/wsconfig"
 )
 
 // App is a running instance.
@@ -59,7 +60,13 @@ type App struct {
 	Topology    *topology.Runtime
 	TopologyLog *topology.Recorder
 	// Live composes the unified snapshot and feeds SSE (B3-7/8).
-	Live            *live.Composer
+	Live *live.Composer
+	// ConfigSvc and Exec are the configuration transactions (V2.0-C
+	// C2-C4); Loaded tracks the revision each runtime module loaded.
+	ConfigSvc       *wsconfig.Service
+	Exec            *wsconfig.Executor
+	Loaded          wsconfig.Tracker
+	last            lastApplied
 	invCache        versionCache
 	infraCache      versionCache
 	health          healthState
@@ -187,6 +194,8 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 		a.Topology.ARP = a.Collection
 		a.Topology.FDB = a.Collection
 	}
+	a.newConfig()
+	a.Exec.Drivers = a.configDrivers()
 	var playersView httpapi.PlayersView
 	if a.Players != nil {
 		playersView = a.Players
@@ -212,7 +221,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 		Store: store, Auth: authService, Workspaces: a.Workspaces, Inventory: a.Inventory, Snapshots: a.Snapshots, Metrics: a.Metrics,
 		Logger: logger, AllowedOrigins: cfg.AllowedOrigins, AllowedHosts: cfg.AllowedHosts, SecureCookies: cfg.SecureCookies,
 		Ready: a.ready, Collection: collection, Infra: infraView, Ping: pingView, Custom: a.Custom, History: a.History,
-		Players: playersView, Topology: topoView, TopologyLog: topoLog,
+		Players: playersView, Topology: topoView, TopologyLog: topoLog, Config: a.ConfigSvc,
 		Live: a.Live, SSE: httpapi.SSEOptions{
 			MaxConnections: cfg.SSEMaxConnections, MaxPerPrincipal: cfg.SSEMaxPerPrincipal,
 			MaxPerWorkspace: cfg.SSEMaxPerWorkspace, MaxEventBytes: cfg.SSEMaxEventBytes,
@@ -268,7 +277,13 @@ func (a *App) Serve(ctx context.Context, ready func(addr string)) error {
 	background, stopBackground := context.WithCancel(ctx)
 	a.Workspaces.OnLifecycle(func(_ context.Context, lc workspace.Lifecycle) { a.withdrawLifecycle(background, lc) })
 	var workers sync.WaitGroup
-	workers.Add(3)
+	workers.Add(4)
+	go func() {
+		defer workers.Done()
+		// C4: configuration operations resume by Operation ID after a
+		// restart; the runtimes load their plans first.
+		a.Exec.Run(background, time.Second)
+	}()
 	if a.Collection != nil {
 		workers.Add(1)
 		go func() {

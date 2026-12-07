@@ -27,24 +27,13 @@ func TestConditionalRevisionAndDefaults(t *testing.T) {
 	if settings.RemoteOB.Enabled || settings.RemoteOB.Status() != "disabled" {
 		t.Fatal("new workspace must default Remote OB off")
 	}
-	settings.RemoteOB.Enabled = true
-	next, err := svc.UpdateSettings(ctx, "event-1", rev, settings, "test", "a", testutil.Clock(1))
-	if err != nil || next != 2 {
-		t.Fatalf("update: %d %v", next, err)
+	if _, err := svc.Get(ctx, "event-1"); err != nil {
+		t.Fatal(err)
 	}
-	// A stale writer loses and changes nothing.
-	stale := settings
-	stale.EventName = "stale"
-	if _, err := svc.UpdateSettings(ctx, "event-1", rev, stale, "test", "b", testutil.Clock(2)); !apperr.Is(err, apperr.CodeConflict) {
-		t.Fatalf("stale revision accepted: %v", err)
-	}
-	current, currentRev, _ := svc.Settings(ctx, "event-1")
-	if currentRev != 2 || current.EventName == "stale" || current.RemoteOB.Status() != "unconfigured" {
-		t.Fatalf("active config after conflict: rev=%d %+v", currentRev, current)
-	}
-	var revisions int
-	s.Reader().QueryRow(`SELECT count(*) FROM workspace_config WHERE workspace_id='event-1'`).Scan(&revisions)
-	if revisions != 2 {
-		t.Fatalf("config history rows: %d", revisions)
+	_ = rev
+	// Schema 2 bodies (V2.0-C aggregate) project the same settings.
+	got, err := workspace.DecodeSettings(2, []byte(`{"schema_version":2,"basics":{"event_name":"E"},"bigscreen":{"layout":"tournament-64-233","stage_groups":[[1]],"language":"en-US"},"remote_ob":{"enabled":true,"mappings":[],"source":"operator"},"business_vlan":{"enabled":false,"mappings":[],"source":"v2-default"}}`))
+	if err != nil || got.EventName != "E" || got.StageLayout != "tournament-64-233" || got.RemoteOB.Status() != "unconfigured" || len(got.StageGroups) != 1 {
+		t.Fatalf("schema 2 projection: %+v %v", got, err)
 	}
 }

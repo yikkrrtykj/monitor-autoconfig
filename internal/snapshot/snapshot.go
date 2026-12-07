@@ -12,7 +12,6 @@ package snapshot
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"sort"
 	"time"
@@ -169,16 +168,17 @@ func (b *Builder) compute(ctx context.Context, wsID string, now time.Time) (Body
 			return err
 		}
 		var raw, name string
-		err = tx.QueryRowContext(ctx, `SELECT c.body, w.name FROM workspace_config c JOIN workspaces w
-			ON w.id=c.workspace_id AND w.config_revision=c.revision WHERE w.id=?`, wsID).Scan(&raw, &name)
+		var schema int
+		err = tx.QueryRowContext(ctx, `SELECT c.body, c.schema_version, w.name FROM workspace_config c JOIN workspaces w
+			ON w.id=c.workspace_id AND w.config_revision=c.revision WHERE w.id=?`, wsID).Scan(&raw, &schema, &name)
 		if errors.Is(err, sql.ErrNoRows) {
 			return apperr.New(apperr.CodeNotFound, "workspace not found")
 		}
 		if err != nil {
 			return err
 		}
-		var settings workspace.Settings
-		if err := json.Unmarshal([]byte(raw), &settings); err != nil {
+		settings, err := workspace.DecodeSettings(schema, []byte(raw))
+		if err != nil {
 			return apperr.Wrap(apperr.CodeIntegrity, "stored workspace configuration is invalid", err)
 		}
 		body = Body{Schema: Schema, WorkspaceID: wsID, WorkspaceName: name, StageLayout: settings.StageLayout, StageGroups: settings.StageGroups,

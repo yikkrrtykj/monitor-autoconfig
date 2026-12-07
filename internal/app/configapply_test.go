@@ -1,0 +1,152 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/auth"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/config"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/logging"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/wsconfig"
+)
+
+// TestC4ManagedSectionDrivesRealRuntimes applies a monitor section through
+// the configuration transaction into the real Ping, players and topology
+// runtimes of a serving app (a fake Prometheus answers with empty vectors):
+// the operation reaches Applied only after each module loaded exactly that
+// revision and published a view computed after the load (a module the
+// revision leaves off has nothing to publish); the runtime file
+// stays authoritative for the Workspaces it names; the runtime applied
+// revision is recorded per module.
+func TestC4ManagedSectionDrivesRealRuntimes(t *testing.T) {
+	prom := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+	}))
+	defer prom.Close()
+	dir := t.TempDir()
+	monitorFile := filepath.Join(dir, "monitor.json")
+	if err := os.WriteFile(monitorFile, []byte(`{"workspaces":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join(dir, "data")
+	cfg.Listen = "127.0.0.1:0"
+	cfg.ShutdownTimeout = config.Duration(5 * time.Second)
+	cfg.PrometheusURL = prom.URL
+	cfg.MonitorEnabled = true
+	cfg.MonitorFile = monitorFile
+	cfg.MonitorRefreshInterval = config.Duration(time.Second)
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	a, err := Open(context.Background(), cfg, logging.New(io.Discard, slog.LevelWarn), ModeServe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	fixture, err := os.ReadFile(filepath.Join("..", "..", "fixtures", "v2", "demo", "workspace.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.LoadFixture(context.Background(), fixture, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	ready := make(chan string, 1)
+	go func() { done <- a.Serve(ctx, func(s string) { ready <- s }) }()
+	<-ready
+	defer func() {
+		cancel()
+		<-done
+	}()
+	if _, ok := a.Ping.Config("demo"); ok {
+		t.Fatal("demo runs Ping without any configuration")
+	}
+
+	adm, err := a.Auth.CreateUser(context.Background(), "test", "admin", "correct horse battery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Auth.Grant(context.Background(), "test", adm, auth.RoleAdmin, ""); err != nil {
+		t.Fatal(err)
+	}
+	g := a.Auth.TrustedGuard(adm, auth.ActionConfigWrite).WithStates(workspace.StateActive, workspace.StateDisabled)
+	act, rev, err := a.ConfigSvc.Active(context.Background(), "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	act.Monitor = json.RawMessage(`{"targets":[{"job":"infra-core-ping","address":"192.0.2.10","name":"core"}],"custom":{}}`)
+	body, _ := json.Marshal(act)
+	d, err := a.ConfigSvc.SaveDraft(context.Background(), g, "demo", wsconfig.SaveDraftRequest{Body: body})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf, err := a.ConfigSvc.RunPreflight(context.Background(), g, "demo", d.ID)
+	if err != nil || !pf.OK {
+		t.Fatalf("preflight: %+v %v", pf.Checks, err)
+	}
+	op, _, err := a.ConfigSvc.Apply(context.Background(), g, "demo", wsconfig.ApplyRequest{DraftID: d.ID, PreflightID: pf.ID, ExpectedRevision: rev.Revision, RequestKey: "c4-real-runtime-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		cur, err := a.ConfigSvc.GetOperation(context.Background(), "demo", op.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cur.State == wsconfig.OpApplied {
+			// Ping published a view computed after the load; the revision
+			// configures no players or topology, so they load (off) and
+			// have nothing to publish.
+			if st := cur.Steps["ping"]; st.RuntimeLoaded != wsconfig.StepDone || st.Published != wsconfig.StepDone || st.Sampled != wsconfig.StepDone || !st.Verified {
+				t.Fatalf("ping step: %+v", st)
+			}
+			for _, m := range []string{"players", "topology"} {
+				if st := cur.Steps[m]; st.RuntimeLoaded != wsconfig.StepDone || st.Published != wsconfig.StepNotApplicable || !st.Verified {
+					t.Fatalf("%s step: %+v", m, st)
+				}
+			}
+			break
+		}
+		if cur.State != wsconfig.OpPending && cur.State != wsconfig.OpApplying || time.Now().After(deadline) {
+			t.Fatalf("operation did not apply: %+v", cur)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	pc, ok := a.Ping.Config("demo")
+	if !ok || len(pc.Targets) != 1 || pc.Targets[0].Address != "192.0.2.10" {
+		t.Fatalf("ping runtime config: %+v %v", pc, ok)
+	}
+	rr, err := a.ConfigSvc.RuntimeRevisions(context.Background(), "demo")
+	if err != nil || len(rr) != 3 || rr[0].AppliedRevision != op.ToRevision {
+		t.Fatalf("runtime revisions: %+v %v", rr, err)
+	}
+
+	// A managed section the runtime rejects keeps the previous entry and
+	// reports the failure for that revision (never a partial plan).
+	bad := map[string]wsconfig.Managed{"demo": {Revision: op.ToRevision + 1, Monitor: json.RawMessage(`{"targets":[{"job":"infra-core-ping","address":"bad"}],"custom":{}}`)}}
+	cfgs, revs, errs := a.composeMonitor(nil, bad)
+	if len(cfgs) != 1 || cfgs[0].Targets[0].Address != "192.0.2.10" || errs["demo"] != "monitor_rejected" || revs["demo"] != op.ToRevision+1 {
+		t.Fatalf("rejected section: %+v %v %v", cfgs, revs, errs)
+	}
+	// The runtime file stays authoritative for the Workspaces it names when
+	// no section is managed.
+	file := []ping.Config{{WorkspaceID: "other", Targets: []ping.TargetFile{{Job: "infra-core-ping", Address: "192.0.2.20"}}}}
+	cfgs, _, _ = a.composeMonitor(file, map[string]wsconfig.Managed{"other": {Revision: 1}})
+	if len(cfgs) != 1 || cfgs[0].WorkspaceID != "other" {
+		t.Fatalf("file entry lost: %+v", cfgs)
+	}
+}

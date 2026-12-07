@@ -176,44 +176,53 @@ func (s *Service) ListAll(ctx context.Context, ids map[string]bool, deleted bool
 // Settings returns the active configuration and its revision.
 func (s *Service) Settings(ctx context.Context, id string) (Settings, int, error) {
 	var body string
-	var revision int
-	err := s.store.Reader().QueryRowContext(ctx, `SELECT c.body, c.revision FROM workspace_config c JOIN workspaces w
-		ON w.id=c.workspace_id AND w.config_revision=c.revision WHERE w.id=?`, id).Scan(&body, &revision)
+	var revision, schema int
+	err := s.store.Reader().QueryRowContext(ctx, `SELECT c.body, c.revision, c.schema_version FROM workspace_config c JOIN workspaces w
+		ON w.id=c.workspace_id AND w.config_revision=c.revision WHERE w.id=?`, id).Scan(&body, &revision, &schema)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Settings{}, 0, apperr.New(apperr.CodeNotFound, "workspace not found")
 	}
 	if err != nil {
 		return Settings{}, 0, err
 	}
-	var settings Settings
-	if err := json.Unmarshal([]byte(body), &settings); err != nil {
+	settings, err := DecodeSettings(schema, []byte(body))
+	if err != nil {
 		return Settings{}, 0, apperr.Wrap(apperr.CodeIntegrity, "stored workspace configuration is invalid", err)
 	}
 	return settings, revision, nil
 }
 
-// UpdateSettings stores a new revision only if expectedRevision is current.
-// The candidate, the revision bump and the check happen in one transaction.
-func (s *Service) UpdateSettings(ctx context.Context, id string, expectedRevision int, settings Settings, source, actor string, now time.Time) (int, error) {
-	body, err := json.Marshal(settings)
-	if err != nil {
-		return 0, err
+// projectionV2 is the part of a schema 2 aggregate body (package wsconfig)
+// that the Workspace view and the big-screen projection read.
+type projectionV2 struct {
+	Basics struct {
+		EventName string `json:"event_name"`
+	} `json:"basics"`
+	Bigscreen struct {
+		Layout      string  `json:"layout"`
+		StageGroups [][]int `json:"stage_groups"`
+	} `json:"bigscreen"`
+	RemoteOB     Module `json:"remote_ob"`
+	BusinessVLAN Module `json:"business_vlan"`
+}
+
+// DecodeSettings reads the descriptive settings of a stored configuration
+// body of any supported schema (1: V2.0-A Settings; 2: the V2.0-C
+// aggregate). Every configuration write goes through the V2.0-C
+// transaction (package wsconfig); this package only reads.
+func DecodeSettings(schema int, body []byte) (Settings, error) {
+	switch schema {
+	case 1:
+		var s Settings
+		err := json.Unmarshal(body, &s)
+		return s, err
+	case 2:
+		var p projectionV2
+		if err := json.Unmarshal(body, &p); err != nil {
+			return Settings{}, err
+		}
+		return Settings{EventName: p.Basics.EventName, StageLayout: p.Bigscreen.Layout, StageGroups: p.Bigscreen.StageGroups,
+			RemoteOB: p.RemoteOB, BusinessVLAN: p.BusinessVLAN}, nil
 	}
-	next := expectedRevision + 1
-	err = s.store.Write(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE workspaces SET config_revision=? WHERE id=? AND config_revision=?`, next, id, expectedRevision)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n != 1 {
-			return apperr.New(apperr.CodeConflict, "workspace configuration revision changed")
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO workspace_config (workspace_id, revision, schema_version, body, source, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			id, next, ConfigSchemaVersion, string(body), source, actor, ts(now)); err != nil {
-			return err
-		}
-		_, err = storage.BumpState(ctx, tx, id, now)
-		return err
-	})
-	return next, err
+	return Settings{}, errors.New("unsupported configuration schema")
 }

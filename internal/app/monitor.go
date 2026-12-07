@@ -14,22 +14,36 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/topology"
 )
 
-// applyMonitorFile re-reads the monitor file and applies it for the active
-// Workspaces it names. A file that does not parse keeps the current plan.
+// applyMonitorFile re-reads the monitor file and applies it, composed with
+// the managed (database) sections, for the active Workspaces. A file that
+// does not parse keeps its last parsed plan; managed sections still apply.
 func (a *App) applyMonitorFile(ctx context.Context) {
 	a.applyMu.Lock()
 	defer a.applyMu.Unlock()
-	f, err := os.Open(a.Config.MonitorFile)
-	if err != nil {
+	file := a.last.monitorFile
+	if f, err := os.Open(a.Config.MonitorFile); err != nil {
 		a.Logger.Warn("monitor file unreadable; keeping the current plan")
-		return
+	} else {
+		parsed, err := ping.ParseFile(f)
+		_ = f.Close()
+		if err != nil {
+			a.Logger.Warn("monitor file rejected; keeping the current plan", "error", err.Error())
+		} else {
+			file = parsed
+			if file == nil {
+				file = []ping.Config{}
+			}
+		}
 	}
-	cfgs, err := ping.ParseFile(f)
-	_ = f.Close()
-	if err != nil {
-		a.Logger.Warn("monitor file rejected; keeping the current plan", "error", err.Error())
-		return
-	}
+	a.last.monitorFile = file
+	cfgs, revs, errs := a.composeMonitor(file, a.managedConfigs(ctx))
+	now := time.Now()
+	configured := map[string]map[string]bool{"ping": {}, "players": {}, "topology": {}}
+	defer func() {
+		for m, c := range configured {
+			a.track(m, revs, c, errs, now)
+		}
+	}()
 	active := collect.StoreChecker(a.Store.Reader())
 	var keep []ping.Config
 	pcfgs := map[string]players.Config{}
@@ -39,16 +53,25 @@ func (a *App) applyMonitorFile(ctx context.Context) {
 			pc, err := players.Parse(c.Players)
 			if err != nil {
 				a.Logger.Warn("monitor file rejected; keeping the current plan", "error", err.Error())
+				for ws := range revs {
+					errs[ws] = "monitor_plan_rejected"
+				}
 				return
 			}
 			tc, err := topology.Parse(c.Topology)
 			if err != nil {
 				a.Logger.Warn("monitor file rejected; keeping the current plan", "error", err.Error())
+				for ws := range revs {
+					errs[ws] = "monitor_plan_rejected"
+				}
 				return
 			}
 			keep = append(keep, c)
 			pcfgs[c.WorkspaceID] = pc
 			tcfgs[c.WorkspaceID] = tc
+			configured["ping"][c.WorkspaceID] = true
+			configured["players"][c.WorkspaceID] = pc.Enabled
+			configured["topology"][c.WorkspaceID] = tc.Enabled
 		}
 	}
 	// Players first: the next Ping refresh probes the new player targets.
@@ -60,6 +83,10 @@ func (a *App) applyMonitorFile(ctx context.Context) {
 		a.Logger.Warn("ping target windows not persisted", "error", err.Error())
 	}
 	a.Topology.Apply(tcfgs)
+	a.last.monitor = map[string]ping.Config{}
+	for _, c := range keep {
+		a.last.monitor[c.WorkspaceID] = c
+	}
 	ids := make([]string, 0, len(keep))
 	activeSet := make(map[string]bool, len(keep))
 	for _, c := range keep {

@@ -35,7 +35,8 @@ func now() string { return timefmt.Format(time.Now()) }
 func (s *Server) routeTable() []Route {
 	out := append(s.baseRoutes(), pingRoutes(s)...)
 	out = append(out, b3Routes(s)...)
-	return append(out, lifecycleRoutes(s)...)
+	out = append(out, lifecycleRoutes(s)...)
+	return append(out, configRoutes(s)...)
 }
 
 func (s *Server) baseRoutes() []Route {
