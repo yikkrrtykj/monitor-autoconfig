@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Clock, History, Radio } from "lucide-react";
 import { cn } from "@/lib/utils";
-import type { State } from "./fixtures";
+import type { State } from "@/live/state";
 import { WINDOWS, useTime } from "./time";
 
 export const stateText: Record<State, string> = {
@@ -60,15 +60,6 @@ export function Metric({ label, value, sub, state, testId }: { label: ReactNode;
       <div className={cn("text-base font-semibold tabular-nums leading-tight", state ? stateText[state] : "text-slate-100")}>{value}</div>
       {sub ? <div className="truncate text-[11px] text-slate-500">{sub}</div> : null}
     </div>
-  );
-}
-
-export function SampleBadge() {
-  const { t } = useTranslation();
-  return (
-    <span className="inline-flex shrink-0 items-center rounded border border-amber-400/50 px-1.5 py-0.5 text-[11px] font-medium text-amber-300" data-testid="sample-badge">
-      {t("proto.common.sample")}
-    </span>
   );
 }
 

@@ -43,7 +43,7 @@ export function Chart({
   failed,
   testId,
   compact,
-  yMax,
+  yFloor,
 }: {
   t: number[];
   series: ChartSeries[];
@@ -52,7 +52,9 @@ export function Chart({
   failed?: boolean;
   testId?: string;
   compact?: boolean;
-  yMax?: number;
+  // yFloor: the least top of the value axis (so a quiet line does not
+  // look alarming); never a cap — larger values always scale the axis.
+  yFloor?: number;
 }) {
   const { t: tr, i18n } = useTranslation();
   const time = useTime();
@@ -60,7 +62,7 @@ export function Chart({
   const plot = useRef<uPlot | null>(null);
   const zoomRef = useRef(time.setRange);
   zoomRef.current = time.setRange;
-  const shape = `${series.map((s) => `${s.label}|${s.bars ? 1 : 0}`).join(",")}|${unit}|${compact ? 1 : 0}|${height}|${i18n.language}|${yMax ?? ""}`;
+  const shape = `${series.map((s) => `${s.label}|${s.bars ? 1 : 0}`).join(",")}|${unit}|${compact ? 1 : 0}|${height}|${i18n.language}|${yFloor ?? ""}`;
 
   useEffect(() => {
     const el = box.current;
@@ -78,7 +80,7 @@ export function Chart({
       select: { show: !compact && !time.locked, left: 0, top: 0, width: 0, height: 0 },
       scales: {
         x: { time: true },
-        y: { range: (_u, min, max) => [Math.min(0, min ?? 0), yMax ?? Math.max(max ?? 1, unit === "ms" ? 10 : 1) * 1.1] },
+        y: { range: (_u, min, max) => [Math.min(0, min ?? 0), Math.max(max ?? 1, yFloor ?? (unit === "ms" ? 10 : 1)) * 1.1] },
         loss: { range: [0, 1] },
       },
       axes: [

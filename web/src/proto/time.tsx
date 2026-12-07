@@ -1,5 +1,4 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import { FIXTURE_EPOCH } from "./fixtures";
 
 // Global time context (UI-DESIGN-SYSTEM 6): LIVE with a trailing window,
 // or HISTORY over a fixed range (preset, custom, or box zoom). Live health
@@ -23,16 +22,16 @@ interface Ctx {
 
 const TimeCtx = createContext<Ctx | null>(null);
 
-// The replay clock: the fixture epoch advanced by the time since load, in
-// 2 s ticks (the cadence of the snapshot stream). Values change in place;
-// the layout never depends on the tick.
-function useReplayClock(): number {
-  const [start] = useState(() => Date.now());
-  const [now, setNow] = useState(FIXTURE_EPOCH);
+// The wall clock in whole 2 s ticks (the cadence of the snapshot stream):
+// LIVE windows end at the real "now". Values change in place; the layout
+// never depends on the tick.
+function useClock(): number {
+  const tick = () => Math.floor(Date.now() / 2000) * 2;
+  const [now, setNow] = useState(tick);
   useEffect(() => {
-    const id = window.setInterval(() => setNow(FIXTURE_EPOCH + Math.floor((Date.now() - start) / 2000) * 2), 2000);
+    const id = window.setInterval(() => setNow(tick()), 2000);
     return () => window.clearInterval(id);
-  }, [start]);
+  }, []);
   return now;
 }
 
@@ -50,7 +49,7 @@ export function formatRange(r: Range): string {
 }
 
 export function TimeProvider({ children, locked = false, initial }: { children: ReactNode; locked?: boolean; initial?: Range | null }) {
-  const now = useReplayClock();
+  const now = useClock();
   const [range, setRangeState] = useState<Range>(initial ?? { mode: "live", window: 900 });
   const effective: Range = locked ? { mode: "live", window: range.mode === "live" ? range.window : 900 } : range;
   const value = useMemo<Ctx>(() => {

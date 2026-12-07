@@ -2,17 +2,23 @@ import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { Check } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { seats, teamName, type Readiness, type Seat } from "../fixtures";
-import { useFixture } from "../data";
-import { layoutById, rowsFor } from "./Bigscreen";
+import { findLayout, rowsFor, teamName } from "@/live/layouts";
+import { domainView, useLive, useNow } from "@/live/live";
+import { seatReadiness, type PlayersView, type Readiness, type SeatReadiness } from "@/live/readiness";
+import { statusOf, useStage } from "@/live/tournament";
+import { DataState } from "./Bigscreen";
 
 // Pre-match check for the referees: is every seat connected to the LAN?
 // One answer per seat along the discovery chain (port description "team
 // X-Y" → link up → address from ARP + MAC table → Ping). No event history:
 // players unplug all the time during a match; this is the before-the-start
-// confirmation.
+// confirmation. V2.0-D: on the published players view (live/readiness.ts
+// has the mapping and what is not verifiable); the stage is the applied
+// event stage (D-R01).
 
-const ORDER: Readiness[] = ["no_port", "link_down", "no_address", "no_ping"];
+type Seat = SeatReadiness;
+
+const ORDER: Readiness[] = ["no_port", "link_down", "no_address", "no_ping", "conflict", "unknown"];
 
 const tone: Record<Readiness, string> = {
   ready: "border-state-normal/50 text-state-normal",
@@ -20,24 +26,53 @@ const tone: Record<Readiness, string> = {
   no_address: "border-state-degraded/70 bg-state-degraded/10 text-state-degraded",
   link_down: "border-state-critical/70 bg-state-critical/10 text-state-critical",
   no_port: "border-slate-500/60 bg-slate-500/10 text-slate-300",
+  conflict: "border-state-critical/70 bg-state-critical/10 text-state-critical",
+  unknown: "border-state-unknown/60 bg-slate-500/10 text-slate-400",
 };
 
-export function ReadinessBoard({ layoutId, groups }: { layoutId: string | null; groups?: number[][] | null }) {
+export function ReadinessBoard({ ws }: { ws?: string }) {
   const { t } = useTranslation();
-  const f = useFixture();
-  const layout = layoutById(layoutId);
-  const rows = rowsFor(layout, groups);
-  const all = useMemo(() => seats(f, layout), [f, layout]);
+  const now = useNow();
+  const stage = useStage(ws);
+  const live = useLive(ws);
+  const players = domainView<PlayersView>(live, "players", now);
+  const layout = findLayout(stage.data?.stage_layout);
+  const rows = layout ? rowsFor(layout, stage.data?.stage_groups) : [];
+  const discovery = players.body?.discovery ?? "";
+  const all = useMemo(() => {
+    if (!layout) return [] as Seat[];
+    const bySeat = new Map<string, PlayersView["teams"][number]["seats"][number]>();
+    for (const tm of players.body?.teams ?? []) for (const x of tm.seats) bySeat.set(`${tm.team}-${x.seat}`, x);
+    const stale = players.status !== "valid";
+    const out: Seat[] = [];
+    for (const team of layout.groups.flat())
+      for (let seat = 1; seat <= layout.teamSize; seat++) {
+        const r = seatReadiness(team, seat, bySeat.get(`${team}-${seat}`), discovery);
+        // An expired view never confirms a seat as connected.
+        out.push(stale && r.readiness === "ready" ? { ...r, readiness: "unknown" } : r);
+      }
+    return out;
+  }, [layout, players.body, players.status, discovery]);
   const byTeam = useMemo(() => {
     const m = new Map<number, Seat[]>();
     for (const s of all) m.set(s.team, [...(m.get(s.team) ?? []), s]);
     return m;
   }, [all]);
+  const stageStatus = statusOf(stage);
+  if (stageStatus !== "valid") return <DataState status={stageStatus} testId="precheck-state" />;
+  if (!layout) return <DataState status="unconfigured" testId="precheck-state" />;
+  if (players.status === "loading" || players.status === "denied" || players.status === "error") return <DataState status={players.status} testId="precheck-state" />;
+  if (players.status === "unavailable")
+    return (
+      <DataState status="unavailable" testId="precheck-state">
+        <span className="text-xs">{t("proto.precheck.noPlayers")}</span>
+      </DataState>
+    );
   const ready = all.filter((s) => s.readiness === "ready").length;
   const problems = ORDER.flatMap((r) => all.filter((s) => s.readiness === r));
   const allReady = problems.length === 0;
   return (
-    <div className="flex h-full min-h-0 flex-col gap-2 overflow-auto p-2" data-testid="precheck" data-ready={ready} data-total={all.length}>
+    <div className="flex h-full min-h-0 flex-col gap-2 overflow-auto p-2" data-testid="precheck" data-ready={ready} data-total={all.length} data-status={players.status} data-discovery={discovery}>
       <header className={cn("flex flex-wrap items-center gap-x-6 gap-y-1 rounded-md border px-3 py-2", allReady ? "border-state-normal/60 bg-state-normal/10" : "border-state-critical/60 bg-state-critical/10")}>
         <span className="text-[clamp(18px,1.6vw,40px)] font-semibold tabular-nums text-slate-100" data-testid="precheck-summary">
           {t("proto.precheck.connected", { n: ready, total: all.length })}
@@ -48,12 +83,15 @@ export function ReadinessBoard({ layoutId, groups }: { layoutId: string | null; 
         <span className="flex flex-wrap gap-3 text-[clamp(11px,0.8vw,18px)] text-slate-400">
           {ORDER.map((r) => (
             <span key={r} data-testid={`precheck-count-${r}`}>
-              {t(`proto.precheck.reason.${r}`)} {all.filter((s) => s.readiness === r).length}
+              {t(`proto.precheck.reason.${r}`)} {r === "link_down" && discovery.startsWith("arp_fdb") ? `${all.filter((s) => s.readiness === r).length}*` : all.filter((s) => s.readiness === r).length}
             </span>
           ))}
         </span>
       </header>
       <p className="text-xs text-slate-400">{t("proto.precheck.hint")}</p>
+      <p className="text-xs text-slate-500" data-testid="precheck-unverified">
+        {discovery.startsWith("arp_fdb") ? t("proto.precheck.linkUnverified") : t("proto.precheck.staticDiscovery")}
+      </p>
       <div className="grid gap-1.5">
         {rows.map((row, ri) => (
           <div key={ri} className="grid gap-1.5" style={{ gridTemplateColumns: `repeat(auto-fit, minmax(${layout.teamSize > 4 ? 300 : 200}px, 1fr))` }} data-testid={`precheck-row-${ri}`}>
@@ -73,7 +111,7 @@ export function ReadinessBoard({ layoutId, groups }: { layoutId: string | null; 
                       <li
                         key={s.seat}
                         className={cn("flex min-w-0 flex-col items-center rounded border px-1 py-0.5 text-center", tone[s.readiness])}
-                        title={`${s.player} · ${s.switchName} ${s.port} "${s.description}"`}
+                        title={`${teamName(s.team)} · ${s.seat}${s.port ? ` · ${s.port} "${s.description}"` : ""}${s.address ? ` · ${s.address}` : ""}`}
                         data-testid={`precheck-seat-${team}-${s.seat}`}
                         data-readiness={s.readiness}
                       >
@@ -111,8 +149,8 @@ export function ReadinessBoard({ layoutId, groups }: { layoutId: string | null; 
                       {teamName(s.team)} · {s.seat}
                     </td>
                     <td className="py-0.5 pr-3 whitespace-nowrap">{t(`proto.precheck.reason.${s.readiness}`)}</td>
-                    <td className="py-0.5 pr-3 whitespace-nowrap">{s.readiness === "no_port" ? "—" : `${s.switchName} ${s.port} "${s.description}"`}</td>
-                    <td className="py-0.5 pr-3 whitespace-nowrap">{s.readiness === "no_ping" ? s.address : "—"}</td>
+                    <td className="py-0.5 pr-3 whitespace-nowrap">{s.port ? `${s.port} "${s.description}"` : "—"}</td>
+                    <td className="py-0.5 pr-3 whitespace-nowrap">{s.address ?? "—"}</td>
                     <td className="py-0.5">{t(`proto.precheck.action.${s.readiness}` as "proto.precheck.action.link_down")}</td>
                   </tr>
                 ))}

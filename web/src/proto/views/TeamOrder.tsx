@@ -5,7 +5,7 @@ import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { ErrorText } from "@/components/ErrorText";
 import { cn } from "@/lib/utils";
-import { LAYOUTS, teamName } from "../fixtures";
+import { LAYOUTS, teamName } from "@/live/layouts";
 import { TimeProvider } from "../time";
 import { TournamentScreen, layoutById, rowsFor } from "./Bigscreen";
 
@@ -165,7 +165,7 @@ export function StageSetup({ ws, onDirty }: { ws: string; onDirty?: (dirty: bool
             referees' screen shows (stacked on a phone). */}
         <div className="min-h-0 sm:aspect-[16/9] sm:overflow-hidden">
           <TimeProvider locked>
-            <TournamentScreen layoutId={layout.id} groups={rows} kiosk />
+            <TournamentScreen preview={{ layoutId: layout.id, groups: rows }} />
           </TimeProvider>
         </div>
       </section>

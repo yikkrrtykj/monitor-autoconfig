@@ -12,14 +12,13 @@ import { ErrorText } from "@/components/ErrorText";
 import { LoginPage } from "@/pages/Login";
 import { KioskPage, kioskToken } from "@/pages/Kiosk";
 import { cn } from "@/lib/utils";
-import { FixtureProvider, isScenario } from "@/proto/data";
-import { SCENARIOS, type ScenarioId } from "@/proto/fixtures";
 import { TimeProvider, useHashRoute } from "@/proto/time";
-import { SampleBadge, TimePicker } from "@/proto/ui";
+import { TimePicker } from "@/proto/ui";
 import { InfraView } from "@/proto/views/Infra";
 import { PingView } from "@/proto/views/Ping";
-import { TournamentScreen, layoutById } from "@/proto/views/Bigscreen";
-import { useEventLayout } from "@/proto/views/TeamOrder";
+import { TournamentScreen } from "@/proto/views/Bigscreen";
+import { findLayout } from "@/live/layouts";
+import { useStage } from "@/live/tournament";
 import { ReadinessBoard } from "@/proto/views/Readiness";
 import { ControlView } from "@/proto/views/Control";
 import { HealthView } from "@/proto/views/Health";
@@ -58,11 +57,6 @@ export function App() {
   return <Shell />;
 }
 
-function scenarioOf(params: URLSearchParams): ScenarioId {
-  const s = params.get("scenario");
-  return isScenario(s) ? s : "normal";
-}
-
 // Fullscreen big screens (tournament, infra, Ping): no navigation, LIVE
 // only, their own language (the screen's, not the operator's).
 function Screen({ kind, params }: { kind: string; params: URLSearchParams }) {
@@ -72,18 +66,17 @@ function Screen({ kind, params }: { kind: string; params: URLSearchParams }) {
   return (
     <I18nextProvider i18n={inst}>
       <TimeProvider locked>
-        <FixtureProvider scenario={scenarioOf(params)} workspace={params.get("ws") ?? "demo"}>
-          <ScreenFrame kind={kind} layout={params.get("layout")} ws={params.get("ws") ?? undefined} />
-        </FixtureProvider>
+        <ScreenFrame kind={kind} ws={params.get("ws") ?? undefined} />
       </TimeProvider>
     </I18nextProvider>
   );
 }
 
-function ScreenFrame({ kind, layout, ws }: { kind: string; layout: string | null; ws?: string }) {
+function ScreenFrame({ kind, ws: wsParam }: { kind: string; ws?: string }) {
   const { t } = useTranslation();
-  // Without an explicit layout the screen follows the event layout.
-  const { configured, groups } = useEventLayout(layout ? undefined : ws);
+  // Without ?ws the screen shows the operator's first Workspace.
+  const list = useQuery({ queryKey: ["workspaces"], enabled: !wsParam, queryFn: ({ signal }) => api<Workspace[]>("GET", "/api/v2/workspaces", undefined, signal) });
+  const ws = wsParam ?? list.data?.[0]?.id;
   const [full, setFull] = useState(!!document.fullscreenElement);
   useEffect(() => {
     const on = () => setFull(!!document.fullscreenElement);
@@ -108,7 +101,7 @@ function ScreenFrame({ kind, layout, ws }: { kind: string; layout: string | null
   return (
     <div className={cn("flex h-screen flex-col overflow-hidden", kind !== "tournament" && "overflow-y-auto")} data-testid={`screen-${kind}`}>
       {kind !== "tournament" && actions ? <div className="flex justify-end px-2 pt-1">{actions}</div> : null}
-      {kind === "tournament" ? <TournamentScreen layoutId={layout ?? configured} groups={layout ? null : groups} actions={actions} /> : kind === "ping" ? <PingView screen /> : <InfraView screen />}
+      {kind === "tournament" ? <TournamentScreen ws={ws} actions={actions} /> : kind === "ping" ? <PingView ws={ws} screen /> : <InfraView ws={ws} screen />}
     </div>
   );
 }
@@ -141,7 +134,6 @@ function Shell() {
   const [ws, setWs] = useState<string>();
   // dirty: the configuration page holds unsaved draft text.
   const [dirty, setDirty] = useState(false);
-  const scenario = scenarioOf(route.params);
 
   // The stored Workspace is restored only once preferences have settled
   // (success or failure): choosing the first Workspace before the
@@ -177,13 +169,12 @@ function Shell() {
     fn();
   };
   const view: View = (VIEWS.find((v) => `/${v.id}` === route.path)?.id ?? "infra") as View;
-  // The fixture "restricted" state hides control; real permissions are
-  // enforced by the server per request (roles), never by hiding alone.
-  const nav = VIEWS.filter((v) => v.id !== "admin" || scenario !== "restricted");
+  // Permissions are enforced by the server per request (roles); a page the
+  // role may not read shows its denied state, the navigation hides nothing.
   const go = (v: View) =>
     guarded(() => {
       setMenu(false);
-      route.go(`/${v}`, { scenario: scenario === "normal" ? undefined : scenario, tab: v === "admin" ? (route.params.get("tab") ?? undefined) : undefined });
+      route.go(`/${v}`, { tab: v === "admin" ? (route.params.get("tab") ?? undefined) : undefined });
     })();
 
   const changeLanguage = (l: string) => {
@@ -195,16 +186,10 @@ function Shell() {
       setWs(id);
       setPrefs.mutate({ current_workspace: id });
     })();
-  const setScenario = (s: string) => {
-    const p: Record<string, string | undefined> = {};
-    route.params.forEach((v, k) => (p[k] = v));
-    p.scenario = s === "normal" ? undefined : s;
-    route.go(route.path, p);
-  };
 
   const navButtons = (
     <nav className={cn("flex gap-0.5", wide ? "flex-nowrap" : "flex-col")} aria-label={t("proto.nav.main")}>
-      {nav.map(({ id, icon: Icon }) => (
+      {VIEWS.map(({ id, icon: Icon }) => (
         <button
           key={id}
           type="button"
@@ -224,97 +209,63 @@ function Shell() {
   );
 
   let body: ReactNode = null;
-  if (view === "infra") body = <InfraView />;
-  else if (view === "ping") body = <PingView />;
+  if (view === "infra") body = <InfraView ws={ws} />;
+  else if (view === "ping") body = <PingView ws={ws} />;
   else if (view === "event") body = <EventView ws={ws} />;
   else if (view === "topology") body = (
       <Suspense fallback={<p className="p-2 text-xs text-slate-400">{t("common.loading")}</p>}>
-        <TopologyView />
+        <TopologyView ws={ws} />
       </Suspense>
     );
-  else if (view === "diag") body = <DiagnosticsView />;
-  else if (view === "health") body = <HealthView />;
+  else if (view === "diag") body = <DiagnosticsView ws={ws} />;
+  else if (view === "health") body = <HealthView ws={ws} />;
   else body = <ControlView ws={ws} scope={scope} role={role} onDirty={setDirty} guarded={guarded} />;
 
   const timeVisible = view !== "admin" && view !== "event" && view !== "health";
   return (
     <TimeProvider>
-      <FixtureProvider scenario={scenario} workspace={ws ?? "demo"}>
-        <div className="flex min-h-screen flex-col">
-          <header className="sticky top-0 z-30 border-b border-bg-3 bg-bg-1/95 backdrop-blur">
-            <div className="flex items-center gap-2 px-3 py-1.5">
-              {!wide ? (
-                <button type="button" className="inline-flex h-8 w-8 items-center justify-center rounded text-slate-300 hover:bg-bg-2" onClick={() => setMenu((m) => !m)} aria-label={t("proto.nav.menu")} aria-expanded={menu} data-testid="nav-menu">
-                  {menu ? <X className="h-4 w-4" aria-hidden /> : <Menu className="h-4 w-4" aria-hidden />}
-                </button>
-              ) : null}
-              <span className="hidden shrink-0 text-sm font-semibold text-slate-100 sm:inline">{t("common.appName")}</span>
-              {workspaces.data && workspaces.data.length > 0 && ws ? (
-                <Select testId="workspace-select" label={t("common.selectWorkspace")} value={ws} onValueChange={changeWs} options={workspaces.data.map((w) => ({ value: w.id, label: w.name || w.id }))} />
-              ) : (
-                <span className="text-xs text-slate-400">{workspaces.isLoading ? t("common.loading") : t("common.noWorkspaces")}</span>
-              )}
-              {wide ? navButtons : null}
-              <div className="ml-auto flex min-w-0 items-center gap-2">
-                {wide && timeVisible ? <TimePicker /> : null}
-                <Select
-                  testId="scenario-select"
-                  label={t("proto.common.scenario")}
-                  value={scenario}
-                  onValueChange={setScenario}
-                  className="hidden min-w-[9rem] sm:inline-flex"
-                  options={SCENARIOS.map((s) => ({ value: s, label: `${t("proto.common.sample")} · ${t(`proto.scenario.${s}`)}` }))}
-                />
-                <Select testId="language-select" label={t("common.language")} value={i18n.language} onValueChange={changeLanguage} className="min-w-[5.5rem]" options={LANGUAGES.map((l: Language) => ({ value: l, label: t(`common.languages.${l}`) }))} />
-                {role ? (
-                  <span className="hidden sm:inline-flex">
-                    <Badge testId="role-badge">{t(`common.roles.${role}` as "common.roles.viewer")}</Badge>
-                  </span>
-                ) : null}
-                <span className="hidden text-xs text-slate-400 md:inline" data-testid="signed-in">
-                  {t("common.signedInAs", { name: session.data?.username ?? "" })}
-                </span>
-                <Button size="sm" variant="ghost" data-testid="logout" onClick={guarded(() => logout.mutate())} aria-label={t("common.signOut")}>
-                  <LogOut className="h-3.5 w-3.5" aria-hidden />
-                  <span className="hidden lg:inline">{t("common.signOut")}</span>
-                </Button>
-              </div>
-            </div>
-            {!wide && timeVisible ? (
-              <div className="border-t border-bg-3 px-3 py-1">
-                <TimePicker compact />
-              </div>
+      <div className="flex min-h-screen flex-col">
+        <header className="sticky top-0 z-30 border-b border-bg-3 bg-bg-1/95 backdrop-blur">
+          <div className="flex items-center gap-2 px-3 py-1.5">
+            {!wide ? (
+              <button type="button" className="inline-flex h-8 w-8 items-center justify-center rounded text-slate-300 hover:bg-bg-2" onClick={() => setMenu((m) => !m)} aria-label={t("proto.nav.menu")} aria-expanded={menu} data-testid="nav-menu">
+                {menu ? <X className="h-4 w-4" aria-hidden /> : <Menu className="h-4 w-4" aria-hidden />}
+              </button>
             ) : null}
-            {!wide && menu ? <div className="border-t border-bg-3 px-3 py-2">{navButtons}</div> : null}
-            <StatusStrip scenario={scenario} />
-          </header>
-          <main className="w-full min-w-0 flex-1 p-2">{body}</main>
-        </div>
-      </FixtureProvider>
+            <span className="hidden shrink-0 text-sm font-semibold text-slate-100 sm:inline">{t("common.appName")}</span>
+            {workspaces.data && workspaces.data.length > 0 && ws ? (
+              <Select testId="workspace-select" label={t("common.selectWorkspace")} value={ws} onValueChange={changeWs} options={workspaces.data.map((w) => ({ value: w.id, label: w.name || w.id }))} />
+            ) : (
+              <span className="text-xs text-slate-400">{workspaces.isLoading ? t("common.loading") : t("common.noWorkspaces")}</span>
+            )}
+            {wide ? navButtons : null}
+            <div className="ml-auto flex min-w-0 items-center gap-2">
+              {wide && timeVisible ? <TimePicker /> : null}
+              <Select testId="language-select" label={t("common.language")} value={i18n.language} onValueChange={changeLanguage} className="min-w-[5.5rem]" options={LANGUAGES.map((l: Language) => ({ value: l, label: t(`common.languages.${l}`) }))} />
+              {role ? (
+                <span className="hidden sm:inline-flex">
+                  <Badge testId="role-badge">{t(`common.roles.${role}` as "common.roles.viewer")}</Badge>
+                </span>
+              ) : null}
+              <span className="hidden text-xs text-slate-400 md:inline" data-testid="signed-in">
+                {t("common.signedInAs", { name: session.data?.username ?? "" })}
+              </span>
+              <Button size="sm" variant="ghost" data-testid="logout" onClick={guarded(() => logout.mutate())} aria-label={t("common.signOut")}>
+                <LogOut className="h-3.5 w-3.5" aria-hidden />
+                <span className="hidden lg:inline">{t("common.signOut")}</span>
+              </Button>
+            </div>
+          </div>
+          {!wide && timeVisible ? (
+            <div className="border-t border-bg-3 px-3 py-1">
+              <TimePicker compact />
+            </div>
+          ) : null}
+          {!wide && menu ? <div className="border-t border-bg-3 px-3 py-2">{navButtons}</div> : null}
+        </header>
+        <main className="w-full min-w-0 flex-1 p-2">{body}</main>
+      </div>
     </TimeProvider>
-  );
-}
-
-// Configuration / identity / permission states of the fixture matrix are
-// announced here, in place, without moving the page below.
-function StatusStrip({ scenario }: { scenario: ScenarioId }) {
-  const { t } = useTranslation();
-  const msg: Partial<Record<ScenarioId, { key: string; tone: string }>> = {
-    configApplying: { key: "proto.status.configApplying", tone: "text-sky-300" },
-    configFailed: { key: "proto.status.configFailed", tone: "text-state-critical" },
-    configRecovered: { key: "proto.status.configRecovered", tone: "text-state-degraded" },
-    identityConflict: { key: "proto.status.identityConflict", tone: "text-state-degraded" },
-    restricted: { key: "proto.status.restricted", tone: "text-slate-300" },
-    stale: { key: "proto.status.stale", tone: "text-state-stale" },
-    sourceDown: { key: "proto.status.sourceDown", tone: "text-state-critical" },
-  };
-  const m = msg[scenario];
-  if (!m) return null;
-  return (
-    <div className={cn("flex h-6 items-center gap-2 border-t border-bg-3 px-3 text-xs", m.tone)} data-testid="status-strip" data-scenario={scenario}>
-      <SampleBadge />
-      {t(m.key as "proto.status.stale")}
-    </div>
   );
 }
 
@@ -329,15 +280,15 @@ function StatusStrip({ scenario }: { scenario: ScenarioId }) {
 function EventView({ ws }: { ws?: string }) {
   const { t } = useTranslation();
   const route = useHashRoute();
-  const { configured, groups } = useEventLayout(ws);
-  const layout = layoutById(configured);
-  const scenario = route.params.get("scenario") ?? undefined;
+  // D-R01: the applied stage from the big screen projection, the same
+  // source the fullscreen screen and the Kiosk read.
+  const stage = useStage(ws);
+  const configured = findLayout(stage.data?.stage_layout)?.id ?? null;
   // 比赛中 (live screen) or 赛前检查 (is every seat on the LAN?).
   const precheck = route.params.get("mode") === "precheck";
   const q = (extra: Record<string, string>) => {
     const p = new URLSearchParams(extra);
     if (ws) p.set("ws", ws);
-    if (scenario) p.set("scenario", scenario);
     return p.toString();
   };
   return (
@@ -351,14 +302,14 @@ function EventView({ ws }: { ws?: string }) {
               role="tab"
               aria-selected={precheck === (m === "precheck")}
               className={cn("inline-flex h-7 items-center rounded px-2.5 text-xs", precheck === (m === "precheck") ? "bg-bg-3 text-slate-100" : "text-slate-400 hover:bg-bg-2")}
-              onClick={() => route.go("/event", { ...(m === "precheck" ? { mode: m } : {}), ...(scenario ? { scenario } : {}) })}
+              onClick={() => route.go("/event", m === "precheck" ? { mode: m } : {})}
               data-testid={`event-mode-${m}`}
             >
               {t(`proto.precheck.mode.${m}`)}
             </button>
           ))}
         </div>
-        {configured ? (
+        {stage.isLoading ? null : configured ? (
           <span className="rounded border border-sky-500/50 px-1.5 py-0.5 text-sky-300" title={t("proto.event.configuredSource")} data-testid="event-configured">
             {t("proto.event.configured", { name: t(`proto.layouts.${configured}` as "proto.layouts.match-5v5") })}
           </span>
@@ -383,7 +334,7 @@ function EventView({ ws }: { ws?: string }) {
         </div>
       </div>
       <div className="min-h-0 flex-1 overflow-hidden rounded-md border border-bg-3">
-        <TimeProvider locked>{precheck ? <ReadinessBoard layoutId={layout.id} groups={groups} /> : <TournamentScreen layoutId={layout.id} groups={groups} />}</TimeProvider>
+        <TimeProvider locked>{precheck ? <ReadinessBoard ws={ws} /> : <TournamentScreen ws={ws} />}</TimeProvider>
       </div>
     </div>
   );

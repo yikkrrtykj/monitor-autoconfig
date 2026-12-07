@@ -1,281 +1,327 @@
-import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowDownLeft, ArrowUpRight, Wifi } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { DEVICE_GROUPS, align, dash, ifState, okValue, pingState, reachState, resState, verdictState, type BCResult, type InfraView as InfraBody, type PingView, type WanLine } from "@/live/infra";
+import { domainView, useLive, useNow } from "@/live/live";
+import type { State } from "@/live/state";
 import { Chart } from "../Chart";
-import { useFixture } from "../data";
-import { gatewayState, uptimeFor, wanSeries, type Fixture, type Line, type PingTarget, type State } from "../fixtures";
-import { fmtBps, fmtDuration, fmtMs, fmtPct, last } from "../format";
-import { reading, readingState, series as pingSeriesFor, stats } from "./Ping";
+import { fmtBps, fmtDuration, fmtMs, fmtPct } from "../format";
 import { useTime } from "../time";
-import { Metric, Panel, SampleBadge, StatePill } from "../ui";
+import { Metric, Panel, StatePill } from "../ui";
+import { DataState } from "./Bigscreen";
 
-// D-P01 Infra: core network at a glance, including the V1 overview's
-// device Ping and uptime (network devices and servers) as compact tiles
-// instead of dials. Only the tournament screen omits switch Ping and
-// uptime. WAN charts: RX/TX on one axis, real time scale, cursor and box
-// zoom; zero traffic and collection failure are distinct.
+// D2 Infra on the real infra and ping domains: core network at a glance,
+// the V1 overview's device Ping and uptime (network devices and servers)
+// as compact tiles. WAN charts: RX/TX on one axis over the snapshot's own
+// rate points (real timestamps). Zero traffic and an invalid sample are
+// distinct; a value that is not valid is "—", never 0.
 
-function worst(states: State[]): State {
-  const order: State[] = ["critical", "degraded", "stale", "unknown", "unconfigured", "normal"];
-  for (const s of order) if (states.includes(s)) return s;
-  return "normal";
-}
-
-export function infraStates(f: Fixture): State[] {
-  return [
-    ...f.cores.map((c) => c.state),
-    ...f.firewall.units.map((u) => (u.sync === "unconfigured" ? "normal" : u.sync)),
-    ...f.lines.map((l) => gatewayState(f, l)),
-    ...f.tunnels.map((t) => t.state),
-    ...f.vlans.map((v) => v.state),
-  ];
-}
-
-// Device groups of the V1 overview Ping panel: network devices and servers.
-const DEVICE_GROUPS = new Set(["Core", "Stage", "Dist", "Server"]);
-
-export function deviceTargets(f: Fixture): PingTarget[] {
-  return f.ping.filter((p) => DEVICE_GROUPS.has(p.group));
-}
-
-function DevicePing({ screen }: { screen?: boolean }) {
-  const { t, i18n } = useTranslation();
-  const f = useFixture();
-  const time = useTime();
-  const rows = useMemo(
-    () =>
-      deviceTargets(f).map((p) => {
-        const s = pingSeriesFor(f, p, time.from, time.to);
-        const st = stats(s);
-        const r = reading(s);
-        return { p, s, st, r, state: readingState(r, st.loss), up: uptimeFor(f, p, time.now) };
-      }),
-    [f, time.from, time.to, time.now],
-  );
-  return (
-    <Panel testId="infra-device-ping" title={t("proto.infra.devicePing")} extra={<span>{t("proto.infra.devicePingNote")}</span>}>
-      <div className={cn("grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3", screen ? "2xl:grid-cols-7" : "2xl:grid-cols-6")}>
-        {rows.map(({ p, s, st, state, up }) => {
-          const recent = up !== null && up < 3600;
-          return (
-            <div key={p.id} className="min-w-0 rounded bg-bg-2 px-2 py-1" data-testid={`device-${p.id}`} data-state={state}>
-              <div className="flex items-center justify-between gap-2 text-xs">
-                <span className="truncate font-medium text-slate-100">{p.name}</span>
-                <StatePill state={state} />
-              </div>
-              <div className="flex flex-wrap items-baseline gap-x-2 text-[11px] tabular-nums text-slate-400">
-                <span>{p.address}</span>
-                <span className="font-semibold text-slate-200" data-testid={`device-${p.id}-rtt`}>
-                  {fmtMs(last(s.rtt))}
-                </span>
-                <span>{fmtPct(st.loss, 1)}</span>
-                <span className={cn(recent && "text-state-degraded")} data-testid={`device-${p.id}-uptime`} title={recent ? t("proto.infra.recentRestart") : undefined}>
-                  {t("proto.infra.uptime", { value: fmtDuration(up, i18n.language) })}
-                </span>
-              </div>
-              <Chart t={s.t} unit="ms" failed={s.failed} height={28} compact series={[{ label: p.name, color: "#38BDF8", values: s.rtt }]} />
-            </div>
-          );
-        })}
-      </div>
-    </Panel>
-  );
-}
-
-function Wan({ line, screen }: { line: Line; screen?: boolean }) {
+function WanPanel({ line, screen }: { line: WanLine; screen?: boolean }) {
   const { t } = useTranslation();
-  const f = useFixture();
   const time = useTime();
-  const rx = useMemo(() => wanSeries(f, line, "rx", time.from, time.to), [f, line, time.from, time.to]);
-  const tx = useMemo(() => wanSeries(f, line, "tx", time.from, time.to), [f, line, time.from, time.to]);
-  const gw = gatewayState(f, line);
-  const curRx = last(rx.v);
-  const curTx = last(tx.v);
-  const util = curRx === null ? null : (Math.max(curRx, curTx ?? 0) / line.capacityBps) * 100;
-  const zero = !rx.failed && curRx === 0 && curTx === 0;
+  const chart = align([line.in.points, line.out.points]);
+  const rx = line.in.validity === "valid" ? line.in.bps : null;
+  const tx = line.out.validity === "valid" ? line.out.bps : null;
+  const cap = line.capacity.down_bps;
+  const utilFrac = line.in_utilization === null && line.out_utilization === null ? null : Math.max(line.in_utilization ?? 0, line.out_utilization ?? 0);
+  const util = utilFrac === null ? null : utilFrac * 100;
+  const failed = line.in.validity !== "valid" && line.out.validity !== "valid";
+  const zero = !failed && rx === 0 && tx === 0;
   const utilState: State = util === null ? "unknown" : util >= 85 ? "critical" : util >= 70 ? "degraded" : "normal";
   return (
     <Panel
       testId={`wan-${line.id}`}
-      state={gw === "critical" ? "critical" : rx.failed ? "unknown" : utilState === "normal" ? "normal" : utilState}
+      state={failed ? "unknown" : utilState}
       title={
         <span className="inline-flex flex-wrap items-center gap-2">
           {line.name}
-          <span className="text-xs font-normal text-slate-400">{line.isp}</span>
+          <span className="text-xs font-normal text-slate-400">{line.role}</span>
         </span>
       }
       extra={
-        <>
-          <span>
-            {t("proto.infra.gateway")} {line.gateway}
-          </span>
-          <StatePill state={gw} testId={`wan-${line.id}-gateway`} />
-        </>
+        <span>
+          {t("proto.infra.gateway")} {dash(line.gateway)}
+        </span>
       }
     >
       <div className="mb-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
-        <Metric label={<span className="inline-flex items-center gap-1"><ArrowDownLeft className="h-3 w-3" aria-hidden />{t("proto.infra.rx")}</span>} value={fmtBps(curRx)} testId={`wan-${line.id}-rx`} />
-        <Metric label={<span className="inline-flex items-center gap-1"><ArrowUpRight className="h-3 w-3" aria-hidden />{t("proto.infra.tx")}</span>} value={fmtBps(curTx)} />
-        <Metric label={t("proto.infra.capacity")} value={fmtBps(line.capacityBps)} sub={t("proto.infra.capacityConfigured")} />
-        <Metric label={t("proto.infra.utilization")} value={fmtPct(util)} state={utilState} sub={line.wanIp} />
+        <Metric label={<span className="inline-flex items-center gap-1"><ArrowDownLeft className="h-3 w-3" aria-hidden />{t("proto.infra.rx")}</span>} value={fmtBps(rx)} testId={`wan-${line.id}-rx`} />
+        <Metric label={<span className="inline-flex items-center gap-1"><ArrowUpRight className="h-3 w-3" aria-hidden />{t("proto.infra.tx")}</span>} value={fmtBps(tx)} />
+        <Metric label={t("proto.infra.capacity")} value={fmtBps(cap)} sub={cap === null ? t("proto.infra.capacityUnknown") : t("proto.infra.capacityConfigured")} />
+        <Metric label={t("proto.infra.utilization")} value={fmtPct(util)} state={utilState} sub={util === null ? line.utilization_reason : dash(line.wan_ip)} />
       </div>
       {zero ? (
         <p className="mb-1 text-[11px] text-slate-400" data-testid={`wan-${line.id}-zero`}>
           {t("proto.infra.zeroTraffic")}
         </p>
       ) : null}
+      {failed && line.in.reason ? <p className="mb-1 font-mono text-[11px] text-slate-500">{line.in.reason}</p> : null}
       <Chart
         testId={`wan-${line.id}-chart`}
-        t={rx.t}
+        t={chart.t}
         unit="bps"
-        failed={rx.failed}
+        failed={failed}
         height={screen ? 170 : 140}
         series={[
-          { label: t("proto.infra.rx"), color: "#38BDF8", values: rx.v },
-          { label: t("proto.infra.tx"), color: "#F472B6", values: tx.v },
+          { label: t("proto.infra.rx"), color: "#38BDF8", values: chart.values[0] ?? [] },
+          { label: t("proto.infra.tx"), color: "#F472B6", values: chart.values[1] ?? [] },
         ]}
       />
+      {time.range.mode !== "live" ? <p className="mt-1 text-[11px] text-slate-500">{t("proto.infra.liveWindowOnly")}</p> : null}
     </Panel>
   );
 }
 
-export function InfraView({ screen }: { screen?: boolean }) {
-  const { t } = useTranslation();
-  const f = useFixture();
-  const time = useTime();
-  const states = infraStates(f);
-  const overall = f.scenario === "sourceDown" ? "unknown" : worst(states);
-  const counts = (s: State) => states.filter((x) => x === s).length;
-  const vlanSeries = useMemo(
-    () => f.vlans.map((v, i) => ({ v, s: wanSeries(f, { id: v.id, name: v.name, isp: "", capacityBps: 1e9 * (0.4 + i * 0.2), gateway: v.gateway, wanIp: "" }, "rx", time.from, time.to) })),
-    [f, time.from, time.to],
-  );
+function DevicePing({ ping, infra, screen }: { ping?: PingView; infra?: InfraBody; screen?: boolean }) {
+  const { t, i18n } = useTranslation();
+  const resources = infra?.snapshot.resources ?? [];
+  const rows = (ping?.targets ?? []).filter((p) => DEVICE_GROUPS.includes(p.group));
+  rows.sort((a, b) => DEVICE_GROUPS.indexOf(a.group) - DEVICE_GROUPS.indexOf(b.group) || a.name.localeCompare(b.name));
   return (
-    <div className={cn("grid gap-2", screen ? "p-2" : "")} data-testid="view-infra" data-scenario={f.scenario}>
+    <Panel testId="infra-device-ping" title={t("proto.infra.devicePing")} extra={<span>{t("proto.infra.devicePingNote")}</span>}>
+      {!ping ? (
+        <DataState status="unavailable" testId="device-ping-state" />
+      ) : rows.length === 0 ? (
+        <p className="text-xs text-slate-400" data-testid="device-ping-empty">
+          {t("proto.infra.noDevicePing")}
+        </p>
+      ) : (
+        <div className={cn("grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3", screen ? "2xl:grid-cols-7" : "2xl:grid-cols-6")}>
+          {rows.map((p) => {
+            const state = pingState(p.state);
+            const res = resources.find((r) => (p.device_id && r.device_id === p.device_id) || (p.address && r.address === p.address));
+            const up = okValue(res?.uptime_seconds);
+            const recent = up !== null && up < 3600;
+            return (
+              <div key={p.key} className="min-w-0 rounded bg-bg-2 px-2 py-1" data-testid={`device-${p.id}`} data-state={state}>
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="truncate font-medium text-slate-100">{p.name}</span>
+                  <StatePill state={state} />
+                </div>
+                <div className="flex flex-wrap items-baseline gap-x-2 text-[11px] tabular-nums text-slate-400">
+                  <span>{dash(p.address)}</span>
+                  <span className="font-semibold text-slate-200" data-testid={`device-${p.id}-rtt`}>
+                    {fmtMs(p.rtt_ms)}
+                  </span>
+                  <span>{fmtPct(p.loss === null ? null : p.loss * 100, 1)}</span>
+                  <span className={cn(recent && "text-state-degraded")} data-testid={`device-${p.id}-uptime`} title={recent ? t("proto.infra.recentRestart") : undefined}>
+                    {t("proto.infra.uptime", { value: up === null ? "—" : fmtDuration(up, i18n.language) })}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </Panel>
+  );
+}
+
+function BCList({ r, testId, kind }: { r: BCResult; testId: string; kind: "tunnel" | "vlan" }) {
+  const { t } = useTranslation();
+  if (r.state === "unconfigured")
+    return (
+      <p className="text-xs text-slate-400" data-testid={kind === "tunnel" ? "remote-ob-off" : "vlans-off"}>
+        {t(kind === "tunnel" ? "proto.infra.remoteObOff" : "proto.infra.unconfiguredHint")}
+      </p>
+    );
+  if (r.state === "error")
+    return (
+      <p className="text-xs text-state-critical" data-testid={`${testId}-error`}>
+        {t("proto.infra.sourceError")} <span className="font-mono">{r.error}</span>
+      </p>
+    );
+  return (
+    <ul className={cn("grid gap-1", kind === "vlan" ? "grid-cols-1 md:grid-cols-3" : "grid-cols-1")}>
+      {(r.items ?? []).map((it) => {
+        const st = ifState(it.interface_status);
+        const valid = it.traffic_validity === "valid";
+        const chart = kind === "vlan" ? align([it.rx.points, it.tx.points]) : null;
+        return (
+          <li key={it.id} className="min-w-0 rounded bg-bg-2 px-2 py-1 text-xs" data-testid={`${kind}-${it.id}`} data-state={st}>
+            <div className="flex flex-wrap items-center justify-between gap-x-2">
+              <span className="truncate font-medium text-slate-100">{it.name}</span>
+              <StatePill state={st} />
+            </div>
+            <div className="flex flex-wrap gap-x-3 tabular-nums text-slate-400">
+              <span className="font-mono">{dash(it.interface)}</span>
+              <span>
+                {t("proto.infra.rx")} {valid ? fmtBps(it.rx.bps) : "—"}
+              </span>
+              <span>
+                {t("proto.infra.tx")} {valid ? fmtBps(it.tx.bps) : "—"}
+              </span>
+              {it.remote_target ? (
+                <span>
+                  {it.remote_target} · {t(`status.${reachState(it.remote_reachability)}`)}
+                </span>
+              ) : null}
+            </div>
+            {chart && chart.t.length ? (
+              <Chart t={chart.t} unit="bps" failed={!valid} height={72} compact series={[{ label: t("proto.infra.rx"), color: "#38BDF8", values: chart.values[0] ?? [] }, { label: t("proto.infra.tx"), color: "#F472B6", values: chart.values[1] ?? [] }]} />
+            ) : null}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+export function InfraView({ ws, screen }: { ws?: string; screen?: boolean }) {
+  const { t } = useTranslation();
+  const now = useNow();
+  const live = useLive(ws);
+  const iv = domainView<InfraBody>(live, "infra", now);
+  const pv = domainView<PingView>(live, "ping", now);
+  const v = iv.body;
+  if (!v)
+    return (
+      <div className={cn("grid gap-2", screen ? "p-2" : "")} data-testid="view-infra">
+        <DataState status={iv.status} testId="infra-state" />
+      </div>
+    );
+  const s = v.snapshot;
+  const overall = iv.status === "stale" ? "stale" : verdictState(v.state);
+  const sources = Object.values(s.sources ?? {});
+  const srcErr = sources.filter((x) => x.state === "error").length;
+  const srcPartial = sources.filter((x) => x.state === "partial").length;
+  const lines = s.wan.lines ?? [];
+  const units = s.ha.units ?? [];
+  const cores = s.resources ?? [];
+  return (
+    <div className={cn("grid gap-2", screen ? "p-2" : "")} data-testid="view-infra" data-status={iv.status}>
       <section className="flex flex-wrap items-center gap-x-6 gap-y-2 rounded-md border border-bg-3 bg-bg-1 px-3 py-2" data-testid="infra-summary">
-        <Metric label={t("proto.infra.infraHealth")} value={<StatePill state={overall} testId="infra-health" />} />
-        <Metric label={t("proto.infra.devicesNormal")} value={counts("normal")} state="normal" />
-        <Metric label={t("proto.infra.devicesDegraded")} value={counts("degraded") + counts("stale")} state={counts("degraded") + counts("stale") ? "degraded" : undefined} />
-        <Metric label={t("proto.infra.devicesCritical")} value={counts("critical")} state={counts("critical") ? "critical" : undefined} />
-        <Metric label={t("proto.infra.sources")} value={f.scenario === "sourceDown" ? t("proto.infra.sourceDisconnected") : t("proto.infra.sourcesOk")} state={f.scenario === "sourceDown" ? "critical" : "normal"} />
-        <div className="ml-auto flex items-center gap-2">
-          <span className="text-[11px] text-slate-500">{t("proto.infra.playersSeparate")}</span>
-          <SampleBadge />
+        <Metric label={t("proto.infra.infraHealth")} value={<StatePill state={overall} testId="infra-health" />} sub={t(`proto.infra.confidence.${v.monitoring_confidence}` as "proto.infra.confidence.complete")} />
+        <Metric label={t("proto.infra.devicesNormal")} value={s.summary.infra_up} state="normal" testId="infra-up" />
+        <Metric label={t("proto.infra.devicesCritical")} value={s.summary.infra_down} state={s.summary.infra_down ? "critical" : undefined} testId="infra-down" />
+        <Metric label={t("proto.infra.devicesUnknown")} value={s.summary.infra_unknown} state={s.summary.infra_unknown ? "unknown" : undefined} testId="infra-unknown" />
+        <Metric label={t("proto.infra.ispOnline")} value={`${s.summary.isp_online}/${s.summary.isp_total}`} />
+        <Metric
+          label={t("proto.infra.sources")}
+          value={srcErr ? t("proto.infra.sourceDisconnected") : srcPartial ? t("proto.infra.sourcePartial") : t("proto.infra.sourcesOk")}
+          state={srcErr ? "critical" : srcPartial ? "degraded" : "normal"}
+          testId="infra-sources"
+        />
+        <div className="ml-auto flex items-center gap-2 text-[11px] text-slate-500">
+          {v.addresses_redacted ? <span data-testid="infra-redacted">{t("proto.infra.redacted")}</span> : null}
+          <span>{t("proto.infra.playersSeparate")}</span>
         </div>
       </section>
 
-      <div className={cn("grid gap-2", f.lines.length === 1 ? "grid-cols-1" : f.lines.length === 2 ? "grid-cols-1 lg:grid-cols-2" : "grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3")}>
-        {f.lines.map((l) => (
-          <Wan key={l.id} line={l} screen={screen} />
-        ))}
-      </div>
+      {lines.length ? (
+        <div className={cn("grid gap-2", lines.length === 1 ? "grid-cols-1" : lines.length === 2 ? "grid-cols-1 lg:grid-cols-2" : "grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3")}>
+          {lines.map((l) => (
+            <WanPanel key={l.id} line={l} screen={screen} />
+          ))}
+        </div>
+      ) : (
+        <Panel testId="infra-wan" title={t("proto.infra.wan")} state="unconfigured">
+          <p className="text-xs text-slate-400">{s.wan.error ? <span className="font-mono">{s.wan.error}</span> : t("proto.infra.noLines")}</p>
+        </Panel>
+      )}
 
-      <DevicePing screen={screen} />
+      <DevicePing ping={pv.body} infra={v} screen={screen} />
+
       <div className="grid grid-cols-1 gap-2 md:grid-cols-2 2xl:grid-cols-4">
-        <Panel testId="infra-firewall" title={t("proto.infra.firewall")} extra={<span>{t(f.firewall.mode === "single" ? "proto.infra.fwSingle" : "proto.infra.fwHa")}</span>}>
-          <div className="mb-2 flex items-center justify-between gap-2 text-xs">
-            <span className="text-slate-400">{t("proto.infra.vip")}</span>
-            <span className="tabular-nums text-slate-200">{f.firewall.vip}</span>
-            <StatePill state={f.scenario === "sourceDown" ? "unknown" : "normal"} testId="fw-vip-state" />
-          </div>
-          <ul className="space-y-1">
-            {f.firewall.units.map((u) => (
-              <li key={u.id} className="flex flex-wrap items-center justify-between gap-2 rounded bg-bg-2 px-2 py-1 text-xs" data-testid={`fw-unit-${u.id}`}>
-                <span className="font-medium text-slate-100">{u.name}</span>
-                <span className="text-slate-400">{t(`proto.infra.role.${u.role}`)}</span>
-                <span className="tabular-nums text-slate-400">{u.address}</span>
-                {u.sync !== "unconfigured" ? (
-                  <span className="inline-flex items-center gap-1 text-slate-400">
-                    {t("proto.infra.haSync")}
-                    <StatePill state={u.sync} />
-                  </span>
-                ) : null}
-              </li>
-            ))}
-          </ul>
-        </Panel>
-
-        <Panel testId="infra-core" title={t("proto.infra.coreSwitches")}>
-          <ul className="space-y-1">
-            {f.cores.map((c) => (
-              <li key={c.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 rounded bg-bg-2 px-2 py-1 text-xs" data-testid={`core-${c.id}`}>
-                <span className="truncate font-medium text-slate-100">{c.name}</span>
-                <StatePill state={c.state} />
-                <span className="col-span-2 flex flex-wrap gap-x-3 tabular-nums text-slate-400">
-                  <span>{c.address}</span>
-                  <span>
-                    {t("proto.infra.cpu")} {fmtPct(c.cpu)}
-                  </span>
-                  <span>
-                    {t("proto.infra.mem")} {fmtPct(c.mem)}
-                  </span>
-                  <span>{t("proto.infra.portsUp", { up: c.portsUp, total: c.ports })}</span>
-                </span>
-              </li>
-            ))}
-          </ul>
-        </Panel>
-
-        <Panel testId="infra-tunnels" title={t("proto.infra.remoteOb")} extra={<span>{t("proto.infra.tunnelNote")}</span>} state={f.remoteOb ? undefined : "unconfigured"}>
-          {f.remoteOb ? (
-            <ul className="space-y-1">
-              {f.tunnels.map((tu) => (
-                <li key={tu.id} className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-2 rounded bg-bg-2 px-2 py-1 text-xs" data-testid={`tunnel-${tu.id}`}>
-                  <span className="truncate font-medium text-slate-100">{tu.name}</span>
-                  <StatePill state={tu.state} />
-                  <span className="col-span-2 flex flex-wrap gap-x-3 tabular-nums text-slate-400">
-                    <span>{tu.peer}</span>
-                    <span>
-                      {t("proto.infra.rx")} {tu.state === "critical" ? fmtBps(0) : fmtBps(tu.rxBps)}
-                    </span>
-                    <span>
-                      {t("proto.infra.tx")} {tu.state === "critical" ? fmtBps(0) : fmtBps(tu.txBps)}
-                    </span>
-                  </span>
-                </li>
-              ))}
-            </ul>
+        <Panel testId="infra-firewall" title={t("proto.infra.firewall")} state={s.ha.state === "unconfigured" ? "unconfigured" : undefined} extra={s.ha.mode ? <span>{s.ha.mode}</span> : null}>
+          {s.ha.state === "unconfigured" ? (
+            <p className="text-xs text-slate-400">{t("proto.infra.unconfiguredHint")}</p>
           ) : (
-            <p className="text-xs text-slate-400" data-testid="remote-ob-off">
-              {t("proto.infra.remoteObOff")}
-            </p>
+            <>
+              <div className="mb-2 flex items-center justify-between gap-2 text-xs">
+                <span className="text-slate-400">{t("proto.infra.vip")}</span>
+                <span className="tabular-nums text-slate-200">{dash(s.ha.vip)}</span>
+                <StatePill state={reachState(s.ha.vip_reachability.state)} testId="fw-vip-state" />
+              </div>
+              <p className="mb-1 text-[11px] text-slate-400" data-testid="fw-redundancy">
+                {s.ha.status} · {s.ha.redundancy}
+                {s.ha.role_switched ? ` · ${t("proto.infra.roleSwitched")}` : ""}
+              </p>
+              <ul className="space-y-1">
+                {units.map((u) => (
+                  <li key={u.name} className="flex flex-wrap items-center justify-between gap-2 rounded bg-bg-2 px-2 py-1 text-xs" data-testid={`fw-unit-${u.name}`}>
+                    <span className="font-medium text-slate-100">{u.name}</span>
+                    <span className="text-slate-400">{u.role}</span>
+                    <span className="tabular-nums text-slate-400">{dash(u.address)}</span>
+                    <StatePill state={reachState(u.reachability.state)} />
+                  </li>
+                ))}
+              </ul>
+            </>
           )}
         </Panel>
 
-        <Panel testId="infra-wireless" title={<span className="inline-flex items-center gap-1"><Wifi className="h-3.5 w-3.5" aria-hidden />{t("proto.infra.wireless")}</span>} extra={<span>{t("proto.infra.wirelessCount", { count: f.wireless.length })}</span>}>
-          <ul className="space-y-1">
-            {f.wireless.map((w) => (
-              <li key={w.id} className="flex flex-wrap items-center justify-between gap-x-2 rounded bg-bg-2 px-2 py-1 text-xs">
-                <span className="font-medium text-slate-100">{w.ap}</span>
-                <span className="text-slate-400">{w.ssid}</span>
-                <span className="text-state-degraded">{t(`proto.infra.wirelessKind.${w.kind}`)}</span>
-                <span className="tabular-nums text-slate-400">{t("proto.infra.clients", { count: w.clients })}</span>
-              </li>
-            ))}
-          </ul>
+        <Panel testId="infra-core" title={t("proto.infra.coreSwitches")}>
+          {cores.length ? (
+            <ul className="space-y-1">
+              {cores.map((c) => {
+                const cpu = okValue(c.cpu_percent);
+                const mem = okValue(c.memory_used_fraction);
+                const errs = okValue(c.error_ports);
+                return (
+                  <li key={c.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 rounded bg-bg-2 px-2 py-1 text-xs" data-testid={`core-${c.id}`}>
+                    <span className="truncate font-medium text-slate-100">{c.name}</span>
+                    <StatePill state={resState(c.cpu_percent)} />
+                    <span className="col-span-2 flex flex-wrap gap-x-3 tabular-nums text-slate-400">
+                      <span>{dash(c.address)}</span>
+                      <span>
+                        {t("proto.infra.cpu")} {fmtPct(cpu)}
+                      </span>
+                      <span>
+                        {t("proto.infra.mem")} {fmtPct(mem === null ? null : mem * 100)}
+                      </span>
+                      <span className={cn(errs ? "text-state-degraded" : undefined)}>{t("proto.infra.errorPorts", { n: errs ?? "—" })}</span>
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <p className="text-xs text-slate-400">{t("proto.infra.noResources")}</p>
+          )}
+        </Panel>
+
+        <Panel testId="infra-tunnels" title={t("proto.infra.remoteOb")} extra={<span>{t("proto.infra.tunnelNote")}</span>} state={s.remote_ob.state === "unconfigured" ? "unconfigured" : undefined}>
+          <BCList r={s.remote_ob} testId="infra-tunnels" kind="tunnel" />
+        </Panel>
+
+        <Panel testId="infra-wireless" title={<span className="inline-flex items-center gap-1"><Wifi className="h-3.5 w-3.5" aria-hidden />{t("proto.infra.wireless")}</span>} state={s.wireless.state === "unconfigured" ? "unconfigured" : undefined}>
+          {s.wireless.state === "unconfigured" ? (
+            <p className="text-xs text-slate-400">{t("proto.infra.unconfiguredHint")}</p>
+          ) : (
+            <div className="space-y-1 text-xs text-slate-300">
+              <p data-testid="wireless-icmp">{t("proto.infra.apIcmp", s.wireless.icmp)}</p>
+              <p className="text-slate-400">{t("proto.infra.apsReported", { n: s.wireless.controller.aps_reported, scrape: s.wireless.controller.scrape })}</p>
+              {(s.wireless.anomalies ?? []).slice(0, 8).map((a) => (
+                <p key={a} className="font-mono text-[11px] text-state-degraded">
+                  {a}
+                </p>
+              ))}
+            </div>
+          )}
         </Panel>
       </div>
 
-      <Panel testId="infra-vlans" title={t("proto.infra.businessVlan")} extra={<span>{t("proto.infra.sviNote")}</span>}>
-        <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
-          {vlanSeries.map(({ v, s }) => (
-            <div key={v.id} className="min-w-0 rounded bg-bg-2 p-2" data-testid={`vlan-${v.id}`}>
-              <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-medium text-slate-100">
-                  {t("proto.infra.vlanName", { vlan: v.vlan, name: v.name })}
+      <Panel testId="infra-gateways" title={t("proto.infra.gateways")}>
+        {(s.gateways ?? []).length ? (
+          <ul className="grid grid-cols-1 gap-1 sm:grid-cols-2 xl:grid-cols-4">
+            {(s.gateways ?? []).map((g) => (
+              <li key={g.id} className="flex flex-wrap items-center justify-between gap-x-2 rounded bg-bg-2 px-2 py-1 text-xs" data-testid={`gw-${g.id}`}>
+                <span className="truncate font-medium text-slate-100">{g.name}</span>
+                <StatePill state={pingState(g.state)} />
+                <span className="w-full tabular-nums text-slate-400">
+                  {dash(g.address)} · {fmtMs(g.rtt_ms)} · {fmtPct(g.loss === null ? null : g.loss * 100, 1)}
                 </span>
-                <span className="tabular-nums text-slate-400">{v.gateway}</span>
-                <StatePill state={v.state} />
-              </div>
-              {v.state === "unconfigured" ? (
-                <p className="text-xs text-slate-400">{t("proto.infra.unconfiguredHint")}</p>
-              ) : (
-                <Chart t={s.t} unit="bps" failed={s.failed} height={screen ? 90 : 72} compact series={[{ label: t("proto.infra.rx"), color: "#38BDF8", values: s.v }]} />
-              )}
-            </div>
-          ))}
-        </div>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="text-xs text-slate-400">{t("proto.infra.noGateways")}</p>
+        )}
+      </Panel>
+
+      <Panel testId="infra-vlans" title={t("proto.infra.businessVlan")} extra={<span>{t("proto.infra.sviNote")}</span>} state={s.business_vlans.state === "unconfigured" ? "unconfigured" : undefined}>
+        <BCList r={s.business_vlans} testId="infra-vlans" kind="vlan" />
       </Panel>
     </div>
   );

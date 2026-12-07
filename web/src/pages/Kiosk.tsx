@@ -1,12 +1,12 @@
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api, setCsrf, type Principal } from "@/lib/api";
 import { useSession } from "@/lib/session";
 import { isLanguage } from "@/i18n";
 import { ErrorText } from "@/components/ErrorText";
 import { Badge } from "@/components/ui/badge";
-import { FixtureProvider } from "@/proto/data";
+import { useStage } from "@/live/tournament";
 import { TimeProvider } from "@/proto/time";
 import { TournamentScreen } from "@/proto/views/Bigscreen";
 
@@ -17,15 +17,6 @@ export function kioskToken(): string | null {
   if (!m) return null;
   history.replaceState(null, "", window.location.pathname + window.location.search);
   return m[1] ?? null;
-}
-
-interface Bigscreen {
-  workspace_name: string;
-  stage_layout: string;
-  stage_groups?: number[][];
-  language: string;
-  network_health: string;
-  freshness: string;
 }
 
 // C11: the big screen's language is its own configuration (bigscreen
@@ -45,12 +36,10 @@ export function KioskPage({ token }: { token?: string }) {
     if (token && !exchange.isPending && !exchange.isSuccess && !exchange.isError) exchange.mutate(token);
   }, [token, exchange]);
   const ws = session.data?.kind === "kiosk" ? session.data.bindings[0]?.workspace_id : undefined;
-  const screen = useQuery({
-    queryKey: ["bigscreen", ws],
-    enabled: !!ws,
-    refetchInterval: 15000,
-    queryFn: () => api<Bigscreen>("GET", `/api/v2/workspaces/${encodeURIComponent(ws ?? "")}/projections/bigscreen`),
-  });
+  // D-R04: the same stage projection as every tournament screen (refetched,
+  // so an Apply reaches the Kiosk without a reload); seats from the
+  // Kiosk-safe tournament projection. No sample data, no addresses.
+  const screen = useStage(ws);
   useEffect(() => {
     const l = screen.data?.language;
     if (isLanguage(l) && i18n.language !== l) void i18n.changeLanguage(l);
@@ -68,9 +57,7 @@ export function KioskPage({ token }: { token?: string }) {
           </div>
           <div className="min-h-0 flex-1">
             <TimeProvider locked>
-              <FixtureProvider scenario="normal" workspace={ws ?? "demo"}>
-                <TournamentScreen layoutId={screen.data.stage_layout} groups={screen.data.stage_groups} kiosk />
-              </FixtureProvider>
+              <TournamentScreen ws={ws} kiosk />
             </TimeProvider>
           </div>
         </>

@@ -2,50 +2,32 @@ import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/utils";
 import { Chart } from "../Chart";
-import { useFixture } from "../data";
-import { LAYOUTS, pingSeries, seats, teamName, wanSeries, type Layout, type Line, type Seat, type State } from "../fixtures";
-import { fmtBps, fmtMs, fmtPct, last } from "../format";
+import { fmtBps, fmtMs, fmtPct } from "../format";
 import { useTime } from "../time";
-import { SampleBadge, StatePill, stateText } from "../ui";
-import { infraStates } from "./Infra";
+import { StatePill, stateText } from "../ui";
+import type { State } from "@/live/state";
+import { LAYOUTS, findLayout, rowsFor as rowsForLayout, teamName, type Layout } from "@/live/layouts";
+import { domainView, useLive, useNow, type DataStatus } from "@/live/live";
+import { countHealth, seatHealth, statusOf, useStage, useTrend, type HealthCounts, type SeatHealth, type TournamentProjection, type TrendSeat } from "@/live/tournament";
 
-// D-P03 tournament big screen: V1 layout ids, team order and seat mapping;
-// every seat keeps its Ping trend; anomalies are highlighted in place (the
-// order never changes); infrastructure and player health are counted
-// separately. The screen fills the viewport height: chart heights follow
-// the space available instead of shrinking fonts. Read only, LIVE only.
-// Like V1, every seat shows its address and (outside Kiosk) opens the
-// latency analysis for that team/seat. WAN traffic is shown; switch Ping
-// and uptime are not (Owner: they belong to the Infra overview).
+// V2.0-D tournament screen on real data. D-R01: the stage (layout + team
+// order) comes from one source, the big screen projection of the applied
+// configuration, for the event view, its fullscreen and the Kiosk alike;
+// there is no URL override (only the admin stage preview draws another
+// stage, without data). Seats come from the tournament projection, their
+// trend from the trend projection (real timestamps; the axis grows with
+// the data, never capped). D-R02: only measured healthy seats count as
+// healthy. D-R04: the Kiosk shows no address and links nowhere.
+
+export { rowsForLayout as rowsFor };
+
+export function layoutById(id: string | null | undefined): Layout {
+  return findLayout(id) ?? (LAYOUTS[2] as Layout);
+}
 
 const SEAT_COLORS = ["#38BDF8", "#F472B6", "#A3E635", "#FBBF24", "#C084FC"];
 
-export function layoutById(id: string | null): Layout {
-  return LAYOUTS.find((l) => l.id === id) ?? (LAYOUTS[2] as Layout);
-}
-
-// The configured team order (bigscreen.stage_groups) is used only when it
-// is this layout's rows with the teams permuted; otherwise the physical
-// default order (the backend pre-flight refuses anything else).
-export function rowsFor(layout: Layout, groups?: number[][] | null): number[][] {
-  if (!groups || groups.length !== layout.groups.length) return layout.groups;
-  const want = new Set(layout.groups.flat());
-  for (const [i, r] of groups.entries()) {
-    if (r.length !== layout.groups[i]?.length) return layout.groups;
-    for (const t of r) {
-      if (!want.delete(t)) return layout.groups;
-    }
-  }
-  return groups;
-}
-
-function seatState(loss: number | null, rtt: number | null, failed?: boolean): State {
-  if (failed) return "unknown";
-  if (loss === null) return "stale";
-  if (loss >= 10 || (rtt !== null && rtt >= 80)) return "critical";
-  if (loss >= 2 || (rtt !== null && rtt >= 40)) return "degraded";
-  return "normal";
-}
+const healthState: Record<SeatHealth, State> = { normal: "normal", degraded: "degraded", critical: "critical", unknown: "unknown", unconfigured: "unconfigured" };
 
 function useHeight<T extends HTMLElement>(): [React.RefObject<T>, number] {
   const ref = useRef<T>(null);
@@ -61,16 +43,6 @@ function useHeight<T extends HTMLElement>(): [React.RefObject<T>, number] {
   return [ref, h];
 }
 
-interface SeatData {
-  seat: Seat;
-  t: number[];
-  rtt: (number | null)[];
-  loss: number | null;
-  cur: number | null;
-  state: State;
-  failed?: boolean;
-}
-
 export function useNarrow(): boolean {
   const q = "(max-width: 767px)";
   const [narrow, setNarrow] = useState(() => window.matchMedia(q).matches);
@@ -83,18 +55,62 @@ export function useNarrow(): boolean {
   return narrow;
 }
 
-function latencyHref(seat: Seat, layoutId: string, scenario: string): string {
-  const q = new URLSearchParams({ team: String(seat.team), seat: String(seat.seat), layout: layoutId, ip: seat.address });
-  if (scenario !== "normal") q.set("scenario", scenario);
+interface SeatData {
+  team: number;
+  seat: number;
+  status?: string; // projection status; undefined: no projection seat
+  health: SeatHealth;
+  rtt: number | null;
+  loss: number | null; // % over the last minute of the trend
+  values: (number | null)[];
+  trend: TrendSeat["status"] | "none";
+  address?: string; // operators only (identity values)
+}
+
+// The trend of every seat on one time grid (uPlot needs aligned x values):
+// points are bucketed by the probe interval.
+function grid(seats: TrendSeat[], step: number): { t: number[]; at: Map<string, (number | null)[]> } {
+  let min = Infinity;
+  let max = -Infinity;
+  for (const s of seats)
+    for (const p of s.points) {
+      min = Math.min(min, p[0]);
+      max = Math.max(max, p[0]);
+    }
+  const at = new Map<string, (number | null)[]>();
+  if (!Number.isFinite(min)) return { t: [], at };
+  const start = Math.floor(min / step) * step;
+  const n = Math.min(2000, Math.floor((max - start) / step) + 1);
+  const t = Array.from({ length: n }, (_, i) => start + i * step);
+  for (const s of seats) {
+    const v: (number | null)[] = new Array(n).fill(null);
+    for (const [ts, rtt] of s.points) {
+      const i = Math.floor((ts - start) / step);
+      if (i >= 0 && i < n && rtt !== null) v[i] = rtt;
+    }
+    at.set(`${s.team}-${s.seat}`, v);
+  }
+  return { t, at };
+}
+
+function lossLastMinute(s: TrendSeat | undefined, end: number): number | null {
+  if (!s) return null;
+  const xs = s.points.filter((p) => p[0] > end - 60 && p[2] !== null).map((p) => p[2] as number);
+  return xs.length ? (xs.reduce((a, b) => a + b, 0) / xs.length) * 100 : null;
+}
+
+function latencyHref(ws: string | undefined, d: SeatData): string {
+  const q = new URLSearchParams({ team: String(d.team), seat: String(d.seat) });
+  if (ws) q.set("ws", ws);
   return `#/diag?${q.toString()}`;
 }
 
-function Team({ team, data, perSeat, narrow, layoutId, kiosk }: { team: number; data: SeatData[]; perSeat: boolean; narrow?: boolean; layoutId: string; kiosk?: boolean }) {
+function Team({ team, data, t: times, perSeat, narrow, kiosk, ws }: { team: number; data: SeatData[]; t: number[]; perSeat: boolean; narrow?: boolean; kiosk?: boolean; ws?: string }) {
   const { t } = useTranslation();
-  const f = useFixture();
   const [chartBox, h] = useHeight<HTMLDivElement>();
-  const worst = data.some((d) => d.state === "critical") ? "critical" : data.some((d) => d.state === "degraded") ? "degraded" : "normal";
+  const worst: State = data.some((d) => d.health === "critical") ? "critical" : data.some((d) => d.health === "degraded") ? "degraded" : data.every((d) => d.health === "normal") ? "normal" : "unknown";
   const chartH = Math.max(48, h - 4);
+  const label = (d: SeatData) => t("proto.screen.seat", { seat: d.seat });
   return (
     <section
       className={cn("flex min-h-0 min-w-0 flex-col rounded-md border bg-bg-1", narrow && "h-64", worst === "critical" ? "border-state-critical" : worst === "degraded" ? "border-state-degraded/80" : "border-bg-3")}
@@ -107,35 +123,33 @@ function Team({ team, data, perSeat, narrow, layoutId, kiosk }: { team: number; 
       </header>
       <ul className="grid gap-px px-1 py-0.5">
         {data.map((d, i) => {
-          const label = t("proto.screen.openLatency", { player: d.seat.player, ip: d.seat.address });
+          const state = healthState[d.health];
+          const reading = d.status === undefined || d.health === "unconfigured" ? t("proto.screen.unbound") : d.status === "offline" ? t("proto.ping.reading.lost") : fmtMs(d.rtt);
           const cells = (
             <>
               <span className="h-2 w-2 rounded-full" style={{ background: SEAT_COLORS[i] }} aria-hidden />
-              <span className="text-slate-500" aria-label={t("proto.screen.seat", { seat: d.seat.seat })}>
-                {d.seat.seat}
-              </span>
-              <span className="truncate leading-tight text-slate-200">{d.seat.player}</span>
-              <span className={cn("text-right font-semibold", stateText[d.state])}>{d.seat.bound ? (d.cur === null ? t("proto.ping.reading.lost") : fmtMs(d.cur)) : t("proto.screen.unbound")}</span>
+              <span className="text-slate-500">{d.seat}</span>
+              <span className="truncate leading-tight text-slate-200">{label(d)}</span>
+              <span className={cn("text-right font-semibold", stateText[state])}>{reading}</span>
               <span className="w-[3.6em] text-right text-slate-400">{fmtPct(d.loss, 0)}</span>
-              {/* Address on its own row across name, RTT and loss: never squeezed by a wide RTT. */}
-              <span className="col-span-3 col-start-3 truncate text-[0.82em] leading-tight text-slate-500" data-testid={`seat-${team}-${d.seat.seat}-ip`}>
-                {d.seat.address}
-              </span>
+              {!kiosk && d.address ? (
+                <span className="col-span-3 col-start-3 truncate text-[0.82em] leading-tight text-slate-500" data-testid={`seat-${team}-${d.seat}-ip`}>
+                  {d.address}
+                </span>
+              ) : null}
             </>
           );
           const cls = cn(
             "grid grid-cols-[auto_auto_minmax(0,1fr)_auto_auto] items-center gap-x-1.5 gap-y-0 rounded px-1 text-[clamp(11px,0.72vw,18px)] tabular-nums",
-            d.state === "critical" ? "bg-state-critical/15" : d.state === "degraded" ? "bg-state-degraded/10" : "",
+            d.health === "critical" ? "bg-state-critical/15" : d.health === "degraded" ? "bg-state-degraded/10" : "",
           );
-          // Kiosk is read only: no navigation into the operator console.
+          const title = t("proto.screen.openLatency", { player: label(d), ip: d.address ?? "" });
           return (
-            <li key={d.seat.seat} data-testid={`seat-${team}-${d.seat.seat}`} data-state={d.state}>
+            <li key={d.seat} data-testid={`seat-${team}-${d.seat}`} data-state={state} data-status={d.status ?? "none"} data-trend={d.trend}>
               {kiosk ? (
-                <div className={cls} title={`${d.seat.player} ${d.seat.address}`}>
-                  {cells}
-                </div>
+                <div className={cls}>{cells}</div>
               ) : (
-                <a className={cn(cls, "hover:bg-bg-2 focus-visible:outline focus-visible:outline-1 focus-visible:outline-sky-500")} href={latencyHref(d.seat, layoutId, f.scenario)} title={label} aria-label={label} data-testid={`seat-${team}-${d.seat.seat}-link`}>
+                <a className={cn(cls, "hover:bg-bg-2 focus-visible:outline focus-visible:outline-1 focus-visible:outline-sky-500")} href={latencyHref(ws, d)} title={title} aria-label={title} data-testid={`seat-${team}-${d.seat}-link`}>
                   {cells}
                 </a>
               )}
@@ -147,19 +161,10 @@ function Team({ team, data, perSeat, narrow, layoutId, kiosk }: { team: number; 
         {h > 0 ? (
           perSeat ? (
             data.map((d, i) => (
-              <Chart key={d.seat.seat} t={d.t} unit="ms" compact failed={d.failed} height={Math.max(24, Math.floor(chartH / data.length) - 4)} yMax={120} series={[{ label: d.seat.player, color: SEAT_COLORS[i] ?? "#94A3B8", values: d.rtt }]} />
+              <Chart key={d.seat} t={times} unit="ms" compact height={Math.max(24, Math.floor(chartH / data.length) - 4)} yFloor={50} series={[{ label: label(d), color: SEAT_COLORS[i] ?? "#94A3B8", values: d.values }]} />
             ))
           ) : (
-            <Chart
-              testId={`team-${team}-chart`}
-              t={data[0]?.t ?? []}
-              unit="ms"
-              compact
-              failed={data[0]?.failed}
-              height={chartH}
-              yMax={120}
-              series={data.map((d, i) => ({ label: d.seat.player, color: SEAT_COLORS[i] ?? "#94A3B8", values: d.rtt }))}
-            />
+            <Chart testId={`team-${team}-chart`} t={times} unit="ms" compact height={chartH} yFloor={50} series={data.map((d, i) => ({ label: label(d), color: SEAT_COLORS[i] ?? "#94A3B8", values: d.values }))} />
           )
         ) : null}
       </div>
@@ -167,92 +172,186 @@ function Team({ team, data, perSeat, narrow, layoutId, kiosk }: { team: number; 
   );
 }
 
-function WanStrip({ line }: { line: Line }) {
+interface WanLine {
+  id: string;
+  name: string;
+  quality: string;
+  in: { bps: number | null; points?: { t: string; bps: number | null }[] };
+  out: { bps: number | null; points?: { t: string; bps: number | null }[] };
+}
+
+function WanStrip({ line }: { line: WanLine }) {
   const { t } = useTranslation();
-  const f = useFixture();
-  const time = useTime();
-  const rx = useMemo(() => wanSeries(f, line, "rx", time.from, time.to), [f, line, time.from, time.to]);
-  const tx = useMemo(() => wanSeries(f, line, "tx", time.from, time.to), [f, line, time.from, time.to]);
+  const rx = line.in.points ?? [];
+  const tx = line.out.points ?? [];
+  const times = rx.map((p) => Math.floor(Date.parse(p.t) / 1000));
   return (
-    <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-x-2 rounded-md border border-bg-3 bg-bg-1 px-2 py-0.5" data-testid={`screen-wan-${line.id}`}>
+    <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-x-2 rounded-md border border-bg-3 bg-bg-1 px-2 py-0.5" data-testid={`screen-wan-${line.id}`} data-quality={line.quality}>
       <div className="text-[clamp(11px,0.72vw,18px)] tabular-nums">
-        <div className="font-semibold text-slate-100">
-          {line.name} <span className="font-normal text-slate-400">{line.isp}</span>
-        </div>
+        <div className="font-semibold text-slate-100">{line.name}</div>
         <div className="text-slate-300">
-          <span className="text-sky-400">{t("proto.infra.rx")}</span> {fmtBps(last(rx.v))} <span className="text-pink-400">{t("proto.infra.tx")}</span> {fmtBps(last(tx.v))}
+          <span className="text-sky-400">{t("proto.infra.rx")}</span> {fmtBps(line.in.bps)} <span className="text-pink-400">{t("proto.infra.tx")}</span> {fmtBps(line.out.bps)}
         </div>
       </div>
-      <Chart t={rx.t} unit="bps" compact failed={rx.failed} height={34} series={[{ label: t("proto.infra.rx"), color: "#38BDF8", values: rx.v }, { label: t("proto.infra.tx"), color: "#F472B6", values: tx.v }]} />
+      <Chart t={times} unit="bps" compact failed={line.quality === "source_error"} height={34} series={[{ label: t("proto.infra.rx"), color: "#38BDF8", values: rx.map((p) => p.bps) }, { label: t("proto.infra.tx"), color: "#F472B6", values: times.map((_, i) => tx[i]?.bps ?? null) }]} />
     </div>
   );
 }
 
-export function TournamentScreen({ layoutId, groups, kiosk, actions }: { layoutId: string | null; groups?: number[][] | null; kiosk?: boolean; actions?: ReactNode }) {
+// A data state as one explicit, translated panel (never sample data).
+export function DataState({ status, testId, children }: { status: DataStatus | "unconfigured"; testId?: string; children?: ReactNode }) {
+  const { t } = useTranslation();
+  return (
+    <div className="flex h-full min-h-[12rem] flex-col items-center justify-center gap-2 p-6 text-center text-sm text-slate-400" data-testid={testId ?? "data-state"} data-status={status}>
+      <span className={cn("font-medium", status === "error" || status === "unavailable" ? "text-state-critical" : status === "stale" ? "text-state-stale" : "text-slate-300")}>{t(`live.status.${status}`)}</span>
+      {children}
+    </div>
+  );
+}
+
+function Counts({ label, c, testId }: { label: string; c: HealthCounts; testId: string }) {
+  const { t } = useTranslation();
+  return (
+    <span className="text-[clamp(11px,0.75vw,18px)] text-slate-400" data-testid={testId} data-normal={c.normal} data-degraded={c.degraded} data-critical={c.critical} data-unknown={c.unknown}>
+      {label} <span className="text-state-normal" title={t("status.normal")}>{c.normal}</span>
+      {" / "}
+      <span className="text-state-degraded" title={t("status.degraded")}>{c.degraded}</span>
+      {" / "}
+      <span className="text-state-critical" title={t("status.critical")}>{c.critical}</span>
+      {" / "}
+      <span className="text-slate-400" title={t("status.unknown")}>{c.unknown}</span>
+    </span>
+  );
+}
+
+export interface PreviewStage {
+  layoutId: string;
+  groups: number[][];
+}
+
+export function TournamentScreen({ ws, kiosk, actions, preview }: { ws?: string; kiosk?: boolean; actions?: ReactNode; preview?: PreviewStage }) {
   const { t, i18n } = useTranslation();
-  const f = useFixture();
   const time = useTime();
-  const layout = layoutById(layoutId);
-  const rows = rowsFor(layout, groups);
-  const all = useMemo(() => seats(f, layout), [f, layout]);
+  const now = useNow();
+  const stage = useStage(preview ? undefined : ws);
+  const live = useLive(preview ? undefined : ws);
+  const trend = useTrend(preview ? undefined : ws, "15m");
+  const narrow = useNarrow();
+
+  const layoutId = preview ? preview.layoutId : (stage.data?.stage_layout ?? null);
+  const layout = findLayout(layoutId);
+  const rows = layout ? rowsForLayout(layout, preview ? preview.groups : stage.data?.stage_groups) : [];
+  const tour = domainView<TournamentProjection>(live, "tournament", now);
+  const players = kiosk ? undefined : domainView<{ teams?: { team: number; seats: { seat: number; status: string; entries: { address?: string; status: string }[] }[] }[] }>(live, "players", now);
+  const infra = kiosk ? undefined : domainView<{ snapshot?: { wan?: { lines?: WanLine[] } } }>(live, "infra", now);
+
   const data = useMemo(() => {
     const map = new Map<number, SeatData[]>();
-    for (const s of all) {
-      const ps = pingSeries(f, `seat:${s.team}:${s.seat}`, 7 + (s.seat % 3), time.from, time.to, s.bad);
-      const l = ps.loss.slice(-60).filter((x): x is number => x !== null);
-      const loss = l.length ? (l.reduce((a, b) => a + b, 0) / l.length) * 100 : null;
-      const cur = ps.rtt[ps.rtt.length - 1] ?? null;
-      const d: SeatData = { seat: s, t: ps.t, rtt: ps.rtt, loss, cur, state: s.bound ? seatState(loss, cur, ps.failed) : "unconfigured", failed: ps.failed };
-      map.set(s.team, [...(map.get(s.team) ?? []), d]);
+    if (!layout) return { map, t: [] as number[] };
+    const proj = new Map<string, { status: string; latency_level: string; rtt_ms: number | null }>();
+    for (const tm of tour.body?.teams ?? []) for (const s of tm.seats) proj.set(`${tm.team}-${s.seat}`, s);
+    const addr = new Map<string, string>();
+    for (const tm of players?.body?.teams ?? [])
+      for (const s of tm.seats) {
+        const e = s.entries.find((x) => x.status === s.status && x.address) ?? s.entries.find((x) => x.address);
+        if (e?.address) addr.set(`${tm.team}-${s.seat}`, e.address);
+      }
+    const ts = trend.data?.seats ?? [];
+    const byKey = new Map(ts.map((s) => [`${s.team}-${s.seat}`, s]));
+    const step = Math.max(1, trend.data?.step_seconds ?? 5);
+    const g = grid(ts, step);
+    const end = trend.data ? Date.parse(trend.data.end) / 1000 : 0;
+    // Stale projection: shown as last known, but no seat counts as healthy.
+    const stale = tour.status !== "valid";
+    for (const team of layout.groups.flat()) {
+      const list: SeatData[] = [];
+      for (let seat = 1; seat <= layout.teamSize; seat++) {
+        const k = `${team}-${seat}`;
+        const p = proj.get(k);
+        const tr = byKey.get(k);
+        const h = seatHealth(p?.status, p?.latency_level);
+        list.push({
+          team,
+          seat,
+          status: p?.status,
+          health: !p ? "unknown" : stale && h === "normal" ? "unknown" : h,
+          rtt: p?.rtt_ms ?? null,
+          loss: lossLastMinute(tr, end),
+          values: g.at.get(k) ?? new Array(g.t.length).fill(null),
+          trend: tr?.status ?? "none",
+          address: addr.get(k),
+        });
+      }
+      map.set(team, list);
     }
-    return map;
-  }, [all, f, time.from, time.to]);
-  const seatStates = [...data.values()].flat().map((d) => d.state);
-  const infra = infraStates(f);
-  const count = (xs: State[], s: State) => xs.filter((x) => x === s).length;
-  const narrow = useNarrow();
+    return { map, t: g.t };
+  }, [layout, tour.body, tour.status, players?.body, trend.data]);
+
+  const seatCounts = countHealth([...data.map.values()].flat().map((d) => d.health));
+  const infraCounts: HealthCounts = { normal: stage.data?.infra_up ?? 0, degraded: 0, critical: stage.data?.infra_down ?? 0, unknown: stage.data?.infra_unknown ?? 0, unconfigured: 0 };
   const clock = new Date(time.now * 1000).toLocaleTimeString(i18n.language, { hour12: false });
+
+  const stageStatus = preview ? "valid" : statusOf(stage);
+  if (!preview && stageStatus !== "valid") return <DataState status={stageStatus} testId="tournament-state" />;
+  if (!layout) {
+    return (
+      <div className="flex h-full min-h-0 flex-col" data-testid="tournament-screen" data-layout="" data-kiosk={kiosk ? "true" : "false"}>
+        {actions ? <div className="flex justify-end p-1.5">{actions}</div> : null}
+        <DataState status="unconfigured" testId="tournament-unconfigured">
+          <span className="text-xs">{t("live.stage.unconfiguredHint")}</span>
+        </DataState>
+      </div>
+    );
+  }
+  // The seat runtime has another stage than the event (D-R03 blocks this at
+  // Apply; seen only while a change is being applied).
+  const mismatch = !preview && tour.body && tour.body.layout !== layout.id;
   return (
-    <div className="flex h-full min-h-0 flex-col gap-1 p-1.5" data-testid="tournament-screen" data-layout={layout.id} data-kiosk={kiosk ? "true" : "false"}>
+    <div className="flex h-full min-h-0 flex-col gap-1 p-1.5" data-testid="tournament-screen" data-layout={layout.id} data-kiosk={kiosk ? "true" : "false"} data-seats={tour.status} data-trend={statusOf(trend)}>
       <header className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-md border border-bg-3 bg-bg-1 px-3 py-1">
         <h1 className="text-[clamp(14px,1.1vw,30px)] font-semibold text-slate-100" data-testid="screen-title">
           {t(`proto.layouts.${layout.id}` as "proto.layouts.match-5v5")}
         </h1>
-        <span className="text-[clamp(11px,0.75vw,18px)] text-slate-400" data-testid="screen-infra-health">
-          {t("proto.screen.infraHealth")}{" "}
-          <span className="text-state-normal">{count(infra, "normal")}</span>
-          {" / "}
-          <span className="text-state-degraded">{count(infra, "degraded") + count(infra, "stale")}</span>
-          {" / "}
-          <span className="text-state-critical">{count(infra, "critical")}</span>
-        </span>
-        <span className="text-[clamp(11px,0.75vw,18px)] text-slate-400" data-testid="screen-player-health">
-          {t("proto.screen.playerHealth")}{" "}
-          <span className="text-state-normal">{count(seatStates, "normal")}</span>
-          {" / "}
-          <span className="text-state-degraded">{count(seatStates, "degraded")}</span>
-          {" / "}
-          <span className="text-state-critical">{count(seatStates, "critical")}</span>
-        </span>
+        {preview ? (
+          <span className="rounded border border-sky-500/50 px-1.5 text-xs text-sky-300" data-testid="screen-preview">
+            {t("live.stage.preview")}
+          </span>
+        ) : (
+          <>
+            <Counts label={t("proto.screen.infraHealth")} c={infraCounts} testId="screen-infra-health" />
+            <Counts label={t("proto.screen.playerHealth")} c={seatCounts} testId="screen-player-health" />
+          </>
+        )}
         <span className="ml-auto inline-flex items-center gap-2">
-          <SampleBadge />
-          <span className="rounded border border-state-normal/50 px-1.5 text-[clamp(11px,0.7vw,16px)] text-state-normal">{t("proto.time.live")}</span>
+          {!preview && tour.status !== "valid" ? (
+            <span className="rounded border border-state-stale/60 px-1.5 text-[clamp(11px,0.7vw,16px)] text-state-stale" data-testid="screen-seats-status" data-status={tour.status}>
+              {t(`live.status.${tour.status}`)}
+            </span>
+          ) : null}
+          {!preview ? <span className="rounded border border-state-normal/50 px-1.5 text-[clamp(11px,0.7vw,16px)] text-state-normal">{t("proto.time.live")}</span> : null}
           <span className="text-[clamp(13px,1vw,26px)] font-semibold tabular-nums text-slate-100" data-testid="screen-clock">
             {clock}
           </span>
           {actions}
         </span>
       </header>
-      <div className="grid gap-1" style={{ gridTemplateColumns: `repeat(${narrow ? 1 : f.lines.length}, minmax(0, 1fr))` }} data-testid="screen-traffic" aria-label={t("proto.screen.traffic")}>
-        {f.lines.map((l) => (
-          <WanStrip key={l.id} line={l} />
-        ))}
-      </div>
+      {mismatch ? (
+        <p className="rounded border border-state-degraded/60 px-2 py-0.5 text-xs text-state-degraded" data-testid="screen-stage-mismatch">
+          {t("live.stage.mismatch")}
+        </p>
+      ) : null}
+      {!kiosk && !preview && infra?.body?.snapshot?.wan?.lines?.length ? (
+        <div className="grid gap-1" style={{ gridTemplateColumns: `repeat(${narrow ? 1 : infra.body.snapshot.wan.lines.length}, minmax(0, 1fr))` }} data-testid="screen-traffic" aria-label={t("proto.screen.traffic")}>
+          {infra.body.snapshot.wan.lines.map((l) => (
+            <WanStrip key={l.id} line={l} />
+          ))}
+        </div>
+      ) : null}
       <div className="grid min-h-0 flex-1 gap-1" style={narrow ? undefined : { gridTemplateRows: `repeat(${rows.length}, minmax(0, 1fr))` }}>
         {rows.map((row, ri) => (
           <div key={ri} className={cn("grid min-h-0 gap-1", narrow && "grid-cols-2")} style={narrow ? undefined : { gridTemplateColumns: `repeat(${row.length}, minmax(0, 1fr))` }} data-testid={`screen-row-${ri}`}>
             {row.map((team) => (
-              <Team key={team} team={team} data={data.get(team) ?? []} perSeat={layout.kind === "match"} narrow={narrow} layoutId={layout.id} kiosk={kiosk} />
+              <Team key={team} team={team} data={data.map.get(team) ?? []} t={data.t} perSeat={layout.kind === "match"} narrow={narrow} kiosk={kiosk || !!preview} ws={ws} />
             ))}
           </div>
         ))}
