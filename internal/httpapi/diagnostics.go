@@ -24,6 +24,7 @@ func diagnosticsRoutes(s *Server) []Route {
 		{Method: "POST", Path: "/api/v2/workspaces/{ws}/diagnostics/dhcp/refresh", Scope: ScopeWorkspace, Action: auth.ActionDiagnosticsRun, Handler: s.dhcpRefresh},
 		{Method: "POST", Path: "/api/v2/workspaces/{ws}/diagnostics/dhcp/leases", Scope: ScopeWorkspace, Action: auth.ActionDiagnosticsRun, Handler: s.dhcpLeases},
 		{Method: "POST", Path: "/api/v2/workspaces/{ws}/diagnostics/dhcp/test", Scope: ScopeWorkspace, Action: auth.ActionDiagnosticsRun, Handler: s.dhcpTest},
+		{Method: "POST", Path: "/api/v2/workspaces/{ws}/diagnostics/dhcp/ssh-hostkey/probe", Scope: ScopeWorkspace, Action: auth.ActionDiagnosticsRun, Handler: s.dhcpProbeHostKey},
 		{Method: "GET", Path: "/api/v2/workspaces/{ws}/diagnostics/iperf", Scope: ScopeWorkspace, Action: auth.ActionDiagnosticsRun, Handler: s.iperfView},
 		{Method: "POST", Path: "/api/v2/workspaces/{ws}/diagnostics/iperf", Scope: ScopeWorkspace, Action: auth.ActionDiagnosticsRun, Handler: s.iperfStart},
 		{Method: "GET", Path: "/api/v2/workspaces/{ws}/diagnostics/iperf/{id}", Scope: ScopeWorkspace, Action: auth.ActionDiagnosticsRun, Handler: s.iperfTask},
@@ -40,11 +41,20 @@ func dhcpError(err error) error {
 	switch e.Code {
 	case dhcp.ErrBusy:
 		return apperr.Reasoned(apperr.CodeConflict, e.Code, "dhcp read in progress", nil)
+	case dhcp.ErrRateLimited:
+		return apperr.Reasoned(apperr.CodeRateLimited, e.Code, "dhcp device session rate limit active", e.Params)
+	case dhcp.ErrScopeChanged:
+		return apperr.Reasoned(apperr.CodeConflict, e.Code, "dhcp scope changed during read", nil)
+	case dhcp.ErrWorkspaceInactive:
+		return apperr.Reasoned(apperr.CodeConflict, e.Code, "workspace is not active", nil)
+	case "dhcp_address_invalid", "dhcp_port_invalid":
+		return apperr.Reasoned(apperr.CodeBadRequest, e.Code, "invalid dhcp probe target", nil)
 	case dhcp.ErrNotConfigured:
 		return apperr.Reasoned(apperr.CodeUnavailable, e.Code, "dhcp source not configured", nil)
 	}
-	// Device failures are reported with their code only (no device text).
-	return apperr.Reasoned(apperr.CodeUnavailable, e.Code, "dhcp source failed", nil)
+	// Device failures are reported with their stable code and safe structured
+	// params only (no device text, no secrets).
+	return apperr.Reasoned(apperr.CodeUnavailable, e.Code, "dhcp source failed", e.Params)
 }
 
 func (s *Server) dhcpService() (*dhcp.Service, error) {
@@ -60,6 +70,21 @@ func (s *Server) dhcpRead(w http.ResponseWriter, r *http.Request, rc *requestCon
 		return err
 	}
 	v, err := svc.Dashboard(r.Context(), rc.ws, force)
+	if force {
+		result := "success"
+		detail := map[string]any{"code": dhcp.CodeOf(err)}
+		if err != nil {
+			result = "failure"
+		} else {
+			detail["state"] = v.State
+			detail["cached"] = v.Cached
+			detail["rate_limited"] = v.RateLimited
+			if v.Error != "" {
+				detail["code"] = v.Error
+			}
+		}
+		s.auditDiag(r.Context(), rc, "diagnostics.dhcp.refresh", result, detail)
+	}
 	if err != nil {
 		return dhcpError(err)
 	}
@@ -81,10 +106,20 @@ func (s *Server) dhcpLeases(w http.ResponseWriter, r *http.Request, rc *requestC
 		return err
 	}
 	l, err := svc.Leases(r.Context(), rc.ws)
+	result := "success"
+	detail := map[string]any{"code": dhcp.CodeOf(err)}
+	if err != nil {
+		result = "failure"
+	} else {
+		detail["bindings"] = len(l.Bindings)
+		detail["arp"] = len(l.ARP)
+		detail["cached"] = l.Cached
+		detail["rate_limited"] = l.RateLimited
+	}
+	s.auditDiag(r.Context(), rc, "diagnostics.dhcp.leases", result, detail)
 	if err != nil {
 		return dhcpError(err)
 	}
-	s.auditDiag(r.Context(), rc, "diagnostics.dhcp.leases", "success", map[string]any{"bindings": len(l.Bindings), "arp": len(l.ARP)})
 	writeJSON(w, http.StatusOK, envelope{Data: l})
 	return nil
 }
@@ -100,6 +135,37 @@ func (s *Server) dhcpTest(w http.ResponseWriter, r *http.Request, rc *requestCon
 		result = "failure"
 	}
 	s.auditDiag(r.Context(), rc, "diagnostics.dhcp.test", result, map[string]any{"code": dhcp.CodeOf(err)})
+	if err != nil {
+		return dhcpError(err)
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: res})
+	return nil
+}
+
+func (s *Server) dhcpProbeHostKey(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
+	svc, err := s.dhcpService()
+	if err != nil {
+		return err
+	}
+	var req *dhcp.HostKeyProbeRequest
+	if r.Body != nil && r.ContentLength != 0 {
+		var body dhcp.HostKeyProbeRequest
+		if err := decodeJSON(r, w, &body); err != nil {
+			return err
+		}
+		req = &body
+	}
+	res, err := svc.ProbeHostKey(r.Context(), rc.ws, req)
+	result := "success"
+	detail := map[string]any{"code": dhcp.CodeOf(err)}
+	if err != nil {
+		result = "failure"
+	} else {
+		detail["status"] = res.Status
+		detail["key_type"] = res.KeyType
+		detail["fingerprint_sha256"] = res.FingerprintSHA256
+	}
+	s.auditDiag(r.Context(), rc, "diagnostics.dhcp.ssh_hostkey_probe", result, detail)
 	if err != nil {
 		return dhcpError(err)
 	}

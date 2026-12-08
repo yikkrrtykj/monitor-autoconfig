@@ -18,49 +18,110 @@ import (
 
 // Source kinds.
 const (
+	KindCiscoSSH    = "cisco_ssh"
 	KindCiscoTelnet = "cisco_telnet"
 	KindKea         = "kea"
 )
 
 // Config is one Workspace's DHCP source with its opened secrets.
 type Config struct {
-	Kind           string
-	Address        string // Cisco core switch management address
-	Port           int    // Telnet port (default 23)
-	URL            string // Kea Control Agent URL
-	Credentials    Credentials
-	RefreshSeconds int
+	Kind                string
+	Address             string // Cisco core switch management IP or host
+	Port                int    // SSH port (default 22) or Telnet port (default 23)
+	URL                 string // Kea Control Agent URL
+	Credentials         Credentials
+	SSHHostKey          string // Trusted OpenSSH public key or SHA256:... fingerprint
+	SSHLegacyAlgorithms bool   // Explicit per-device opt-in for legacy Cisco IOS SSH algorithms
+	RefreshSeconds      int
+}
+
+func isValidCiscoHost(raw string) bool {
+	host := strings.TrimSpace(raw)
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	if a, err := netip.ParseAddr(host); err == nil {
+		return a.IsValid()
+	}
+	host = strings.TrimSuffix(host, ".")
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return false
+		}
+		if lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(lbl); i++ {
+			c := lbl[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // Validate checks a configuration (without secrets) the way pre-flight
 // reports it: a stable code per problem.
 func Validate(kind, address string, port int, rawURL, username string, refresh int) []string {
+	return ValidateConfig(Config{
+		Kind:           kind,
+		Address:        address,
+		Port:           port,
+		URL:            rawURL,
+		Credentials:    Credentials{Username: username},
+		RefreshSeconds: refresh,
+	})
+}
+
+// ValidateConfig checks a full DHCP configuration (without password secrets)
+// the way pre-flight reports it: a stable code per problem.
+func ValidateConfig(cfg Config) []string {
 	var out []string
-	switch kind {
+	switch cfg.Kind {
 	case "":
 		return nil
-	case KindCiscoTelnet:
-		if a, err := netip.ParseAddr(address); err != nil || !a.Is4() {
+	case KindCiscoSSH:
+		if !isValidCiscoHost(cfg.Address) {
 			out = append(out, "dhcp_address_invalid")
 		}
-		if port != 0 && (port < 1 || port > 65535) {
+		if cfg.Port != 0 && (cfg.Port < 1 || cfg.Port > 65535) {
 			out = append(out, "dhcp_port_invalid")
 		}
-		if !ValidCredential(username) || len(username) > 128 {
+		if strings.TrimSpace(cfg.Credentials.Username) == "" {
+			out = append(out, ErrNoUsername)
+		} else if !ValidCredential(cfg.Credentials.Username) || len(cfg.Credentials.Username) > 128 {
+			out = append(out, "dhcp_username_invalid")
+		}
+		if strings.TrimSpace(cfg.SSHHostKey) != "" && !ValidateSSHHostKey(cfg.SSHHostKey) {
+			out = append(out, "dhcp_host_key_invalid")
+		}
+	case KindCiscoTelnet:
+		if a, err := netip.ParseAddr(cfg.Address); err != nil || !a.Is4() {
+			out = append(out, "dhcp_address_invalid")
+		}
+		if cfg.Port != 0 && (cfg.Port < 1 || cfg.Port > 65535) {
+			out = append(out, "dhcp_port_invalid")
+		}
+		if !ValidCredential(cfg.Credentials.Username) || len(cfg.Credentials.Username) > 128 {
 			out = append(out, "dhcp_username_invalid")
 		}
 	case KindKea:
-		u, err := url.Parse(rawURL)
+		u, err := url.Parse(cfg.URL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 			out = append(out, "dhcp_url_invalid")
 		}
-		if !ValidCredential(username) || len(username) > 128 {
+		if !ValidCredential(cfg.Credentials.Username) || len(cfg.Credentials.Username) > 128 {
 			out = append(out, "dhcp_username_invalid")
 		}
 	default:
 		out = append(out, "dhcp_kind_unknown")
 	}
-	if refresh != 0 && (refresh < MinIntervalSeconds || refresh > 3600) {
+	if cfg.RefreshSeconds != 0 && (cfg.RefreshSeconds < MinIntervalSeconds || cfg.RefreshSeconds > 3600) {
 		out = append(out, "dhcp_refresh_invalid")
 	}
 	return out
@@ -123,10 +184,11 @@ type Leases struct {
 
 // TestResult is a login test.
 type TestResult struct {
-	Login          bool  `json:"login"`
-	Privileged     bool  `json:"privileged"`
-	PrivilegeLevel *int  `json:"privilege_level"`
-	LatencyMs      int64 `json:"latency_ms"`
+	Login              bool   `json:"login"`
+	Privileged         bool   `json:"privileged"`
+	PrivilegeLevel     *int   `json:"privilege_level"`
+	LatencyMs          int64  `json:"latency_ms"`
+	HostKeyFingerprint string `json:"host_key_fingerprint,omitempty"`
 }
 
 // Reader reads one DHCP server.
@@ -139,27 +201,23 @@ type Reader interface {
 // Dialer opens TCP connections (tests replace it).
 type Dialer func(ctx context.Context, network, addr string) (net.Conn, error)
 
-// cisco reads a Cisco IOS/IOS-XE DHCP server over Telnet.
+// cisco reads a Cisco IOS/IOS-XE DHCP server over SSH or Telnet using the
+// unified CLI prompt, enable, paging and parser logic.
 type cisco struct {
 	cfg  Config
 	dial Dialer
 	step time.Duration
 }
 
-func (c cisco) open(ctx context.Context) (*session, error) {
-	port := c.cfg.Port
-	if port == 0 {
-		port = 23
+func (c cisco) open(ctx context.Context) (*cliSession, error) {
+	switch c.cfg.Kind {
+	case KindCiscoSSH:
+		return openSSHSession(ctx, c.dial, c.cfg, c.step)
+	case KindCiscoTelnet:
+		return openTelnetSession(ctx, c.dial, c.cfg, c.step)
+	default:
+		return nil, fail(ErrNotConfigured, fmt.Sprint(c.cfg.Kind))
 	}
-	s, err := dialSession(ctx, c.dial, c.cfg.Address, port, c.step)
-	if err != nil {
-		return nil, err
-	}
-	if err := login(s, c.cfg.Credentials); err != nil {
-		s.close()
-		return nil, err
-	}
-	return s, nil
 }
 
 func (c cisco) Dashboard(ctx context.Context) (Dashboard, error) {
@@ -178,7 +236,7 @@ func (c cisco) Dashboard(ctx context.Context) (Dashboard, error) {
 	if unsupported.MatchString(poolOut) {
 		return Dashboard{}, fail(ErrUnsupported, "show ip dhcp pool")
 	}
-	d := Dashboard{Kind: KindCiscoTelnet, Warnings: []string{}}
+	d := Dashboard{Kind: c.cfg.Kind, Warnings: []string{}}
 	optional := map[string]string{}
 	for _, kv := range [][2]string{{"conflicts", "show ip dhcp conflict"}, {"statistics", "show ip dhcp server statistics"},
 		{"excluded", "show running-config | include ^ip dhcp excluded-address"}} {
@@ -247,6 +305,9 @@ func (c cisco) Test(ctx context.Context) (TestResult, error) {
 		return TestResult{}, err
 	}
 	r := TestResult{Login: true, LatencyMs: time.Since(start).Milliseconds()}
+	if c.cfg.Kind == KindCiscoSSH {
+		r.HostKeyFingerprint = CanonicalHostKeyFingerprint(c.cfg.SSHHostKey)
+	}
 	if n, ok := privilege(out); ok {
 		r.PrivilegeLevel, r.Privileged = &n, n == 15
 	}
@@ -494,7 +555,7 @@ func (k kea) Test(ctx context.Context) (TestResult, error) {
 // NewReader returns the reader of cfg.
 func NewReader(cfg Config, dial Dialer, step time.Duration) (Reader, error) {
 	switch cfg.Kind {
-	case KindCiscoTelnet:
+	case KindCiscoSSH, KindCiscoTelnet:
 		return cisco{cfg: cfg, dial: dial, step: step}, nil
 	case KindKea:
 		tr := &http.Transport{Proxy: nil, ResponseHeaderTimeout: step, MaxResponseHeaderBytes: 64 << 10}

@@ -41,7 +41,11 @@ export interface DHCPView {
   collection_ms: number;
   cached: boolean;
   refreshing: boolean;
+  rate_limited?: boolean;
+  retry_after_seconds?: number;
   refresh_seconds: number;
+  ssh_host_key_status?: "trusted" | "untrusted" | "mismatch";
+  ssh_host_key_fingerprint?: string;
   error?: string;
   error_at?: string;
 }
@@ -56,6 +60,9 @@ export interface DHCPLeases {
   arp: DHCPBinding[] | null;
   arp_warning?: string;
   captured_at: string;
+  cached?: boolean;
+  rate_limited?: boolean;
+  retry_after_seconds?: number;
 }
 
 export interface DHCPTest {
@@ -63,6 +70,23 @@ export interface DHCPTest {
   privileged: boolean;
   privilege_level: number | null;
   latency_ms: number;
+  host_key_fingerprint?: string;
+}
+
+export interface DHCPHostKeyProbeRequest {
+  address?: string;
+  port?: number;
+  ssh_legacy_algorithms?: boolean;
+}
+
+export interface DHCPHostKeyProbe {
+  address: string;
+  port: number;
+  key_type: string;
+  fingerprint_sha256: string;
+  public_key: string;
+  status: "untrusted" | "matched" | "mismatch";
+  trusted_fingerprint?: string;
 }
 
 const base = (ws: string) => `/api/v2/workspaces/${encodeURIComponent(ws)}/diagnostics`;
@@ -86,7 +110,10 @@ export function useDHCPActions(ws: string | undefined) {
   });
   const leases = useMutation({ mutationFn: () => api<DHCPLeases>("POST", `${base(ws ?? "")}/dhcp/leases`) });
   const test = useMutation({ mutationFn: () => api<DHCPTest>("POST", `${base(ws ?? "")}/dhcp/test`) });
-  return { refresh, leases, test };
+  const probeHostKey = useMutation({
+    mutationFn: (req?: DHCPHostKeyProbeRequest) => api<DHCPHostKeyProbe>("POST", `${base(ws ?? "")}/dhcp/ssh-hostkey/probe`, req),
+  });
+  return { refresh, leases, test, probeHostKey };
 }
 
 export interface IPerfServer {

@@ -533,6 +533,22 @@ func writeError(w http.ResponseWriter, id string, err *apperr.Error) {
 	if err.Code == apperr.CodeUnauthenticated {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="monitor"`)
 	}
+	if err.Code == apperr.CodeRateLimited {
+		switch sec := err.Params["retry_after_seconds"].(type) {
+		case int:
+			if sec > 0 {
+				w.Header().Set("Retry-After", strconv.Itoa(sec))
+			}
+		case int64:
+			if sec > 0 {
+				w.Header().Set("Retry-After", strconv.FormatInt(sec, 10))
+			}
+		case float64:
+			if int(sec) > 0 {
+				w.Header().Set("Retry-After", strconv.Itoa(int(sec)))
+			}
+		}
+	}
 	writeJSON(w, err.Status(), body)
 }
 

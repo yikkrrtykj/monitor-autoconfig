@@ -30,10 +30,9 @@ STACKWISE_TARGETS_FILE="${STACKWISE_TARGETS_FILE:-/etc/prometheus/targets/topolo
 # 和手工 ISP_PING 一起进 infra-isp-ping。
 ISP_TARGETS_FILE="${ISP_TARGETS_FILE:-/etc/prometheus/targets/topology/isp_targets.json}"
 SCRAPE_INTERVAL="${PROMETHEUS_SCRAPE_INTERVAL:-10s}"
-# 选手 ICMP 单独的采集间隔：比全局更密（默认 2s，V2.0-D F02；此前 5s）。
-# blackbox 对 64 名选手 x 3 个 Workspace 2s 一轮约 96 次/秒，负载可以忽略；
-# V2 按探测实际覆盖的时间计算覆盖率，5s 与 2s 混合的窗口不会误判。
-PLAYER_PING_SCRAPE_INTERVAL="${PLAYER_PING_SCRAPE_INTERVAL:-2s}"
+# 选手 ICMP 单独的采集间隔：比全局更密（默认 5s），纠纷回查的时间分辨率翻倍。
+# blackbox 对几十个选手目标 5s 一轮的负载可以忽略，被探测的选手机器无感知。
+PLAYER_PING_SCRAPE_INTERVAL="${PLAYER_PING_SCRAPE_INTERVAL:-5s}"
 # 基础设施 ICMP（core/dist/fw/isp/srv）的采集间隔。默认 2s，配合 bridge 的
 # device-down watcher 可更贴近 10s 阈值发出离线告警。
 INFRA_PING_SCRAPE_INTERVAL="${INFRA_PING_SCRAPE_INTERVAL:-2s}"

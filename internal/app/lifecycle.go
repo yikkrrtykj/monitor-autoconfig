@@ -26,6 +26,9 @@ func (a *App) withdrawLifecycle(ctx context.Context, lc workspace.Lifecycle) {
 	if a.Ping != nil {
 		a.applyMonitorFile(ctx)
 	}
+	if a.DHCP != nil {
+		a.DHCP.Invalidate(lc.WorkspaceID)
+	}
 	if a.Snapshots != nil {
 		a.Snapshots.Notify(lc.WorkspaceID)
 	}

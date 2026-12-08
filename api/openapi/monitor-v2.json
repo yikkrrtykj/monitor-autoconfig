@@ -5611,6 +5611,9 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          },
           "500": {
             "$ref": "#/components/responses/Error"
           },
@@ -5675,6 +5678,9 @@
             "$ref": "#/components/responses/Error"
           },
           "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
             "$ref": "#/components/responses/Error"
           },
           "500": {
@@ -5743,6 +5749,9 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          },
           "500": {
             "$ref": "#/components/responses/Error"
           },
@@ -5807,6 +5816,88 @@
             "$ref": "#/components/responses/Error"
           },
           "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "diagnostics.run",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/workspaces/{ws}/diagnostics/dhcp/ssh-hostkey/probe": {
+      "post": {
+        "operationId": "probeDHCPSSHHostKey",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DHCPHostKeyProbeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DHCPHostKeyProbe"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
             "$ref": "#/components/responses/Error"
           },
           "500": {
@@ -10266,6 +10357,7 @@
                     "type": "string",
                     "enum": [
                       "",
+                      "cisco_ssh",
                       "cisco_telnet",
                       "kea"
                     ]
@@ -10287,6 +10379,12 @@
                   },
                   "enable_password": {
                     "$ref": "#/components/schemas/ConfigSecret"
+                  },
+                  "ssh_host_key": {
+                    "type": "string"
+                  },
+                  "ssh_legacy_algorithms": {
+                    "type": "boolean"
                   },
                   "refresh_seconds": {
                     "type": "integer"
@@ -11359,8 +11457,25 @@
           "refreshing": {
             "type": "boolean"
           },
+          "rate_limited": {
+            "type": "boolean"
+          },
+          "retry_after_seconds": {
+            "type": "integer"
+          },
           "refresh_seconds": {
             "type": "integer"
+          },
+          "ssh_host_key_status": {
+            "type": "string",
+            "enum": [
+              "trusted",
+              "untrusted",
+              "mismatch"
+            ]
+          },
+          "ssh_host_key_fingerprint": {
+            "type": "string"
           },
           "error": {
             "type": "string"
@@ -11434,6 +11549,15 @@
           },
           "captured_at": {
             "type": "string"
+          },
+          "cached": {
+            "type": "boolean"
+          },
+          "rate_limited": {
+            "type": "boolean"
+          },
+          "retry_after_seconds": {
+            "type": "integer"
           }
         },
         "additionalProperties": false,
@@ -11460,6 +11584,9 @@
           },
           "latency_ms": {
             "type": "integer"
+          },
+          "host_key_fingerprint": {
+            "type": "string"
           }
         },
         "additionalProperties": false,
@@ -11468,6 +11595,61 @@
           "privileged",
           "privilege_level",
           "latency_ms"
+        ]
+      },
+      "DHCPHostKeyProbeRequest": {
+        "type": "object",
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer"
+          },
+          "ssh_legacy_algorithms": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "DHCPHostKeyProbe": {
+        "type": "object",
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer"
+          },
+          "key_type": {
+            "type": "string"
+          },
+          "fingerprint_sha256": {
+            "type": "string"
+          },
+          "public_key": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "untrusted",
+              "matched",
+              "mismatch"
+            ]
+          },
+          "trusted_fingerprint": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "address",
+          "port",
+          "key_type",
+          "fingerprint_sha256",
+          "public_key",
+          "status"
         ]
       },
       "IPerfServer": {

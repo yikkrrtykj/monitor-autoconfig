@@ -291,3 +291,184 @@ func TestRealPrometheusPing(t *testing.T) {
 	}
 	fmt.Printf("B3 real Prometheus ping violations: %d\n", violations)
 }
+
+// TestRealPrometheusDR06MixedCadence verifies D-R06 against a real backfilled
+// Prometheus TSDB (V1 5 s, V2 2 s, 5 s -> 2 s, 2 s -> 5 s, missing scrapes
+// at 4 s / 6 s intervals, explicit up == 0 scrape failure vs probe failure, and
+// authorization NotBefore windowing on address reuse).
+func TestRealPrometheusDR06MixedCadence(t *testing.T) {
+	rel := os.Getenv("MONITOR_V2_PROM_RELEASE")
+	if rel == "" {
+		t.Skip("MONITOR_V2_PROM_RELEASE not set")
+	}
+	t0 := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	om := filepath.Join(dir, "dr06.om")
+	f, err := os.Create(om)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := bufio.NewWriter(f)
+	lines := map[string][]string{}
+	emit := func(name, labels string, at time.Time, v float64) {
+		lines[name] = append(lines[name], fmt.Sprintf("%s{%s} %g %.3f", name, labels, v, float64(at.UnixMilli())/1000))
+	}
+	emitProbe := func(ip string, at time.Time, upOK, probeOK bool) {
+		l := fmt.Sprintf(`job="player-ping",instance=%q,team="1",seat="1"`, ip)
+		if !upOK {
+			emit("up", l, at, 0)
+			return
+		}
+		emit("up", l, at, 1)
+		if probeOK {
+			emit("probe_success", l, at, 1)
+			emit("probe_icmp_duration_seconds", l+`,phase="rtt"`, at, 0.008)
+		} else {
+			emit("probe_success", l, at, 0)
+			emit("probe_icmp_duration_seconds", l+`,phase="rtt"`, at, 0)
+		}
+	}
+
+	start := t0.Add(-5 * time.Minute).Add(500 * time.Millisecond)
+	mid := t0.Add(-150 * time.Second).Add(500 * time.Millisecond)
+	// 1. 10.9.2.1: steady V1 5 s.
+	for at := start; at.Before(t0); at = at.Add(5 * time.Second) {
+		emitProbe("10.9.2.1", at, true, true)
+	}
+	// 2. 10.9.2.2: steady V2 2 s.
+	for at := start; at.Before(t0); at = at.Add(2 * time.Second) {
+		emitProbe("10.9.2.2", at, true, true)
+	}
+	// 3. 10.9.2.3: mixed 5 s -> 2 s.
+	for at := start; at.Before(mid); at = at.Add(5 * time.Second) {
+		emitProbe("10.9.2.3", at, true, true)
+	}
+	for at := mid; at.Before(t0); at = at.Add(2 * time.Second) {
+		emitProbe("10.9.2.3", at, true, true)
+	}
+	// 4. 10.9.2.4: mixed 2 s -> 5 s.
+	for at := start; at.Before(mid); at = at.Add(2 * time.Second) {
+		emitProbe("10.9.2.4", at, true, true)
+	}
+	for at := mid; at.Before(t0); at = at.Add(5 * time.Second) {
+		emitProbe("10.9.2.4", at, true, true)
+	}
+	// 5. 10.9.2.5: 2 s stream missing every second sample (4 s gaps -> ~50% coverage).
+	for at := start; at.Before(t0); at = at.Add(4 * time.Second) {
+		emitProbe("10.9.2.5", at, true, true)
+	}
+	// 6. 10.9.2.6: 2 s stream missing 2/3 samples (6 s gaps -> ~33% coverage).
+	for at := start; at.Before(t0); at = at.Add(6 * time.Second) {
+		emitProbe("10.9.2.6", at, true, true)
+	}
+	// 7. 10.9.2.7: 2 s stream with one explicit up == 0 scrape failure followed by 3 probe failures.
+	for at := start; at.Before(t0); at = at.Add(2 * time.Second) {
+		switch {
+		case at.Equal(t0.Add(-7500 * time.Millisecond)):
+			emitProbe("10.9.2.7", at, false, false)
+		case !at.Before(t0.Add(-5500 * time.Millisecond)):
+			emitProbe("10.9.2.7", at, true, false)
+		default:
+			emitProbe("10.9.2.7", at, true, true)
+		}
+	}
+	// 8. 10.9.2.8: address reuse stream cut at NotBefore = t0 - 60 s (~20% coverage).
+	for at := start; at.Before(t0); at = at.Add(2 * time.Second) {
+		emitProbe("10.9.2.8", at, true, true)
+	}
+
+	names := make([]string, 0, len(lines))
+	for n := range lines {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		fmt.Fprintf(w, "# TYPE %s gauge\n", n)
+		for _, l := range lines[n] {
+			fmt.Fprintln(w, l)
+		}
+	}
+	fmt.Fprintln(w, "# EOF")
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if out, err := exec.Command(filepath.Join(rel, "promtool"), "tsdb", "create-blocks-from", "openmetrics", om, filepath.Join(dir, "data")).CombinedOutput(); err != nil {
+		t.Fatalf("promtool: %v %s", err, out)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	cfg := filepath.Join(dir, "prometheus.yml")
+	if err := os.WriteFile(cfg, []byte("global:\n  scrape_interval: 1m\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(filepath.Join(rel, "prometheus"), "--config.file="+cfg, "--storage.tsdb.path="+filepath.Join(dir, "data"),
+		"--storage.tsdb.retention.time=100y", "--web.listen-address="+addr, "--log.level=warn")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	base := "http://" + addr
+	for k := 0; k < 120; k++ {
+		if resp, err := http.Get(base + "/-/ready"); err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == 200 {
+				break
+			}
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	client, err := prom.NewClient(base, infra.ClientLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	ips := []string{"10.9.2.1", "10.9.2.2", "10.9.2.3", "10.9.2.4", "10.9.2.5", "10.9.2.6", "10.9.2.7", "10.9.2.8"}
+	var targets []Target
+	for i, ip := range ips {
+		tg := Target{Key: infra.PlayerPingJob + "|" + ip, Job: infra.PlayerPingJob, Category: CategoryPlayer, Group: GroupPlayer, Address: ip, Scope: "ok"}
+		if i == 7 {
+			tg.NotBefore = t0.Add(-60 * time.Second)
+		}
+		targets = append(targets, tg)
+	}
+	var series []infra.Series
+	for _, q := range infra.ICMPQueries("ping", infra.PlayerPingJob, "instance", ips) {
+		s, e := infra.Fetch(ctx, client, q, t0)
+		if e != "" {
+			t.Fatal(e)
+		}
+		series = append(series, s...)
+	}
+	got := map[string]Result{}
+	for _, res := range Compute(Input{Targets: targets, Series: series, LossPct: 5, RTTMs: 50}, t0) {
+		got[res.Address] = res
+	}
+	violations := 0
+	check := func(cond bool, msg string, args ...any) {
+		if !cond {
+			violations++
+			t.Errorf(msg, args...)
+		}
+	}
+	for _, ip := range []string{"10.9.2.1", "10.9.2.2", "10.9.2.3", "10.9.2.4"} {
+		r := got[ip]
+		check(r.Coverage >= 0.97 && r.Loss != nil && *r.Loss == 0 && r.Quality == "good", "%s expected full good coverage, got %+v", ip, r)
+	}
+	r5 := got["10.9.2.5"]
+	check(r5.Coverage < 0.60 && r5.Loss == nil && r5.QualityReason == "insufficient_coverage", "10.9.2.5 4s gap inflated: %+v", r5)
+	r6 := got["10.9.2.6"]
+	check(r6.Coverage < 0.45 && r6.Loss == nil && r6.QualityReason == "insufficient_coverage", "10.9.2.6 6s gap inflated: %+v", r6)
+	r7 := got["10.9.2.7"]
+	check(r7.ScrapeFailures == 1 && r7.ConsecutiveFailures == 3 && r7.Reachability == infra.Down, "10.9.2.7 scrape vs probe failure mismatch: %+v", r7)
+	r8 := got["10.9.2.8"]
+	check(r8.Coverage <= 0.25 && r8.Loss == nil && r8.QualityReason == "insufficient_coverage", "10.9.2.8 NotBefore coverage inflated: %+v", r8)
+	if violations > 0 {
+		t.Fatalf("D-R06 real Prometheus violations: %d", violations)
+	}
+	fmt.Printf("D-R06 real Prometheus cadence violations: %d\n", violations)
+}

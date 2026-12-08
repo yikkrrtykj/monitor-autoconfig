@@ -181,19 +181,20 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 | `sse_heartbeat` | 15 s | 1 s–1 m | 心跳注释 |
 | `sse_revalidate_interval` | 5 s | 1 s–1 m | 重新校验会话与权限；登出或权限变化发送 `revoked` 并断开 |
 
-**实时节拍（V2.0-D F02 / F03）**：
+**实时节拍（V2.0-D F02 / F03 / D-R06）**：
 
-| 环节 | 默认 | 来源 |
+| 环节 | 默认 | 来源与 V1 隔离说明 |
 | --- | --- | --- |
 | ISP Ping 探测 | 1 s | Prometheus `ISP_PING_SCRAPE_INTERVAL` |
-| Infra / Custom / Player Ping 探测 | 2 s | `INFRA_PING_SCRAPE_INTERVAL`、`custom-ping` job、`PLAYER_PING_SCRAPE_INTERVAL`（Player 此前 5 s） |
+| Infra / Custom Ping 探测 | 2 s | `INFRA_PING_SCRAPE_INTERVAL`、`custom-ping` job |
+| V2 Player Ping 探测 | 2 s | V2 新部署通过 [deploy/v2/prometheus/v2-scrape.env.example](../../deploy/v2/prometheus/v2-scrape.env.example) 显式启用 `PLAYER_PING_SCRAPE_INTERVAL=2s`；**V1 栈（`librenms+grafana/`）继续默认保持 `5s`**；显式 `5s` 配置继续兼容，切换衔接移交 V2.0-E |
 | AP Ping 探测 | 5 s | `infra-ap-ping` job（AP 自动发布仍关闭） |
 | Ping 计算 / Players 计算 | 1 s | `monitor_refresh_interval` |
 | 统一快照合成 | 500 ms | 只比较已发布版本 |
 | 拓扑结构 | 15 s | Workspace `topology.refresh_seconds` |
 | 拓扑节点健康 | 跟随每个 Ping 版本 | 仅叠加：结构、`seq`、`computed_at` 与变更日志不变，`version` 与 `ping_version` 递增；期间若结构已刷新或配置变化，基于旧结构的叠加被丢弃 |
 
-- 覆盖率按有效探测实际覆盖的时间计算：每个有效探测覆盖距上一次抓取（或窗口起点）的时间，最多 `1.5 x max(配置间隔, V1 间隔)`（Player 7.5 s，Infra 3 s）；空洞与失败抓取不计覆盖。5 s 与 2 s 混合的窗口（栈正在切换）按真实覆盖得出丢包；比 job 自身节拍更慢的抓取不会被放大成覆盖（Infra 2 s job 每 5 s 才有样本时覆盖率约 0.6，丢包为 Unknown）。
+- 覆盖率按有效探测实际覆盖的时间计算：`MaxProbeGap` 为当前配置或默认节拍的 `1.5x`（默认 `player-ping` 2 s 与 `Infra 2 s` 均为 3 s，`ISP 1 s` 为 1.5 s，`AP 5 s` 或显式配置 `5 s` 为 7.5 s）。V1 5 s 与 V2 2 s 混合窗口仅当相邻连续多条（≥ 3 个间隔）稳定落在 5 s 节拍区间内时按 5 s 计算该局域段；稳定 2 s 下出现单个 4 s/6 s 或更长缺样时仅按 2 s 计数，剩余空洞、失败抓取（`up != 1`）及超过 `MaxProbeGap` 的间距均不得计入有效覆盖，也不跨空洞累计 `ConsecutiveFailures`。
 - 加速不延长任何有效期：Ping 结果有效期仍为 `max(10 s, 3 x 间隔)`，过期即 stale / expired，不靠更长的 TTL 掩盖。
 
 `monitor_file` 每个 Workspace 的段：

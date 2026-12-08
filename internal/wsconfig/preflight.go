@@ -378,17 +378,51 @@ func Preflight(ws string, base Aggregate, baseRevision int, generation int64, ca
 			fail("integrations."+name, "integration_url_invalid", nil)
 		}
 	}
-	// Diagnostics (V2.0-D F01): read on request, validated here.
+	// Diagnostics (V2.0-D F01/R08): read on request, validated here.
 	d := cand.Diagnostics.DHCP
 	if d.Kind != "" {
-		if codes := dhcp.Validate(d.Kind, d.Address, d.Port, d.URL, d.Username, d.RefreshSeconds); len(codes) > 0 {
+		codes := dhcp.ValidateConfig(dhcp.Config{
+			Kind:                d.Kind,
+			Address:             d.Address,
+			Port:                d.Port,
+			URL:                 d.URL,
+			Credentials:         dhcp.Credentials{Username: d.Username},
+			SSHHostKey:          d.SSHHostKey,
+			SSHLegacyAlgorithms: d.SSHLegacyAlgorithms,
+			RefreshSeconds:      d.RefreshSeconds,
+		})
+		if len(codes) > 0 {
 			for _, c := range codes {
 				fail("diagnostics.dhcp", c, nil)
 			}
-		} else if d.Kind == dhcp.KindCiscoTelnet && len(d.Password) == 0 {
-			add("diagnostics.dhcp", CheckWarn, "dhcp_password_not_set", nil)
 		} else {
-			add("diagnostics.dhcp", CheckPass, "", nil)
+			switch d.Kind {
+			case dhcp.KindCiscoTelnet:
+				if len(d.Password) == 0 {
+					add("diagnostics.dhcp", CheckWarn, "dhcp_password_not_set", nil)
+				} else {
+					add("diagnostics.dhcp", CheckPass, "", nil)
+				}
+			case dhcp.KindCiscoSSH:
+				warns := false
+				if len(d.Password) == 0 {
+					add("diagnostics.dhcp", CheckWarn, "dhcp_password_not_set", nil)
+					warns = true
+				}
+				if strings.TrimSpace(d.SSHHostKey) == "" {
+					add("diagnostics.dhcp", CheckWarn, dhcp.ErrHostKeyUntrusted, nil)
+					warns = true
+				}
+				if d.SSHLegacyAlgorithms {
+					add("diagnostics.dhcp", CheckWarn, "dhcp_ssh_legacy_algorithms_enabled", nil)
+					warns = true
+				}
+				if !warns {
+					add("diagnostics.dhcp", CheckPass, "", nil)
+				}
+			default:
+				add("diagnostics.dhcp", CheckPass, "", nil)
+			}
 		}
 	}
 	if codes := iperf.ValidateSettings(cand.Diagnostics.IPerf); len(codes) > 0 {

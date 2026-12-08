@@ -104,17 +104,19 @@ type Notifications struct {
 }
 
 // DHCPSource is the Workspace's DHCP server for the read-only pool view
-// (V1 /dhcp; V2.0-D F01). Kind "" disables it; Password and
+// (V1 /dhcp; V2.0-D F01/R08). Kind "" disables it; Password and
 // EnablePassword are secrets ({"$secret": ...}).
 type DHCPSource struct {
-	Kind           string          `json:"kind"`
-	Address        string          `json:"address,omitempty"`
-	Port           int             `json:"port,omitempty"`
-	URL            string          `json:"url,omitempty"`
-	Username       string          `json:"username,omitempty"`
-	Password       json.RawMessage `json:"password,omitempty"`
-	EnablePassword json.RawMessage `json:"enable_password,omitempty"`
-	RefreshSeconds int             `json:"refresh_seconds,omitempty"`
+	Kind                string          `json:"kind"`
+	Address             string          `json:"address,omitempty"`
+	Port                int             `json:"port,omitempty"`
+	URL                 string          `json:"url,omitempty"`
+	Username            string          `json:"username,omitempty"`
+	Password            json.RawMessage `json:"password,omitempty"`
+	EnablePassword      json.RawMessage `json:"enable_password,omitempty"`
+	SSHHostKey          string          `json:"ssh_host_key,omitempty"`
+	SSHLegacyAlgorithms bool            `json:"ssh_legacy_algorithms,omitempty"`
+	RefreshSeconds      int             `json:"refresh_seconds,omitempty"`
 }
 
 // Diagnostics are the operator diagnostics of a Workspace (V1 /dhcp and

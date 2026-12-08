@@ -151,6 +151,10 @@ jobs:
             go test -mod=readonly -count=1 -v -run '^TestRealPrometheusB3R2PlayerAddressReuse$' ./internal/ping | tee "$RUNNER_TEMP/ping-r2.log"
           grep -qx -- '--- PASS: TestRealPrometheusB3R2PlayerAddressReuse ([0-9.]*s)' "$RUNNER_TEMP/ping-r2.log"
           grep -q 'B3-R2 real Prometheus player reuse violations: 0' "$RUNNER_TEMP/ping-r2.log"
+          MONITOR_V2_PROM_RELEASE="$RUNNER_TEMP/prometheus-${PROM_VERSION}.linux-amd64" \
+            go test -mod=readonly -count=1 -v -run '^TestRealPrometheusDR06MixedCadence$' ./internal/ping | tee "$RUNNER_TEMP/ping-dr06.log"
+          grep -qx -- '--- PASS: TestRealPrometheusDR06MixedCadence ([0-9.]*s)' "$RUNNER_TEMP/ping-dr06.log"
+          grep -q 'D-R06 real Prometheus cadence violations: 0' "$RUNNER_TEMP/ping-dr06.log"
       - name: Download pinned Blackbox Exporter (checksum verified)
         if: matrix.version == '2.53.1'
         env:

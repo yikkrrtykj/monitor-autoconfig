@@ -2,12 +2,18 @@ package httpapi_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
+	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +21,9 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/httpapi"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/iperf"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/live"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
+	"golang.org/x/crypto/ssh"
 )
 
 const iperfJSON = `{"start":{},"intervals":[{"sum":{"start":0,"end":1,"seconds":1,"bytes":3000000,"bits_per_second":24000000,"retransmits":0}}],
@@ -76,8 +85,14 @@ func TestD1Diagnostics(t *testing.T) {
 		}}
 	t.Cleanup(func() { close(release); runner.Shutdown() })
 	settings := iperf.Settings{Enabled: true, Servers: []iperf.Server{{Label: "HK", Server: "iperf.example.net", Ports: "5201"}}}
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	var clkMu sync.Mutex
+	advance := func(d time.Duration) { clkMu.Lock(); now = now.Add(d); clkMu.Unlock() }
 	e := setupWith(t, func(d *httpapi.Deps) {
-		d.DHCP = &dhcp.Service{Step: 2 * time.Second, Total: 5 * time.Second,
+		d.DHCP = &dhcp.Service{
+			Step:  2 * time.Second,
+			Total: 5 * time.Second,
+			Now:   func() time.Time { clkMu.Lock(); defer clkMu.Unlock(); return now },
 			Provider: func(_ context.Context, ws string) (dhcp.Config, string, error) {
 				if ws != "demo" {
 					return dhcp.Config{}, "", nil
@@ -117,12 +132,36 @@ func TestD1Diagnostics(t *testing.T) {
 	viewer.do("POST", base+"/dhcp/test", nil, 403, csrf(viewer)...)
 	viewer.do("POST", base+"/dhcp/refresh", nil, 403, csrf(viewer)...)
 	op.do("POST", base+"/dhcp/leases", nil, 403) // no CSRF token
+
+	// Immediate leases within 30 s cooldown must fail with HTTP 429 + Retry-After header.
+	rl := op.do("POST", base+"/dhcp/leases", nil, 429, csrf(op)...)
+	if errObj := rl["error"].(map[string]any); errObj["code"] != "rate_limited" || errObj["reason"] != dhcp.ErrRateLimited {
+		t.Fatalf("expected 429 rate_limited reason, got %v", rl)
+	}
+	req429, _ := http.NewRequest("POST", e.server.URL+base+"/dhcp/leases", nil)
+	req429.AddCookie(op.cookie)
+	req429.Header.Set("X-CSRF-Token", op.csrf)
+	resp429, err := e.server.Client().Do(req429)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp429.Body.Close()
+	if resp429.StatusCode != 429 || resp429.Header.Get("Retry-After") != "30" {
+		t.Fatalf("expected 429 Retry-After=30, got status=%d Retry-After=%q", resp429.StatusCode, resp429.Header.Get("Retry-After"))
+	}
+
+	advance(31 * time.Second)
 	leases := data(op.do("POST", base+"/dhcp/leases", nil, 200, csrf(op)...))
 	if b := leases["bindings"].([]any); len(b) != 1 || !strings.Contains(b[0].(map[string]any)["detail"].(string), "aa:bb:cc:dd:ee:ff") {
 		t.Fatalf("leases: %v", leases)
 	}
+	advance(31 * time.Second)
 	if res := data(root.do("POST", base+"/dhcp/test", nil, 200, csrf(root)...)); res["login"] != true {
 		t.Fatalf("test: %v", res)
+	}
+	advance(31 * time.Second)
+	if rf := data(op.do("POST", base+"/dhcp/refresh", nil, 200, csrf(op)...)); rf["cached"] != false {
+		t.Fatalf("refresh: %v", rf)
 	}
 	// Another Workspace: absent, or unconfigured in its own scope.
 	stranger.do("GET", base+"/dhcp", nil, 404)
@@ -176,13 +215,13 @@ func TestD1Diagnostics(t *testing.T) {
 	tv.do("GET", base+"/dhcp", nil, 403)
 	tv.do("GET", base+"/iperf", nil, 403)
 
-	// The audit records who read leases and ran iPerf (no secrets).
+	// The audit records who read leases, refresh, test and ran iPerf (no secrets).
 	audit := list(root.do("GET", "/api/v2/system/audit?limit=200", nil, 200))
 	seen := map[string]bool{}
 	for _, a := range audit {
 		seen[a.(map[string]any)["action"].(string)] = true
 	}
-	for _, want := range []string{"diagnostics.dhcp.leases", "diagnostics.dhcp.test", "diagnostics.iperf.start", "diagnostics.iperf.stop", "diagnostics.iperf.finish"} {
+	for _, want := range []string{"diagnostics.dhcp.refresh", "diagnostics.dhcp.leases", "diagnostics.dhcp.test", "diagnostics.iperf.start", "diagnostics.iperf.stop", "diagnostics.iperf.finish"} {
 		if !seen[want] {
 			t.Fatalf("audit lacks %s: %v", want, seen)
 		}
@@ -241,4 +280,262 @@ func TestD1WANHistoryRoute(t *testing.T) {
 
 	off := setup(t)
 	off.login("viewer").do("GET", base+"?line=wan:a&range=1h", nil, 503)
+}
+
+func startHTTPTestSSH(t *testing.T) (host string, port int, pubLine, fp string, authCount *atomic.Int32) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := signer.PublicKey()
+	pubLine = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub)))
+	fp = ssh.FingerprintSHA256(pub)
+	authCount = &atomic.Int32{}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var sc ssh.ServerConfig
+				sc.AddHostKey(signer)
+				sc.PasswordCallback = func(m ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+					authCount.Add(1)
+					if m.User() == "admin" && string(pass) == "ssh-secret" {
+						return nil, nil
+					}
+					return nil, context.Canceled
+				}
+				sConn, chans, reqs, err := ssh.NewServerConn(conn, &sc)
+				if err != nil {
+					return
+				}
+				defer sConn.Close()
+				go ssh.DiscardRequests(reqs)
+				for nch := range chans {
+					ch, reqCh, err := nch.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						for req := range reqCh {
+							if req.WantReply {
+								_ = req.Reply(req.Type == "pty-req" || req.Type == "shell", nil)
+							}
+						}
+					}()
+					_, _ = io.WriteString(ch, "\r\nCoreSW# ")
+					buf := make([]byte, 512)
+					n, _ := ch.Read(buf)
+					if strings.Contains(string(buf[:n]), "show privilege") {
+						_, _ = io.WriteString(ch, "show privilege\r\nCurrent privilege level is 15\r\nCoreSW# ")
+					}
+					_ = ch.Close()
+				}
+			}(c)
+		}
+	}()
+	h, pStr, _ := net.SplitHostPort(ln.Addr().String())
+	for _, ch := range pStr {
+		port = port*10 + int(ch-'0')
+	}
+	return h, port, pubLine, fp, authCount
+}
+
+func TestD1DiagnosticsSSHHostKeyProbeAndErrors(t *testing.T) {
+	host, port, pubLine, fp, authCount := startHTTPTestSSH(t)
+	_, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
+	otherSigner, _ := ssh.NewSignerFromKey(otherPriv)
+	otherFP := ssh.FingerprintSHA256(otherSigner.PublicKey())
+	otherLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(otherSigner.PublicKey())))
+
+	now := time.Date(2026, 12, 7, 15, 0, 0, 0, time.UTC)
+	var clkMu sync.Mutex
+	advance := func(d time.Duration) { clkMu.Lock(); now = now.Add(d); clkMu.Unlock() }
+
+	var cfgMu sync.Mutex
+	curKey := ""
+	rev := 1
+	e := setupWith(t, func(d *httpapi.Deps) {
+		d.DHCP = &dhcp.Service{
+			Step:  2 * time.Second,
+			Total: 5 * time.Second,
+			Now:   func() time.Time { clkMu.Lock(); defer clkMu.Unlock(); return now },
+			Provider: func(_ context.Context, ws string) (dhcp.Config, string, error) {
+				if ws != "demo" {
+					return dhcp.Config{}, "", nil
+				}
+				cfgMu.Lock()
+				defer cfgMu.Unlock()
+				return dhcp.Config{
+					Kind:       dhcp.KindCiscoSSH,
+					Address:    host,
+					Port:       port,
+					SSHHostKey: curKey,
+					Credentials: dhcp.Credentials{
+						Username: "admin",
+						Password: "ssh-secret",
+					},
+				}, "g1:r" + string(rune('0'+rev)), nil
+			},
+		}
+	})
+	op, viewer, root := e.login("oper"), e.login("viewer"), e.login("root")
+	csrf := func(c *client) []string { return []string{"X-CSRF-Token", c.csrf} }
+	base := "/api/v2/workspaces/demo/diagnostics"
+
+	// RBAC & CSRF for probe endpoint (Viewer/Kiosk/no-CSRF refused).
+	viewer.do("POST", base+"/dhcp/ssh-hostkey/probe", map[string]any{"address": host, "port": port}, 403, csrf(viewer)...)
+	op.do("POST", base+"/dhcp/ssh-hostkey/probe", map[string]any{"address": host, "port": port}, 403)
+	cred := data(op.do("POST", "/api/v2/workspaces/demo/kiosk-credentials", map[string]int{"ttl_seconds": 600}, 201, csrf(op)...))
+	tv := &client{env: e}
+	tv.do("POST", "/api/v2/auth/kiosk", map[string]string{"token": cred["token"].(string)}, 200)
+	tv.do("POST", base+"/dhcp/ssh-hostkey/probe", map[string]any{"address": host, "port": port}, 403)
+
+	// Valid probe captures host key without authentication attempts.
+	probe := data(op.do("POST", base+"/dhcp/ssh-hostkey/probe", map[string]any{"address": host, "port": port}, 200, csrf(op)...))
+	if probe["status"] != "untrusted" || probe["fingerprint_sha256"] != fp || probe["public_key"] != pubLine || authCount.Load() != 0 {
+		t.Fatalf("unexpected probe: %+v authCount=%d", probe, authCount.Load())
+	}
+	op.do("POST", base+"/dhcp/ssh-hostkey/probe", map[string]any{"address": "bad host!"}, 400, csrf(op)...)
+
+	// Empty SSH host key fails fast cleanly with untrusted error without consuming cooldown or authenticating.
+	advance(31 * time.Second)
+	v := data(op.do("GET", base+"/dhcp", nil, 200))
+	if v["state"] != "error" || v["ssh_host_key_status"] != "untrusted" || v["error"] != dhcp.ErrHostKeyUntrusted {
+		t.Fatalf("expected untrusted view: %+v", v)
+	}
+	unt := op.do("POST", base+"/dhcp/test", nil, 503, csrf(op)...)
+	if unt["error"].(map[string]any)["reason"] != dhcp.ErrHostKeyUntrusted || authCount.Load() != 0 {
+		t.Fatalf("expected dhcp_host_key_untrusted, got %+v authCount=%d", unt, authCount.Load())
+	}
+
+	// Mismatched SSH host key returns 503 with expected/observed fingerprints and 0 auth attempts.
+	cfgMu.Lock()
+	curKey = otherLine
+	rev++
+	cfgMu.Unlock()
+	mis := op.do("POST", base+"/dhcp/test", nil, 503, csrf(op)...)
+	errObj := mis["error"].(map[string]any)
+	params := errObj["params"].(map[string]any)
+	if errObj["reason"] != dhcp.ErrHostKeyMismatch || params["expected_fingerprint"] != otherFP || params["observed_fingerprint"] != fp || authCount.Load() != 0 {
+		t.Fatalf("expected mismatch params, got %+v authCount=%d", mis, authCount.Load())
+	}
+
+	// Trusted host key succeeds after 30 s cooldown.
+	cfgMu.Lock()
+	curKey = pubLine
+	rev++
+	cfgMu.Unlock()
+	advance(31 * time.Second)
+	okRes := data(root.do("POST", base+"/dhcp/test", nil, 200, csrf(root)...))
+	if okRes["login"] != true || okRes["privileged"] != true || okRes["host_key_fingerprint"] != fp {
+		t.Fatalf("expected ssh test success: %+v", okRes)
+	}
+
+	// Probe endpoint recorded in audit without secrets.
+	audit := list(root.do("GET", "/api/v2/system/audit?limit=100", nil, 200))
+	rawAudit, _ := json.Marshal(audit)
+	if !strings.Contains(string(rawAudit), "diagnostics.dhcp.ssh_hostkey_probe") || strings.Contains(string(rawAudit), "ssh-secret") {
+		t.Fatalf("audit check failed: %s", string(rawAudit))
+	}
+}
+
+func TestD1DHCPHangDoesNotBlockCoreViews(t *testing.T) {
+	gate := make(chan struct{})
+	started := make(chan struct{})
+	var once sync.Once
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				once.Do(func() { close(started) })
+				<-gate
+			}(c)
+		}
+	}()
+	h, pStr, _ := net.SplitHostPort(ln.Addr().String())
+	p := 0
+	for _, ch := range pStr {
+		p = p*10 + int(ch-'0')
+	}
+
+	e := setup(t)
+	f := &sseDomains{v: map[string]int64{live.DomainPing: 1, live.DomainPlayers: 1, live.DomainHealth: 1}}
+	comp := live.NewComposer(f.sources(), nil)
+	comp.SetWorkspaces([]string{"demo"})
+	comp.ComposeOne("demo")
+	api := httpapi.New(httpapi.Deps{
+		Store:      e.store,
+		Auth:       e.auth,
+		Workspaces: workspace.New(e.store),
+		Inventory:  e.inv,
+		Snapshots:  e.hub,
+		Live:       comp,
+		SSE:        httpapi.SSEOptions{MaxPerPrincipal: 4, Revalidate: time.Second, Heartbeat: time.Hour, QueueSize: 2},
+		DHCP: &dhcp.Service{
+			Step:  2 * time.Second,
+			Total: 5 * time.Second,
+			Provider: func(_ context.Context, ws string) (dhcp.Config, string, error) {
+				if ws != "demo" {
+					return dhcp.Config{}, "", nil
+				}
+				return dhcp.Config{Kind: dhcp.KindCiscoTelnet, Address: h, Port: p, Credentials: dhcp.Credentials{Username: "admin", Password: "pw"}}, "g1:r1", nil
+			},
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Ready:  func(context.Context) map[string]string { return map[string]string{"storage": "ok"} },
+	})
+	srv := httptest.NewServer(api.Handler())
+	defer srv.Close()
+	e2 := *e
+	e2.server = srv
+	op, viewer := e2.login("oper"), e2.login("viewer")
+
+	doneDHCP := make(chan struct{})
+	go func() {
+		defer close(doneDHCP)
+		_ = op.do("GET", "/api/v2/workspaces/demo/diagnostics/dhcp", nil, 200)
+	}()
+	<-started
+
+	start := time.Now()
+	viewer.do("GET", "/healthz", nil, 200)
+	viewer.do("GET", "/readyz", nil, 200)
+	viewer.do("GET", "/api/v2/workspaces/demo/snapshot", nil, 200)
+	viewer.do("GET", "/api/v2/workspaces/demo/live", nil, 200)
+	resp, ch, stopSSE := stream(t, srv.URL+"/api/v2/workspaces/demo/stream", viewer)
+	if resp.StatusCode != 200 {
+		t.Fatalf("SSE status during DHCP hang: %d", resp.StatusCode)
+	}
+	_ = next(t, ch, "snapshot")
+	stopSSE()
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("core endpoints blocked while DHCP hung: %v", elapsed)
+	}
+
+	close(gate)
+	<-doneDHCP
 }

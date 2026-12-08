@@ -31,7 +31,7 @@
 | `infra-switch-stackwise` | `cisco_stackwise` | 60 s | 仅 `stackwise_targets.json`（成员数 > 1 的已确认堆叠） | `target_ip` | `cswSwitchNumCurrent`、`cswSwitchRole`、`cswSwitchState`（索引 entPhysicalIndex）、`cswRingRedundant` | 专项 SNMP `stackwise` 证据 | B1 实现（专项采集）；现场能力待证 |
 | `infra-switch-resources` | `cisco_resources` | 120 s | 核心 + 分布 + 发现 | `target_ip` | `cpmCPUTotal5min(Rev)`、`ciscoMemoryPool{Used,Free}` gauge | B2 资源模板 | B1 映射 |
 | `firewall-snmp` | `if_mib` | 全局 10 s | `FIREWALL_SNMP_TARGETS` | **`instance`（= 地址，无 `target_ip`）** | IF-MIB 计数器 | `firewall_interface_traffic`（instance + ifIndex，1 m rate） | B1 实现（模板单测）；WAN 定容 B2 |
-| `player-ping` | Blackbox icmp | 2 s（`PLAYER_PING_SCRAPE_INTERVAL`；V2.0-D F02，此前 5 s） | `player_targets.json`（选手目标生成） | **`instance`（= 地址）**，另 `ip_last`、file_sd 标签 `team`/`seat`/`network`/`switch` | `probe_success` 等 | 选手模板 | B1 映射（B3） |
+| `player-ping` | Blackbox icmp | V1 默认 5 s / V2 部署默认 2 s（`PLAYER_PING_SCRAPE_INTERVAL`，V2 通过 `deploy/v2/prometheus/v2-scrape.env.example` 覆盖） | `player_targets.json`（选手目标生成） | **`instance`（= 地址）**，另 `ip_last`、file_sd 标签 `team`/`seat`/`network`/`switch` | `probe_success` 等 | 选手模板 | B1 映射（B3 / V1 隔离） |
 | `custom-ping` | Blackbox icmp | 2 s，超时 2 s | `custom_targets.json`（Platform 原子发布） | **`target_ip`**；`instance` = `custom_id` | `up`、`probe_success`、`probe_icmp_duration_seconds` | Ping 模板 | B1 映射（B3） |
 | `unifi` | Unpoller `v2.15.3` | 5 s（`UNIFI_SCRAPE_INTERVAL`） | 控制器 | 控制器名、AP 名/MAC（非设备绑定） | `unifi_device_*` 等 | 无线适配 | 待证（真实标签需现场样本）；B2 |
 | `blackbox-exporter` / `prometheus` | 自监控 | 全局 | 固定 | — | `up` 等 | System Health 外部组件 | B1 映射 |

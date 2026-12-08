@@ -73,14 +73,75 @@ func legacyInterval(job string) time.Duration {
 	return jobInterval(job, nil)
 }
 
-// MaxProbeGap is the longest gap one valid probe covers: 1.5 x the slower
-// of the configured and the V1 cadence. A window that mixes 5 s and 2 s
-// probes (a stack moving between them) is measured by the time its valid
-// probes actually cover, never by sample count x one assumed interval;
-// a longer gap is a hole (missing samples), never coverage.
-func MaxProbeGap(job string, configured map[string]time.Duration) time.Duration {
-	d := max(jobInterval(job, configured), legacyInterval(job))
+const minLegacyCadenceRun = 3
+
+func probeGapCap(d time.Duration) time.Duration {
 	return d + d/2
+}
+
+// MaxProbeGap returns the longest gap covered by one valid probe at the
+// job's active interval (1.5 x jobInterval). Using the active 2 s cadence
+// instead of clamping globally to V1's 5 s prevents missed scrapes (4 s, 6 s)
+// on a 2 s stream from passing as full coverage. Mixed 5 s / 2 s historical
+// segments are detected locally only across sustained contiguous 5 s runs.
+func MaxProbeGap(job string, configured map[string]time.Duration) time.Duration {
+	return probeGapCap(jobInterval(job, configured))
+}
+
+// sampleCadences assigns the local expected scrape cadence per sample.
+// When a job supports a slower V1 cadence (player-ping: 5 s vs V2 default 2 s),
+// a sample range switches to legacy 5 s only when at least minLegacyCadenceRun
+// consecutive scrape intervals land inside [4.5s, 5.5s] (which strictly excludes
+// missed 2 s scrapes at 4 s, 6 s, ...). A single isolated gap never alters the
+// expected cadence.
+func sampleCadences(job string, ups []Sample, configured map[string]time.Duration) []time.Duration {
+	base := jobInterval(job, configured)
+	cadence := make([]time.Duration, len(ups))
+	for i := range cadence {
+		cadence[i] = base
+	}
+	legacy := legacyInterval(job)
+	if legacy <= base || len(ups) < minLegacyCadenceRun+1 {
+		return cadence
+	}
+	legacyMin := legacy - legacy/10
+	legacyMax := legacy + legacy/10
+	legacyCap := probeGapCap(legacy)
+
+	inLegacyBand := func(dt time.Duration) bool {
+		return dt >= legacyMin && dt <= legacyMax
+	}
+
+	i := 1
+	for i < len(ups) {
+		if !inLegacyBand(ups[i].At.Sub(ups[i-1].At)) {
+			i++
+			continue
+		}
+		j := i
+		for j+1 < len(ups) && inLegacyBand(ups[j+1].At.Sub(ups[j].At)) {
+			j++
+		}
+		if j-i+1 >= minLegacyCadenceRun {
+			for k := i; k <= j; k++ {
+				cadence[k] = legacy
+			}
+			if i == 1 {
+				cadence[0] = legacy
+			}
+		}
+		i = j + 1
+	}
+
+	// Preserve legacy cadence on a single missing scrape (e.g. 10 s gap) that
+	// sits strictly between two confirmed legacy segments; post-gap credit still
+	// stays bounded to 1 x legacy in the caller because dt > legacyCap.
+	for k := 1; k+1 < len(ups); k++ {
+		if cadence[k] == base && cadence[k-1] == legacy && cadence[k+1] == legacy && ups[k].At.Sub(ups[k-1].At) > legacyCap {
+			cadence[k] = legacy
+		}
+	}
+	return cadence
 }
 
 // PlayerPingJob is the V1 player ICMP job (instance is the address).
@@ -312,31 +373,39 @@ func ComputeGateways(ts []GatewayTarget, series []Series, fetchErr map[string]st
 		}
 		// Valid probes of the window, in time order.
 		type probe struct {
-			at       time.Time
-			ok, hole bool
+			at                  time.Time
+			ok, hole, gapBefore bool
 		}
 		var probes []probe
 		var rtts []float64
 		failed := 0
-		// Time-weighted coverage (F02): each valid probe covers the time
-		// since the previous scrape (or the window start), at most
-		// MaxProbeGap; holes cover nothing.
-		gapCap := MaxProbeGap(t.Job, intervals)
+		// Time-weighted coverage (D-F02 / D-R06): each valid probe covers the
+		// time since the previous scrape up to 1.5 x its local cadence; any longer
+		// gap is a missing-sample hole whose post-hole sample contributes only its
+		// own expected interval (never 1.5 x and never a global 7.5 s cap).
+		cadences := sampleCadences(t.Job, ups, intervals)
 		var covered, rttCovered time.Duration
 		prev := from
-		for _, u := range ups {
-			span := min(u.At.Sub(prev), gapCap)
+		for i, u := range ups {
+			dt := u.At.Sub(prev)
 			prev = u.At
+			c := cadences[i]
+			capGap := probeGapCap(c)
+			gapHole := dt > capGap
+			span := dt
+			if gapHole {
+				span = c
+			}
 			v, ok := valueAt(ps, u.At)
 			if u.V != 1 || !ok || (v != 0 && v != 1) {
 				// A failed scrape or a missing / invalid probe is a hole:
-				// neither a success nor a failure.
-				probes = append(probes, probe{at: u.At, hole: true})
+				// neither a success nor a failure, and covers zero time.
+				probes = append(probes, probe{at: u.At, hole: true, gapBefore: gapHole})
 				continue
 			}
 			r.ValidSamples++
 			covered += span
-			probes = append(probes, probe{at: u.At, ok: v == 1})
+			probes = append(probes, probe{at: u.At, ok: v == 1, gapBefore: gapHole})
 			if v == 1 {
 				if x, ok := valueAt(rs, u.At); ok && x > 0 && !math.IsInf(x, 0) && !math.IsNaN(x) {
 					rtts = append(rtts, x*1000)
@@ -347,15 +416,16 @@ func ComputeGateways(ts []GatewayTarget, series []Series, fetchErr map[string]st
 			}
 		}
 		// Consecutive failures: newest valid probes back to a success or a
-		// hole (failed scrape, missing probe or a gap over MaxProbeGap).
-		prevAt := time.Time{}
+		// hole (failed scrape, missing probe or a missing-sample gap).
 		for i := len(probes) - 1; i >= 0; i-- {
 			p := probes[i]
-			if p.hole || p.ok || !prevAt.IsZero() && prevAt.Sub(p.at) > gapCap {
+			if p.hole || p.ok {
 				break
 			}
 			r.ConsecutiveFailures++
-			prevAt = p.at
+			if p.gapBefore {
+				break
+			}
 		}
 		r.Coverage = math.Min(1, covered.Seconds()/window.Seconds())
 		if r.ValidSamples > 0 && r.Coverage >= MinCoverage {

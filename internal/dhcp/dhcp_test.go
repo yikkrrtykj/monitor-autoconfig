@@ -255,7 +255,16 @@ func TestCiscoTelnetRealProtocol(t *testing.T) {
 	f.outputs["show ip dhcp binding"] = b.String()
 	addr := startCisco(t, f)
 	fp := "r1"
-	s := &Service{Provider: provider(ciscoCfg(addr), &fp), Step: 2 * time.Second, Total: 10 * time.Second}
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	var clkMu sync.Mutex
+	s := &Service{
+		Provider: provider(ciscoCfg(addr), &fp),
+		Now:      func() time.Time { clkMu.Lock(); defer clkMu.Unlock(); return now },
+		Step:     2 * time.Second,
+		Total:    10 * time.Second,
+	}
+	advance := func(d time.Duration) { clkMu.Lock(); now = now.Add(d); clkMu.Unlock() }
+
 	v, err := s.Dashboard(context.Background(), "ws", false)
 	if err != nil || v.State != "valid" || v.Dashboard == nil {
 		t.Fatalf("dashboard: %+v %v", v, err)
@@ -267,10 +276,20 @@ func TestCiscoTelnetRealProtocol(t *testing.T) {
 	if f.neg.Load() < 2 {
 		t.Fatalf("telnet options not refused: %d", f.neg.Load())
 	}
+	if _, err := s.Leases(context.Background(), "ws"); CodeOf(err) != ErrRateLimited {
+		t.Fatalf("leases within 30s should rate limit, got %v", err)
+	} else if de, ok := err.(*Error); !ok || de.RetryAfterSeconds <= 0 {
+		t.Fatalf("expected RetryAfterSeconds > 0, got %+v", err)
+	}
+	advance(31 * time.Second)
 	l, err := s.Leases(context.Background(), "ws")
 	if err != nil || len(l.Bindings) != 70 || len(l.ARP) != 1 {
 		t.Fatalf("leases: %d %d %v", len(l.Bindings), len(l.ARP), err)
 	}
+	if _, err := s.Test(context.Background(), "ws"); CodeOf(err) != ErrRateLimited {
+		t.Fatalf("test within 30s should rate limit, got %v", err)
+	}
+	advance(31 * time.Second)
 	tr, err := s.Test(context.Background(), "ws")
 	if err != nil || !tr.Privileged || tr.PrivilegeLevel == nil || *tr.PrivilegeLevel != 15 {
 		t.Fatalf("test: %+v %v", tr, err)
@@ -377,9 +396,14 @@ func TestServiceCacheIntervalAndFreshness(t *testing.T) {
 	if v := read(false); v.State != "stale" {
 		t.Fatalf("expired: %+v", v)
 	}
-	// A configuration change never shows the previous source's pools.
+	// A configuration change never shows the previous source's pools, and
+	// still respects the 30 s per-device cooldown before dialing again.
 	fp = "r2"
 	failNext = errors.New("down")
+	if _, err := s.Dashboard(context.Background(), "ws", false); CodeOf(err) != ErrRateLimited {
+		t.Fatalf("config change inside cooldown expected rate limit, got %v", err)
+	}
+	advance(31 * time.Second)
 	if v := read(false); v.Dashboard != nil || v.State != "error" {
 		t.Fatalf("config change kept old data: %+v", v)
 	}
@@ -431,7 +455,14 @@ func TestKeaControlAgent(t *testing.T) {
 	var failNext error
 	url := keaServer(t, &n, &failNext)
 	fp := "k"
-	s := &Service{Provider: provider(Config{Kind: KindKea, URL: url, Credentials: Credentials{Username: "kea", Password: "secret"}}, &fp)}
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	var clkMu sync.Mutex
+	s := &Service{
+		Provider: provider(Config{Kind: KindKea, URL: url, Credentials: Credentials{Username: "kea", Password: "secret"}}, &fp),
+		Now:      func() time.Time { clkMu.Lock(); defer clkMu.Unlock(); return now },
+	}
+	advance := func(d time.Duration) { clkMu.Lock(); now = now.Add(d); clkMu.Unlock() }
+
 	v, err := s.Dashboard(context.Background(), "ws", false)
 	if err != nil || v.State != "valid" {
 		t.Fatalf("%+v %v", v, err)
@@ -443,6 +474,10 @@ func TestKeaControlAgent(t *testing.T) {
 	if d.Pools[1].Range != "10.20.0.0 - 10.20.0.127" {
 		t.Fatalf("prefix pool: %+v", d.Pools[1])
 	}
+	if _, err := s.Leases(context.Background(), "ws"); CodeOf(err) != ErrRateLimited {
+		t.Fatalf("kea leases within 30s should rate limit, got %v", err)
+	}
+	advance(31 * time.Second)
 	l, err := s.Leases(context.Background(), "ws")
 	if err != nil || len(l.Bindings) != 1 || !strings.Contains(l.Bindings[0].Detail, "aa:bb:cc:dd:ee:ff") {
 		t.Fatalf("kea leases: %+v %v", l, err)
@@ -450,8 +485,9 @@ func TestKeaControlAgent(t *testing.T) {
 	// Wrong credentials are a login rejection, not empty pools.
 	fp = "k2"
 	s.Provider = provider(Config{Kind: KindKea, URL: url, Credentials: Credentials{Username: "kea", Password: "bad"}}, &fp)
-	if v, _ := s.Dashboard(context.Background(), "ws", false); v.Error != ErrLoginRejected || v.Dashboard != nil {
-		t.Fatalf("auth: %+v", v)
+	advance(31 * time.Second)
+	if v, err := s.Dashboard(context.Background(), "ws", false); err != nil || v.Error != ErrLoginRejected || v.Dashboard != nil {
+		t.Fatalf("auth: %+v %v", v, err)
 	}
 }
 

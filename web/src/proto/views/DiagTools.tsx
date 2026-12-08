@@ -60,7 +60,10 @@ export function DHCPPanel({ ws }: { ws?: string }) {
   const v = q.data;
   const d = v?.dashboard;
   const state = q.error ? "error" : (v?.state ?? "unknown");
-  const busy = act.refresh.isPending || act.leases.isPending || act.test.isPending;
+  const busy = act.refresh.isPending || act.leases.isPending || act.test.isPending || act.probeHostKey.isPending;
+  const rateLimitSec = v?.rate_limited ? v.retry_after_seconds : act.leases.data?.rate_limited ? act.leases.data.retry_after_seconds : undefined;
+  const hostKeyStatus = v?.ssh_host_key_status;
+  const hostKeyTone = hostKeyStatus === "trusted" ? "text-state-normal" : hostKeyStatus === "mismatch" ? "text-state-critical" : "text-state-degraded";
   return (
     <Panel
       testId="diag-dhcp"
@@ -83,6 +86,11 @@ export function DHCPPanel({ ws }: { ws?: string }) {
               <button type="button" className={btn} disabled={busy} onClick={() => act.test.mutate()} data-testid="dhcp-test">
                 {t("live.dhcp.test")}
               </button>
+              {v.kind === "cisco_ssh" ? (
+                <button type="button" className={btn} disabled={busy} onClick={() => act.probeHostKey.mutate(undefined)} data-testid="dhcp-probe-hostkey">
+                  {t("live.dhcp.probeHostKey")}
+                </button>
+              ) : null}
             </>
           ) : null}
         </>
@@ -98,12 +106,23 @@ export function DHCPPanel({ ws }: { ws?: string }) {
         </p>
       ) : (
         <div className="space-y-1.5 text-xs">
-          <p className="flex flex-wrap gap-x-3 text-slate-400" data-testid="dhcp-freshness">
-            <span>{t(`live.dhcp.kind.${v.kind ?? "kea"}` as "live.dhcp.kind.kea")}</span>
+          <p className="flex flex-wrap items-center gap-x-3 text-slate-400" data-testid="dhcp-freshness">
+            <span data-testid="dhcp-kind">{t(`live.dhcp.kind.${v.kind ?? "kea"}` as "live.dhcp.kind.kea")}</span>
+            {hostKeyStatus ? (
+              <span className={hostKeyTone} data-testid="dhcp-ssh-hostkey-status" data-status={hostKeyStatus}>
+                {t(`live.dhcp.hostKeyStatus.${hostKeyStatus}` as "live.dhcp.hostKeyStatus.trusted")}
+                {v.ssh_host_key_fingerprint ? ` · ${v.ssh_host_key_fingerprint}` : ""}
+              </span>
+            ) : null}
             {v.captured_at ? <span>{t("live.dhcp.captured", { time: fmtDateTime(Math.floor(Date.parse(v.captured_at) / 1000), i18n.language), age: Math.round(v.cache_age_seconds) })}</span> : null}
             <span>{t("live.dhcp.every", { s: v.refresh_seconds })}</span>
             {v.refreshing ? <span className="text-sky-300">{t("live.dhcp.refreshing")}</span> : null}
           </p>
+          {rateLimitSec ? (
+            <p className="text-state-degraded" data-testid="dhcp-rate-limited">
+              {t("live.dhcp.rateLimitedNotice", { s: rateLimitSec })}
+            </p>
+          ) : null}
           {v.error ? (
             <p className="text-state-critical" data-testid="dhcp-error" data-code={v.error}>
               {code(v.error)}
@@ -156,10 +175,23 @@ export function DHCPPanel({ ws }: { ws?: string }) {
               ))}
             </>
           ) : null}
-          {act.refresh.error || act.leases.error || act.test.error ? <ErrorText error={act.refresh.error ?? act.leases.error ?? act.test.error} /> : null}
+          {act.refresh.error || act.leases.error || act.test.error || act.probeHostKey.error ? (
+            <ErrorText error={act.refresh.error ?? act.leases.error ?? act.test.error ?? act.probeHostKey.error} />
+          ) : null}
+          {act.probeHostKey.data ? (
+            <p className="font-mono text-[11px] text-sky-300" data-testid="dhcp-probe-result">
+              {t("live.dhcp.probeResult", {
+                keyType: act.probeHostKey.data.key_type,
+                fingerprint: act.probeHostKey.data.fingerprint_sha256,
+                status: t(`live.dhcp.probeStatus.${act.probeHostKey.data.status}` as "live.dhcp.probeStatus.untrusted"),
+              })}
+            </p>
+          ) : null}
           {act.test.data ? (
             <p className="text-state-normal" data-testid="dhcp-test-result">
-              {t("live.dhcp.testOk", { level: act.test.data.privilege_level ?? "—", ms: act.test.data.latency_ms })}
+              {act.test.data.host_key_fingerprint
+                ? t("live.dhcp.testOkSsh", { level: act.test.data.privilege_level ?? "—", ms: act.test.data.latency_ms, fingerprint: act.test.data.host_key_fingerprint })
+                : t("live.dhcp.testOk", { level: act.test.data.privilege_level ?? "—", ms: act.test.data.latency_ms })}
             </p>
           ) : null}
           {act.leases.data ? (
