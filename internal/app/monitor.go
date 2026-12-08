@@ -109,6 +109,11 @@ func (a *App) applyMonitorFile(ctx context.Context) {
 	a.Players.Apply(pcfgs)
 	a.Ping.Apply(keep)
 	a.Topology.Apply(tcfgs)
+	if a.infraPingDir != nil {
+		if err := a.infraPingDir.Sync(keep); err != nil {
+			a.Logger.Warn("standalone infra ping target publish failed", "error", err.Error())
+		}
+	}
 	a.last.monitor = map[string]ping.Config{}
 	for _, c := range keep {
 		a.last.monitor[c.WorkspaceID] = c
@@ -165,6 +170,13 @@ func (a *App) newMonitor() error {
 			return err
 		}
 		dir = &d
+	}
+	if a.Config.MonitorInfraTargetDir != "" {
+		id, err := ping.OpenInfraTargetDir(a.Config.MonitorInfraTargetDir)
+		if err != nil {
+			return err
+		}
+		a.infraPingDir = &id
 	}
 	a.Custom = &ping.CustomStore{Store: a.Store}
 	var extraClaims func() map[string]map[string]bool

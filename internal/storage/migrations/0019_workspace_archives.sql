@@ -9,6 +9,8 @@ CREATE TABLE workspace_archives (
   path                 TEXT NOT NULL CHECK (length(path) BETWEEN 1 AND 4096),
   lifecycle_generation INTEGER NOT NULL CHECK (lifecycle_generation >= 1),
   lifecycle_state      TEXT NOT NULL,
+  completeness         TEXT NOT NULL DEFAULT 'partial' CHECK (completeness IN ('complete', 'partial')),
+  metrics_included     INTEGER NOT NULL DEFAULT 0 CHECK (metrics_included IN (0, 1)),
   manifest_sha256      TEXT NOT NULL CHECK (length(manifest_sha256) = 64),
   rows                 INTEGER NOT NULL CHECK (rows >= 0),
   created_at           TEXT NOT NULL,

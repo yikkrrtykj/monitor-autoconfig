@@ -46,6 +46,11 @@ func (a *App) applyInfraFile(ctx context.Context) {
 		}
 	}
 	a.Infra.Apply(keep)
+	if a.snmpTargetDir != nil {
+		if err := a.snmpTargetDir.Sync(keep.Workspaces); err != nil {
+			a.Logger.Warn("standalone snmp target publish failed", "error", err.Error())
+		}
+	}
 	a.last.infra = map[string]infra.Config{}
 	for _, c := range keep.Workspaces {
 		a.last.infra[c.WorkspaceID] = c

@@ -54,6 +54,12 @@ import (
 // Format is the manifest format identifier.
 const Format = "monitor-v2-workspace-archive/1"
 
+// Completeness classification.
+const (
+	CompletenessComplete = "complete"
+	CompletenessPartial  = "partial"
+)
+
 // Bounds.
 const (
 	FrameBytes    = 1 << 20
@@ -64,6 +70,7 @@ const (
 // File names.
 const (
 	DataFile     = "data.enc"
+	MetricsFile  = "tsdb.tar.gz.enc"
 	ManifestFile = "manifest.json"
 	SigFile      = "manifest.sig"
 	SumsFile     = "SHA256SUMS"
@@ -80,12 +87,14 @@ var evidenceTables = map[string]bool{"audit_log": true}
 
 // Errors (codes).
 var (
-	ErrActive      = errors.New("archive_workspace_active")
-	ErrScope       = errors.New("archive_scope_violation")
-	ErrIntegrity   = errors.New("archive_integrity")
-	ErrUntrusted   = errors.New("archive_signature_untrusted")
-	ErrTooLarge    = errors.New("archive_too_large")
-	ErrTargetExist = errors.New("archive_restore_target_exists")
+	ErrActive         = errors.New("archive_workspace_active")
+	ErrScope          = errors.New("archive_scope_violation")
+	ErrScopeUnproven  = errors.New("archive_metrics_scope_unproven")
+	ErrMetricsMissing = errors.New("archive_metrics_missing")
+	ErrIntegrity      = errors.New("archive_integrity")
+	ErrUntrusted      = errors.New("archive_signature_untrusted")
+	ErrTooLarge       = errors.New("archive_too_large")
+	ErrTargetExist    = errors.New("archive_restore_target_exists")
 )
 
 // TableInfo is one exported table's facts.
@@ -104,6 +113,7 @@ type Manifest struct {
 	LifecycleState      string               `json:"lifecycle_state"`
 	LifecycleGeneration int64                `json:"lifecycle_generation"`
 	SchemaVersion       int                  `json:"schema_version"`
+	Completeness        string               `json:"completeness"`
 	CreatedAt           string               `json:"created_at"`
 	CreatedBy           string               `json:"created_by"`
 	KeyID               string               `json:"key_id"`
@@ -119,16 +129,26 @@ type Manifest struct {
 
 // Components states what the archive contains.
 type Components struct {
-	SQLite  string    `json:"sqlite"` // included
-	Audit   string    `json:"audit"`  // evidence_only
-	Secrets string    `json:"secrets"`
-	Metrics Exclusion `json:"metrics"`
+	SQLite  string         `json:"sqlite"` // included
+	Audit   string         `json:"audit"`  // evidence_only
+	Secrets string         `json:"secrets"`
+	Metrics MetricsArchive `json:"metrics"`
 }
 
-// Exclusion is a component that is not part of the archive and why.
-type Exclusion struct {
-	Included bool   `json:"included"`
-	Reason   string `json:"reason"`
+// MetricsArchive records whether Prometheus TSDB history was bundled.
+type MetricsArchive struct {
+	Included     bool             `json:"included"`
+	Reason       string           `json:"reason,omitempty"`
+	Mode         string           `json:"mode,omitempty"`
+	File         string           `json:"file,omitempty"`
+	Frames       int              `json:"frames,omitempty"`
+	PlainBytes   int64            `json:"plain_bytes,omitempty"`
+	PlainSHA256  string           `json:"plain_sha256,omitempty"`
+	DataSHA256   string           `json:"data_sha256,omitempty"`
+	SnapshotName string           `json:"snapshot_name,omitempty"`
+	RangeStart   string           `json:"range_start,omitempty"`
+	RangeEnd     string           `json:"range_end,omitempty"`
+	SeriesCounts map[string]int64 `json:"series_counts,omitempty"`
 }
 
 type line struct {
@@ -142,7 +162,11 @@ type Options struct {
 	Now   time.Time
 	// AllowActive permits archiving an active Workspace (a snapshot while
 	// it runs); it never makes the archive count for cleanup eligibility.
-	AllowActive bool
+	AllowActive       bool
+	DeployMode        string
+	PrometheusURL     string
+	PrometheusDataDir string
+	RequireComplete   bool
 }
 
 // Create writes the archive of ws into a new directory under outDir and
@@ -154,10 +178,15 @@ func Create(ctx context.Context, store *storage.Store, keys *backupkey.Keyring, 
 	if err := os.MkdirAll(outDir, 0o700); err != nil {
 		return Manifest{}, "", err
 	}
-	m := Manifest{Format: Format, ArchiveID: newID(), WorkspaceID: ws, CreatedAt: timefmt.Format(opt.Now), CreatedBy: opt.Actor,
+	m := Manifest{
+		Format: Format, ArchiveID: newID(), WorkspaceID: ws, Completeness: CompletenessPartial,
+		CreatedAt: timefmt.Format(opt.Now), CreatedBy: opt.Actor,
 		Tables: map[string]TableInfo{}, KeyID: keys.ActiveID(),
-		Components: Components{SQLite: "included", Audit: "evidence_only", Secrets: "stripped",
-			Metrics: Exclusion{Included: false, Reason: "tsdb_shared_scope_unprovable"}}}
+		Components: Components{
+			SQLite: "included", Audit: "evidence_only", Secrets: "stripped",
+			Metrics: MetricsArchive{Included: false, Reason: "tsdb_shared_scope_unprovable"},
+		},
+	}
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
 		return Manifest{}, "", err
@@ -182,6 +211,7 @@ func Create(ctx context.Context, store *storage.Store, keys *backupkey.Keyring, 
 		return Manifest{}, "", err
 	}
 	fw := &frameWriter{w: f, key: key, id: m.ArchiveID, plain: sha256.New(), data: sha256.New()}
+	otherWorkspaces := 0
 	err = store.Read(ctx, func(tx *sql.Tx) error {
 		if err := tx.QueryRowContext(ctx, `SELECT w.name, l.state, l.generation FROM workspaces w JOIN workspace_lifecycle l ON l.workspace_id=w.id WHERE w.id=?`, ws).
 			Scan(&m.WorkspaceName, &m.LifecycleState, &m.LifecycleGeneration); err != nil {
@@ -192,6 +222,10 @@ func Create(ctx context.Context, store *storage.Store, keys *backupkey.Keyring, 
 		}
 		if m.LifecycleState == "active" && !opt.AllowActive {
 			return ErrActive
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM workspaces w JOIN workspace_lifecycle l ON l.workspace_id=w.id WHERE w.id<>? AND l.state<>'template'`, ws).
+			Scan(&otherWorkspaces); err != nil {
+			return err
 		}
 		if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&m.SchemaVersion); err != nil {
 			return err
@@ -225,6 +259,21 @@ func Create(ctx context.Context, store *storage.Store, keys *backupkey.Keyring, 
 	}
 	m.Frames, m.PlainBytes = fw.frames, fw.total
 	m.PlainSHA256, m.DataSHA256 = hex.EncodeToString(fw.plain.Sum(nil)), hex.EncodeToString(fw.data.Sum(nil))
+
+	if opt.PrometheusURL != "" || opt.RequireComplete {
+		ma, terr := attachStandaloneTSDB(ctx, keys, m.KeyID, ws, m.ArchiveID, salt, otherWorkspaces, tmp, opt)
+		if terr != nil {
+			if opt.RequireComplete {
+				return Manifest{}, "", terr
+			}
+			m.Completeness = CompletenessPartial
+			m.Components.Metrics = MetricsArchive{Included: false, Reason: scopeReason(terr)}
+		} else {
+			m.Completeness = CompletenessComplete
+			m.Components.Metrics = ma
+		}
+	}
+
 	raw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return Manifest{}, "", err
@@ -239,7 +288,11 @@ func Create(ctx context.Context, store *storage.Store, keys *backupkey.Keyring, 
 	if err := writeFile(filepath.Join(tmp, SigFile), []byte(kid+":"+mac+"\n")); err != nil {
 		return Manifest{}, "", err
 	}
-	sums, err := sumFiles(tmp)
+	var extra []string
+	if m.Components.Metrics.Included {
+		extra = append(extra, MetricsFile)
+	}
+	sums, err := sumFiles(tmp, extra...)
 	if err != nil {
 		return Manifest{}, "", err
 	}
@@ -504,16 +557,12 @@ type Report struct {
 	Checks   []string         `json:"checks"`
 }
 
-// Verify checks the archive in dir: file sums, manifest signature, frame
-// authentication, plaintext digests, per-table counts and digests, scope
-// of every row and that no sealed secret is present. each, when set, is
-// called for every row (restore).
+// Verify checks the archive in dir: manifest signature, file sums, frame
+// authentication, TSDB snapshot integrity (when included), plaintext digests,
+// per-table counts and digests, scope of every row and that no sealed secret
+// is present. each, when set, is called for every row (restore).
 func Verify(dir string, keys *backupkey.Keyring, each func(table string, row map[string]any) error) (Report, error) {
 	var rep Report
-	if err := checkSums(dir); err != nil {
-		return rep, err
-	}
-	rep.Checks = append(rep.Checks, "sha256sums")
 	raw, err := readBounded(filepath.Join(dir, ManifestFile), 1<<20)
 	if err != nil {
 		return rep, err
@@ -532,9 +581,21 @@ func Verify(dir string, keys *backupkey.Keyring, each func(table string, row map
 		return rep, ErrIntegrity
 	}
 	rep.Manifest = m
+	var extra []string
 	if m.Components.Metrics.Included {
-		// A Workspace archive never carries shared TSDB data.
-		return rep, ErrScope
+		extra = append(extra, MetricsFile)
+	}
+	if err := checkSums(dir, extra...); err != nil {
+		return rep, err
+	}
+	rep.Checks = append(rep.Checks, "sha256sums")
+	if m.Components.Metrics.Included {
+		if err := verifyTSDBFile(dir, m, keys, ""); err != nil {
+			return rep, err
+		}
+		rep.Checks = append(rep.Checks, "metrics_tsdb_authenticated")
+	} else if m.Completeness != "" && m.Completeness != CompletenessPartial {
+		return rep, ErrIntegrity
 	}
 	salt, err := hex.DecodeString(m.Salt)
 	if err != nil {
@@ -650,28 +711,52 @@ func Verify(dir string, keys *backupkey.Keyring, each func(table string, row map
 			return rep, ErrIntegrity
 		}
 	}
-	rep.Checks = append(rep.Checks, "frames_authenticated", "plaintext_digest", "table_digests", "row_scope", "secrets_absent", "metrics_excluded")
+	rep.Checks = append(rep.Checks, "frames_authenticated", "plaintext_digest", "table_digests", "row_scope", "secrets_absent")
+	if !m.Components.Metrics.Included {
+		rep.Checks = append(rep.Checks, "metrics_excluded")
+	}
 	return rep, nil
 }
 
 // DrillResult is the outcome of a restore drill.
 type DrillResult struct {
-	Target   string           `json:"target"`
-	Restored map[string]int64 `json:"restored"`
-	Evidence map[string]int64 `json:"evidence_only"`
-	Checks   []string         `json:"checks"`
+	Target          string           `json:"target"`
+	Completeness    string           `json:"completeness"`
+	Restored        map[string]int64 `json:"restored"`
+	Evidence        map[string]int64 `json:"evidence_only"`
+	MetricsRestored bool             `json:"metrics_restored"`
+	MetricsQueries  map[string]int64 `json:"metrics_queries,omitempty"`
+	Checks          []string         `json:"checks"`
+}
+
+// DrillOptions configures optional Prometheus TSDB restore-drill verification.
+type DrillOptions struct {
+	PrometheusBin    string
+	MetricsTargetDir string
 }
 
 // RestoreDrill verifies the archive and restores it into a new isolated
 // database at target (which must not exist): the active database is never
 // touched. Foreign keys are checked at commit and integrity afterwards.
 func RestoreDrill(ctx context.Context, dir string, keys *backupkey.Keyring, target string) (DrillResult, error) {
+	return RestoreDrillWithOptions(ctx, dir, keys, target, DrillOptions{})
+}
+
+// RestoreDrillWithOptions restores SQLite and, for Complete Standalone
+// archives, extracts and optionally queries the TSDB snapshot via an isolated
+// temporary Prometheus process.
+func RestoreDrillWithOptions(ctx context.Context, dir string, keys *backupkey.Keyring, target string, opt DrillOptions) (DrillResult, error) {
 	res := DrillResult{Target: target, Restored: map[string]int64{}, Evidence: map[string]int64{}}
 	if _, err := os.Lstat(target); err == nil {
 		return res, ErrTargetExist
 	}
-	if _, err := Verify(dir, keys, nil); err != nil {
+	rep, err := Verify(dir, keys, nil)
+	if err != nil {
 		return res, err
+	}
+	res.Completeness = rep.Manifest.Completeness
+	if res.Completeness == "" {
+		res.Completeness = CompletenessPartial
 	}
 	store, err := storage.Open(ctx, target, storage.Options{ReadConnections: 1})
 	if err != nil {
@@ -718,6 +803,15 @@ func RestoreDrill(ctx context.Context, dir string, keys *backupkey.Keyring, targ
 		return res, ErrIntegrity
 	}
 	res.Checks = append(res.Checks, "integrity_check")
+	if rep.Manifest.Components.Metrics.Included {
+		mchecks, queries, merr := drillTSDB(ctx, dir, rep.Manifest, keys, opt)
+		if merr != nil {
+			return res, merr
+		}
+		res.MetricsRestored = true
+		res.MetricsQueries = queries
+		res.Checks = append(res.Checks, mchecks...)
+	}
 	return res, nil
 }
 
@@ -766,9 +860,10 @@ func fileSum(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func sumFiles(dir string) ([]byte, error) {
+func sumFiles(dir string, extra ...string) ([]byte, error) {
+	files := append([]string{DataFile, ManifestFile, SigFile}, extra...)
 	var b bytes.Buffer
-	for _, n := range []string{DataFile, ManifestFile, SigFile} {
+	for _, n := range files {
 		s, err := fileSum(filepath.Join(dir, n))
 		if err != nil {
 			return nil, err
@@ -778,13 +873,13 @@ func sumFiles(dir string) ([]byte, error) {
 	return b.Bytes(), nil
 }
 
-// checkSums compares SHA256SUMS with the files (exactly the three files).
-func checkSums(dir string) error {
-	raw, err := readBounded(filepath.Join(dir, SumsFile), 4096)
+// checkSums compares SHA256SUMS with the expected manifest file list.
+func checkSums(dir string, extra ...string) error {
+	raw, err := readBounded(filepath.Join(dir, SumsFile), 8192)
 	if err != nil {
 		return err
 	}
-	want, err := sumFiles(dir)
+	want, err := sumFiles(dir, extra...)
 	if err != nil {
 		return ErrIntegrity
 	}

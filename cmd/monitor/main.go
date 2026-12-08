@@ -24,6 +24,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/intake"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/logging"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/v1import"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
 )
@@ -36,6 +37,7 @@ const usage = `usage: monitor <command> [flags]
 commands:
   serve            run the HTTP API (loopback only)
   migrate          apply schema migrations and print the schema version
+  schema-check     inspect database schema read-only without modifying files
   user-create      create a user (password read from stdin)
   user-grant       grant admin, or operator/viewer on a workspace
   workspace-create create an empty workspace with V2 defaults
@@ -79,6 +81,7 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "path to the JSON config file")
+	allowMissing := fs.Bool("allow-missing", false, "schema-check: succeed when database file does not exist")
 	username := fs.String("username", "", "username")
 	role := fs.String("role", "", "admin, operator or viewer")
 	wsID := fs.String("workspace", "", "workspace id")
@@ -97,6 +100,9 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 	targetPort := fs.String("target-port", "", "candidate port id")
 	requestKey := fs.String("request-key", "", "idempotency key (8-128 characters)")
 	actor := fs.String("actor", "", "username the decision is made as")
+	promDataDir := fs.String("prom-data-dir", "", "archive-create: Standalone Prometheus data directory containing TSDB snapshots")
+	requireComplete := fs.Bool("require-complete", false, "archive-create: fail unless Standalone TSDB snapshot can be included")
+	promBin := fs.String("prom-bin", "", "archive-restore-drill: optional prometheus binary path to verify restored TSDB queries")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -113,6 +119,24 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 		return fmt.Errorf("unknown command %q", command)
 	}
 	switch command {
+	case "schema-check":
+		st, err := storage.InspectSchema(ctx, cfg.DatabasePath())
+		if err != nil {
+			return err
+		}
+		if err := json.NewEncoder(stdout).Encode(st); err != nil {
+			return err
+		}
+		if !st.Exists {
+			if *allowMissing {
+				return nil
+			}
+			return fmt.Errorf("database %s does not exist", st.Path)
+		}
+		if st.SchemaTooNew {
+			return apperr.New(apperr.CodeSchemaTooNew, fmt.Sprintf("database schema %d is newer than binary schema %d", st.SchemaVersion, st.BinarySchema))
+		}
+		return nil
 	case "backup-verify", "backup-restore":
 		return recoverCommand(ctx, command, cfg, logger, *dir, *target, *verifyMode, stdout, stderr)
 	case "recovery-status":
@@ -261,7 +285,11 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 		fmt.Fprintln(stdout, id)
 		return nil
 	case "archive-create", "archive-verify", "archive-restore-drill", "archive-list":
-		return archiveCommand(ctx, a, command, *wsID, *reviewID, *target, stdout)
+		return archiveCommand(ctx, a, command, *wsID, *reviewID, *target, archiveCmdOpts{
+			PromDataDir:     *promDataDir,
+			RequireComplete: *requireComplete,
+			PromBin:         *promBin,
+		}, stdout)
 	case "backup-create":
 		manifest, path, err := a.Store.Backup(ctx, cfg.BackupDir(), a.Keys, time.Now())
 		outcome := "success"
@@ -306,6 +334,7 @@ var commandModes = map[string]app.Mode{
 	"archive-list":          app.ModeOnline,
 	// Recovery commands do not open the active database at all (R-07);
 	// they are listed only so that the command is known.
+	"schema-check":    0,
 	"backup-verify":   0,
 	"backup-restore":  0,
 	"recovery-status": 0,

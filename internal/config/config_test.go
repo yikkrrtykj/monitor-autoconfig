@@ -97,4 +97,28 @@ func TestShadowModeHardBan(t *testing.T) {
 	if err != nil || !cfg.ShadowMode {
 		t.Fatalf("environment disabled shadow mode: %v", err)
 	}
+
+	// E-R01: Standalone deploy mode, NotificationsEnabled default false, non-overlapping dirs.
+	if cfg.NotificationsEnabled || cfg.EffectiveDeployMode() != "shadow" {
+		t.Fatalf("unexpected defaults: notifications_enabled=%v mode=%s", cfg.NotificationsEnabled, cfg.EffectiveDeployMode())
+	}
+	for name, body := range map[string]string{
+		"bad deploy_mode":       `{` + base + `, "deploy_mode": "prod"}`,
+		"shadow false mismatch": `{` + base + `, "deploy_mode": "shadow", "shadow_mode": false}`,
+		"standalone shadow on":  `{` + base + `, "deploy_mode": "standalone", "shadow_mode": true}`,
+		"infra dir in shadow":   `{` + base + `, "monitor_infra_target_dir": "/var/lib/monitor-v2/targets/infra"}`,
+		"snmp dir in shadow":    `{` + base + `, "infra_snmp_target_dir": "/var/lib/monitor-v2/targets/snmp"}`,
+		"overlap infra/snmp":    `{` + base + `, "deploy_mode": "standalone", "shadow_mode": false, "monitor_infra_target_dir": "/var/lib/monitor-v2/targets", "infra_snmp_target_dir": "/var/lib/monitor-v2/targets/snmp"}`,
+	} {
+		if _, err := Load(write(t, body), nil); err == nil {
+			t.Errorf("%s: unexpectedly accepted", name)
+		}
+	}
+	standalone, err := Load(write(t, `{`+base+`, "deploy_mode": "standalone", "shadow_mode": false, "monitor_infra_target_dir": "/var/lib/monitor-v2/targets/infra", "infra_snmp_target_dir": "/var/lib/monitor-v2/targets/snmp", "monitor_custom_target_dir": "/var/lib/monitor-v2/targets/custom", "monitor_player_target_dir": "/var/lib/monitor-v2/targets/players"}`), nil)
+	if err != nil {
+		t.Fatalf("standalone config rejected: %v", err)
+	}
+	if standalone.EffectiveDeployMode() != "standalone" || standalone.NotificationsEnabled {
+		t.Fatalf("standalone defaults wrong: %+v", standalone)
+	}
 }

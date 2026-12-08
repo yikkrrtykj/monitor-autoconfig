@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +32,16 @@ var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9-]{8,128}$`)
 // Endpoint is a validated Feishu custom bot webhook.
 type Endpoint struct {
 	host, token string
+}
+
+// TargetFingerprint returns a non-reversible SHA-256 hex digest binding a
+// delivery to its Workspace and webhook destination without exposing the token.
+func TargetFingerprint(ws string, ep Endpoint) string {
+	if ep.host == "" || ep.token == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("feishu-target/1|" + ws + "|" + ep.host + "|" + ep.token))
+	return hex.EncodeToString(sum[:])
 }
 
 // Error codes (never carry a URL, token or response body).
@@ -202,10 +213,15 @@ type Transport interface {
 }
 
 // DeliveryError is a classified failure: Code never contains a URL, token
-// or response body; Retry says whether a later attempt may succeed.
+// or response body; Retry says whether a later attempt may succeed;
+// Uncertain means the request may already have reached Feishu, so automatic
+// resending must stop and the row stays uncertain instead of duplicating.
+// HTTP webhook delivery to Feishu is intentionally NOT exactly-once across
+// transport ambiguity or post-send crash windows.
 type DeliveryError struct {
-	Code  string
-	Retry bool
+	Code      string
+	Retry     bool
+	Uncertain bool
 }
 
 func (e *DeliveryError) Error() string { return e.Code }
@@ -229,7 +245,8 @@ func NewHTTPSender(timeout time.Duration) *HTTPSender {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 
-// Post sends card to ep.
+// Post sends card to ep. Note: Feishu HTTP webhook calls are not transactional
+// (not strictly exactly-once when response/timeout ambiguity happens).
 func (s *HTTPSender) Post(ctx context.Context, ep Endpoint, signSecret string, card map[string]any) error {
 	if !webhookHosts[ep.host] || !tokenPattern.MatchString(ep.token) {
 		return &DeliveryError{Code: ErrWebhookInvalid}
@@ -275,13 +292,15 @@ func (s *HTTPSender) Post(ctx context.Context, ep Endpoint, signSecret string, c
 }
 
 // feishuResult reads {"code":0} (current) or {"StatusCode":0} (legacy).
+// On HTTP 200 with malformed or unreadable body, the request already reached
+// Feishu, so we report Uncertain instead of retrying and risking duplicates.
 func feishuResult(data []byte) error {
 	var r struct {
 		Code       *int `json:"code"`
 		StatusCode *int `json:"StatusCode"`
 	}
 	if err := json.Unmarshal(data, &r); err != nil {
-		return &DeliveryError{Code: "response_invalid", Retry: true}
+		return &DeliveryError{Code: "response_invalid", Uncertain: true}
 	}
 	code := -1
 	switch {
@@ -296,7 +315,7 @@ func feishuResult(data []byte) error {
 	case 11232, 9499: // rate limited / frequency control
 		return &DeliveryError{Code: "feishu_" + strconv.Itoa(code), Retry: true}
 	case -1:
-		return &DeliveryError{Code: "response_invalid", Retry: true}
+		return &DeliveryError{Code: "response_invalid", Uncertain: true}
 	}
 	return &DeliveryError{Code: "feishu_" + strconv.Itoa(code)}
 }
@@ -305,9 +324,9 @@ func classifyTransport(err error) error {
 	var ne net.Error
 	switch {
 	case errors.Is(err, context.Canceled):
-		return &DeliveryError{Code: "cancelled", Retry: true}
+		return &DeliveryError{Code: "cancelled", Uncertain: true}
 	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()):
-		return &DeliveryError{Code: "timeout", Retry: true}
+		return &DeliveryError{Code: "timeout", Uncertain: true}
 	}
 	msg := err.Error()
 	switch {

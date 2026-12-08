@@ -18,6 +18,8 @@ type Record struct {
 	Path                string  `json:"path"`
 	LifecycleGeneration int64   `json:"lifecycle_generation"`
 	LifecycleState      string  `json:"lifecycle_state"`
+	Completeness        string  `json:"completeness"`
+	MetricsIncluded     bool    `json:"metrics_included"`
 	ManifestSHA256      string  `json:"manifest_sha256"`
 	Rows                int64   `json:"rows"`
 	CreatedAt           string  `json:"created_at"`
@@ -37,9 +39,17 @@ func Register(ctx context.Context, store *storage.Store, m Manifest, path string
 	for _, t := range m.Tables {
 		rows += t.Rows
 	}
+	completeness := m.Completeness
+	if completeness == "" {
+		completeness = CompletenessPartial
+	}
+	metricsFlag := 0
+	if m.Components.Metrics.Included {
+		metricsFlag = 1
+	}
 	return store.Write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO workspace_archives (id, workspace_id, path, lifecycle_generation, lifecycle_state, manifest_sha256, rows, created_at, created_by)
-			VALUES (?,?,?,?,?,?,?,?,?)`, m.ArchiveID, m.WorkspaceID, path, m.LifecycleGeneration, m.LifecycleState, sum, rows, m.CreatedAt, m.CreatedBy)
+		_, err := tx.ExecContext(ctx, `INSERT INTO workspace_archives (id, workspace_id, path, lifecycle_generation, lifecycle_state, completeness, metrics_included, manifest_sha256, rows, created_at, created_by)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?)`, m.ArchiveID, m.WorkspaceID, path, m.LifecycleGeneration, m.LifecycleState, completeness, metricsFlag, sum, rows, m.CreatedAt, m.CreatedBy)
 		return err
 	})
 }
@@ -68,7 +78,7 @@ func MarkDrill(ctx context.Context, store *storage.Store, id string, passed bool
 func List(ctx context.Context, store *storage.Store, ws string) ([]Record, error) {
 	var out []Record
 	err := store.Read(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT id, workspace_id, path, lifecycle_generation, lifecycle_state, manifest_sha256, rows, created_at, created_by, verified_at, drill_at, drill_outcome
+		rows, err := tx.QueryContext(ctx, `SELECT id, workspace_id, path, lifecycle_generation, lifecycle_state, completeness, metrics_included, manifest_sha256, rows, created_at, created_by, verified_at, drill_at, drill_outcome
 			FROM workspace_archives WHERE workspace_id=? ORDER BY created_at DESC, id DESC LIMIT 100`, ws)
 		if err != nil {
 			return err
@@ -76,9 +86,11 @@ func List(ctx context.Context, store *storage.Store, ws string) ([]Record, error
 		defer rows.Close()
 		for rows.Next() {
 			var r Record
-			if err := rows.Scan(&r.ID, &r.WorkspaceID, &r.Path, &r.LifecycleGeneration, &r.LifecycleState, &r.ManifestSHA256, &r.Rows, &r.CreatedAt, &r.CreatedBy, &r.VerifiedAt, &r.DrillAt, &r.DrillOutcome); err != nil {
+			var metricsInt int
+			if err := rows.Scan(&r.ID, &r.WorkspaceID, &r.Path, &r.LifecycleGeneration, &r.LifecycleState, &r.Completeness, &metricsInt, &r.ManifestSHA256, &r.Rows, &r.CreatedAt, &r.CreatedBy, &r.VerifiedAt, &r.DrillAt, &r.DrillOutcome); err != nil {
 				return err
 			}
+			r.MetricsIncluded = metricsInt != 0
 			out = append(out, r)
 		}
 		return rows.Err()
@@ -90,8 +102,11 @@ func List(ctx context.Context, store *storage.Store, ws string) ([]Record, error
 func Lookup(ctx context.Context, store *storage.Store, id string) (Record, error) {
 	var r Record
 	err := store.Read(ctx, func(tx *sql.Tx) error {
-		return tx.QueryRowContext(ctx, `SELECT id, workspace_id, path, lifecycle_generation, lifecycle_state, manifest_sha256, rows, created_at, created_by, verified_at, drill_at, drill_outcome
-			FROM workspace_archives WHERE id=?`, id).Scan(&r.ID, &r.WorkspaceID, &r.Path, &r.LifecycleGeneration, &r.LifecycleState, &r.ManifestSHA256, &r.Rows, &r.CreatedAt, &r.CreatedBy, &r.VerifiedAt, &r.DrillAt, &r.DrillOutcome)
+		var metricsInt int
+		err := tx.QueryRowContext(ctx, `SELECT id, workspace_id, path, lifecycle_generation, lifecycle_state, completeness, metrics_included, manifest_sha256, rows, created_at, created_by, verified_at, drill_at, drill_outcome
+			FROM workspace_archives WHERE id=?`, id).Scan(&r.ID, &r.WorkspaceID, &r.Path, &r.LifecycleGeneration, &r.LifecycleState, &r.Completeness, &metricsInt, &r.ManifestSHA256, &r.Rows, &r.CreatedAt, &r.CreatedBy, &r.VerifiedAt, &r.DrillAt, &r.DrillOutcome)
+		r.MetricsIncluded = metricsInt != 0
+		return err
 	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return r, errors.New("archive not registered")

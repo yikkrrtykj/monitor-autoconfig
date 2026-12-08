@@ -6415,7 +6415,7 @@
     "/api/v2/workspaces/{ws}/notifications/deliveries": {
       "get": {
         "operationId": "listNotificationDeliveries",
-        "description": "V2.0-E E3 notification deliveries (state pending, sent, failed, suppressed_shadow, suppressed_disabled; last_error is a classified code only).",
+        "description": "V2.0-E E3/E-R03 notification deliveries (state pending, sending, sent, failed, uncertain, suppressed_shadow, suppressed_disabled, suppressed_lifecycle, suppressed_target_changed; last_error is a classified code only).",
         "responses": {
           "200": {
             "description": "OK",
@@ -10516,7 +10516,21 @@
           },
           "archive": {
             "type": "string",
-            "description": "Verified, restore-drilled archive of the current lifecycle generation (absent when none)."
+            "description": "Verified, restore-drilled complete archive of the current lifecycle generation (absent when none)."
+          },
+          "archive_completeness": {
+            "type": "string",
+            "enum": [
+              "complete",
+              "partial"
+            ]
+          },
+          "metrics_archived": {
+            "type": "boolean"
+          },
+          "partial_archive": {
+            "type": "string",
+            "description": "Verified, restore-drilled partial (SQLite-only) archive id when TSDB metrics are absent."
           }
         },
         "additionalProperties": false,
@@ -10526,7 +10540,8 @@
           "blockers",
           "open_windows",
           "history_rows",
-          "verified_backup"
+          "verified_backup",
+          "metrics_archived"
         ]
       },
       "Preferences": {
@@ -12745,10 +12760,14 @@
             "type": "string",
             "enum": [
               "pending",
+              "sending",
               "sent",
               "failed",
+              "uncertain",
               "suppressed_shadow",
-              "suppressed_disabled"
+              "suppressed_disabled",
+              "suppressed_lifecycle",
+              "suppressed_target_changed"
             ]
           },
           "attempts": {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -267,4 +268,90 @@ func TestKilledRecoveryIsReportedAndNeverRepeated(t *testing.T) {
 	if n := len(recoverylog.Unfinished(recs)); n != 2 {
 		t.Fatalf("the killed operations stay reported as unfinished: %d", n)
 	}
+}
+
+func TestSchemaCheckReadOnlyAndVersionGates(t *testing.T) {
+	c := newCLI(t)
+
+	// 1) Missing DB: fails without -allow-missing, succeeds with -allow-missing,
+	// and never creates the database, WAL/SHM, or keys directory.
+	out, err := c.run("schema-check")
+	if err == nil {
+		t.Fatal("expected schema-check to fail when database is missing")
+	}
+	var st storage.SchemaStatus
+	if jerr := json.Unmarshal([]byte(out), &st); jerr != nil {
+		t.Fatalf("decode missing output %q: %v", out, jerr)
+	}
+	if st.Exists || !st.Compatible || !st.NeedsMigration || st.SchemaTooNew || st.BinarySchema != storage.LatestSchemaVersion() {
+		t.Fatalf("unexpected missing status: %+v", st)
+	}
+	out = c.must("schema-check", "-allow-missing")
+	if jerr := json.Unmarshal([]byte(out), &st); jerr != nil || st.Exists {
+		t.Fatalf("allow-missing output %q err=%v st=%+v", out, jerr, st)
+	}
+	if _, statErr := os.Stat(c.data); !os.IsNotExist(statErr) {
+		t.Fatalf("schema-check created data dir on missing DB: %v", statErr)
+	}
+
+	// 2) Schema 17 DB: compatible with migration needed, strictly read-only.
+	if err := os.MkdirAll(c.data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeVersion := func(v int) {
+		t.Helper()
+		db, err := sql.Open("sqlite", c.db())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS sentinel (id INTEGER PRIMARY KEY);`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`PRAGMA user_version = ` + strings.TrimSpace(jsonNumber(v))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeVersion(17)
+	infoBefore, err := os.Stat(c.db())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out = c.must("schema-check")
+	if err := json.Unmarshal([]byte(out), &st); err != nil {
+		t.Fatal(err)
+	}
+	if !st.Exists || st.SchemaVersion != 17 || !st.Compatible || !st.NeedsMigration || st.SchemaTooNew {
+		t.Fatalf("schema 17 status: %+v", st)
+	}
+	if _, err := os.Stat(c.db() + "-wal"); !os.IsNotExist(err) {
+		t.Fatalf("schema-check created WAL file")
+	}
+	post, err := storage.InspectSchema(context.Background(), c.db())
+	if err != nil || post.SchemaVersion != 17 {
+		t.Fatalf("schema-check mutated schema version: %+v err=%v", post, err)
+	}
+	infoAfter, _ := os.Stat(c.db())
+	if !infoAfter.ModTime().Equal(infoBefore.ModTime()) || infoAfter.Size() != infoBefore.Size() {
+		t.Fatalf("schema-check touched database file metadata")
+	}
+
+	// 3) Schema newer than binary: fails and refuses rollback/upgrade compatibility.
+	tooNew := storage.LatestSchemaVersion() + 1
+	writeVersion(tooNew)
+	out, err = c.run("schema-check")
+	if err == nil {
+		t.Fatal("expected schema-check to fail on schema newer than binary")
+	}
+	if jerr := json.Unmarshal([]byte(out), &st); jerr != nil {
+		t.Fatalf("decode too-new output %q: %v", out, jerr)
+	}
+	if !st.Exists || st.SchemaVersion != tooNew || st.Compatible || st.NeedsMigration || !st.SchemaTooNew {
+		t.Fatalf("unexpected too-new status: %+v", st)
+	}
+}
+
+func jsonNumber(n int) string {
+	b, _ := json.Marshal(n)
+	return string(b)
 }

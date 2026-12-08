@@ -12,10 +12,16 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/archive"
 )
 
+type archiveCmdOpts struct {
+	PromDataDir     string
+	RequireComplete bool
+	PromBin         string
+}
+
 // archiveCommand runs archive-create, archive-verify, archive-restore-drill
-// and archive-list (V2.0-E E4). Every result is audited; none of them
+// and archive-list (V2.0-E E4 / E-R04). Every result is audited; none of them
 // deletes or changes Workspace history.
-func archiveCommand(ctx context.Context, a *app.App, command, ws, id, target string, stdout io.Writer) error {
+func archiveCommand(ctx context.Context, a *app.App, command, ws, id, target string, opt archiveCmdOpts, stdout io.Writer) error {
 	now := time.Now()
 	audit := func(action, object string, err error, detail map[string]any) {
 		result := "success"
@@ -33,11 +39,18 @@ func archiveCommand(ctx context.Context, a *app.App, command, ws, id, target str
 		if ws == "" {
 			return errors.New("-workspace is required")
 		}
-		m, path, err := archive.Create(ctx, a.Store, a.Keys, ws, filepath.Join(a.Config.DataDir, "archives"), archive.Options{Actor: "cli", Now: now})
+		m, path, err := archive.Create(ctx, a.Store, a.Keys, ws, filepath.Join(a.Config.DataDir, "archives"), archive.Options{
+			Actor:             "cli",
+			Now:               now,
+			DeployMode:        a.Config.EffectiveDeployMode(),
+			PrometheusURL:     a.Config.PrometheusURL,
+			PrometheusDataDir: opt.PromDataDir,
+			RequireComplete:   opt.RequireComplete,
+		})
 		if err == nil {
 			err = archive.Register(ctx, a.Store, m, path)
 		}
-		audit("workspace.archive.create", m.ArchiveID, err, map[string]any{"generation": m.LifecycleGeneration})
+		audit("workspace.archive.create", m.ArchiveID, err, map[string]any{"generation": m.LifecycleGeneration, "completeness": m.Completeness, "metrics_included": m.Components.Metrics.Included})
 		if err != nil {
 			return err
 		}
@@ -72,7 +85,9 @@ func archiveCommand(ctx context.Context, a *app.App, command, ws, id, target str
 		if target == "" {
 			return errors.New("-target is required (a new database path)")
 		}
-		res, err := archive.RestoreDrill(ctx, rec.Path, a.Keys, target)
+		res, err := archive.RestoreDrillWithOptions(ctx, rec.Path, a.Keys, target, archive.DrillOptions{
+			PrometheusBin: opt.PromBin,
+		})
 		if !errors.Is(err, archive.ErrTargetExist) {
 			if merr := archive.MarkDrill(ctx, a.Store, id, err == nil, now); err == nil {
 				err = merr
@@ -81,7 +96,7 @@ func archiveCommand(ctx context.Context, a *app.App, command, ws, id, target str
 				err = archive.MarkVerified(ctx, a.Store, id, now)
 			}
 		}
-		audit("workspace.archive.restore_drill", id, err, map[string]any{"target": target})
+		audit("workspace.archive.restore_drill", id, err, map[string]any{"target": target, "completeness": res.Completeness, "metrics_restored": res.MetricsRestored})
 		if err != nil {
 			return err
 		}

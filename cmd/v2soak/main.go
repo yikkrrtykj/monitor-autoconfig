@@ -1,23 +1,28 @@
-// Command v2soak is the V2.0-E E6 stability acceptance tool. It samples a
-// running V2 instance from outside (read only): /readyz, the process
-// (RSS, threads, open files from /proc), the database and WAL size and,
-// read-only from SQLite, the notification deliveries that left the process.
-// It writes one JSON line per sample and a final report.
+// Command v2soak is the V2.0-E E6 / E-R05 stability acceptance tool. It
+// samples a running V2 instance from outside (read-only) across process
+// identity (/proc/<pid>/stat & cmdline), /readyz, authenticated /live and
+// /stream (SSE), SQLite DB/WAL + delivery counters, loopback Prometheus, and
+// optional V1 shadow parity reports.
 //
-// The verdict names the duration actually observed: passed_72h only when at
-// least -require (default 72h) was sampled; a shorter run that meets every
-// threshold is short_run_passed and never stands for the 72 h gate.
+// Fail-closed: idle /readyz polling alone can NEVER produce a pass in
+// standalone or shadow modes; missing operational evidence produces
+// Verdict="incomplete_evidence" and exits non-zero.
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"os/signal"
@@ -31,21 +36,40 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+var toolVersion = "dev"
+
 // Sample is one observation.
 type Sample struct {
-	At           time.Time `json:"at"`
-	Ready        bool      `json:"ready"`
-	ReadyStatus  int       `json:"ready_status"`
-	ReadyMillis  float64   `json:"ready_ms"`
-	ReadyError   string    `json:"ready_error,omitempty"`
-	RSSBytes     int64     `json:"rss_bytes"`
-	Threads      int       `json:"threads"`
-	OpenFiles    int       `json:"open_files"`
-	DBBytes      int64     `json:"db_bytes"`
-	WALBytes     int64     `json:"wal_bytes"`
-	Sent         int64     `json:"deliveries_sent"`
-	Suppressed   int64     `json:"deliveries_suppressed"`
-	ProcessAlive bool      `json:"process_alive"`
+	At                 time.Time `json:"at"`
+	Ready              bool      `json:"ready"`
+	ReadyStatus        int       `json:"ready_status"`
+	ReadyMillis        float64   `json:"ready_ms"`
+	ReadyError         string    `json:"ready_error,omitempty"`
+	RSSBytes           int64     `json:"rss_bytes"`
+	Threads            int       `json:"threads"`
+	OpenFiles          int       `json:"open_files"`
+	ProcessAlive       bool      `json:"process_alive"`
+	ProcessStartTicks  uint64    `json:"process_start_ticks,omitempty"`
+	ProcessCmdline     string    `json:"process_cmdline,omitempty"`
+	DBBytes            int64     `json:"db_bytes"`
+	WALBytes           int64     `json:"wal_bytes"`
+	DBReadAttempted    bool      `json:"db_read_attempted,omitempty"`
+	Sent               int64     `json:"deliveries_sent"`
+	Suppressed         int64     `json:"deliveries_suppressed"`
+	DBReadError        string    `json:"db_read_error,omitempty"`
+	LiveAttempted      bool      `json:"live_attempted,omitempty"`
+	LiveOK             bool      `json:"live_ok,omitempty"`
+	LiveStatus         int       `json:"live_status,omitempty"`
+	LiveSystemHealthOK bool      `json:"live_system_health_ok,omitempty"`
+	LiveError          string    `json:"live_error,omitempty"`
+	SSEAttempted       bool      `json:"sse_attempted,omitempty"`
+	SSEOK              bool      `json:"sse_ok,omitempty"`
+	SSEError           string    `json:"sse_error,omitempty"`
+	PromAttempted      bool      `json:"prom_attempted,omitempty"`
+	PromOK             bool      `json:"prom_ok,omitempty"`
+	PromUpTargets      int64     `json:"prom_up_targets,omitempty"`
+	PromProbeSeries    int64     `json:"prom_probe_series,omitempty"`
+	PromError          string    `json:"prom_error,omitempty"`
 }
 
 // Thresholds of the verdict.
@@ -55,29 +79,61 @@ type Thresholds struct {
 	MaxRSSGrowth    float64       `json:"max_rss_growth_ratio"`
 	MaxFDGrowth     int           `json:"max_open_files_growth"`
 	MaxWALBytes     int64         `json:"max_wal_bytes"`
+	MaxSampleGap    time.Duration `json:"max_sample_gap"`
 	Warmup          time.Duration `json:"warmup"`
 	ShadowNoSend    bool          `json:"shadow_no_send"`
 }
 
+// EvalOptions carries operational evidence metadata evaluated alongside samples.
+type EvalOptions struct {
+	Mode            string
+	ToolVersion     string
+	BinaryVersion   string
+	ConfigSHA256    string
+	V1ParityChecked bool
+	V1ParityPassed  bool
+	V1ParityError   string
+}
+
 // Report is the final result.
 type Report struct {
-	Verdict      string     `json:"verdict"` // passed_72h, short_run_passed, failed, no_samples
-	Required     string     `json:"required_duration"`
-	Observed     string     `json:"observed_duration"`
-	Samples      int        `json:"samples"`
-	Availability float64    `json:"availability"`
-	ReadyP99     float64    `json:"ready_p99_ms"`
-	RSSBaseline  int64      `json:"rss_baseline_bytes"`
-	RSSMax       int64      `json:"rss_max_bytes"`
-	RSSEnd       int64      `json:"rss_end_bytes"`
-	FDBaseline   int        `json:"open_files_baseline"`
-	FDMax        int        `json:"open_files_max"`
-	WALMax       int64      `json:"wal_max_bytes"`
-	Sent         int64      `json:"deliveries_sent_during_run"`
-	Restarts     int        `json:"process_gaps"`
-	Failures     []string   `json:"failures"`
-	Thresholds   Thresholds `json:"thresholds"`
-	Note         string     `json:"note"`
+	Verdict             string     `json:"verdict"` // passed_72h, short_run_passed, incomplete_evidence, failed, no_samples
+	Mode                string     `json:"mode"`
+	ToolVersion         string     `json:"tool_version"`
+	BinaryVersion       string     `json:"binary_version,omitempty"`
+	ConfigSHA256        string     `json:"config_sha256,omitempty"`
+	Required            string     `json:"required_duration"`
+	Observed            string     `json:"observed_duration"`
+	Samples             int        `json:"samples"`
+	Availability        float64    `json:"availability"`
+	ReadyP99            float64    `json:"ready_p99_ms"`
+	MaxSampleGapSeconds float64    `json:"max_sample_gap_seconds"`
+	RSSBaseline         int64      `json:"rss_baseline_bytes"`
+	RSSMax              int64      `json:"rss_max_bytes"`
+	RSSEnd              int64      `json:"rss_end_bytes"`
+	FDBaseline          int        `json:"open_files_baseline"`
+	FDMax               int        `json:"open_files_max"`
+	WALMax              int64      `json:"wal_max_bytes"`
+	Sent                int64      `json:"deliveries_sent_during_run"`
+	DBReadErrors        int        `json:"db_read_errors"`
+	Restarts            int        `json:"process_gaps"`
+	LiveAvailability    float64    `json:"live_availability"`
+	SSEChecksPassed     int        `json:"sse_checks_passed"`
+	PromAvailability    float64    `json:"prom_availability"`
+	V1ParityPassed      bool       `json:"v1_parity_passed"`
+	MissingEvidence     []string   `json:"missing_evidence"`
+	Failures            []string   `json:"failures"`
+	Thresholds          Thresholds `json:"thresholds"`
+	Note                string     `json:"note"`
+}
+
+type v1ParityReport struct {
+	Passed          *bool  `json:"passed"`
+	V1Mutated       *bool  `json:"v1_mutated"`
+	ComparedTargets int    `json:"compared_targets"`
+	ComparedDevices int    `json:"compared_devices"`
+	TotalCompared   int    `json:"total_compared"`
+	Summary         string `json:"summary,omitempty"`
 }
 
 func main() {
@@ -89,40 +145,122 @@ func main() {
 
 func run(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("v2soak", flag.ContinueOnError)
+	mode := fs.String("mode", "self-test", "acceptance mode: self-test, standalone, or shadow")
 	base := fs.String("url", "http://127.0.0.1:8080", "V2 base URL (loopback)")
-	pid := fs.Int("pid", 0, "V2 process id (0: process facts not sampled)")
+	pid := fs.Int("pid", 0, "V2 process id")
 	dataDir := fs.String("data-dir", "", "V2 data directory (database read only)")
+	wsID := fs.String("workspace", "", "Workspace id for authenticated /live and /stream probes")
+	username := fs.String("username", "", "username for loopback login")
+	passwordFile := fs.String("password-file", "", "file holding login password")
+	passwordEnv := fs.String("password-env", "", "environment variable holding login password")
+	promURL := fs.String("prom-url", "", "loopback Prometheus base URL")
+	parityFile := fs.String("v1-parity-file", "", "shadow mode V1 read-only parity JSON file")
+	configPath := fs.String("config", "", "instance config path whose SHA-256 is bound into report")
+	binaryVer := fs.String("binary-version", "", "monitor binary version bound into report")
 	duration := fs.Duration("duration", 72*time.Hour, "how long to sample")
 	require := fs.Duration("require", 72*time.Hour, "duration that the full verdict requires")
 	interval := fs.Duration("interval", 10*time.Second, "sample interval")
 	out := fs.String("out", "", "directory for samples.jsonl and report.json (must not exist)")
-	shadow := fs.Bool("shadow", true, "the instance runs in shadow mode: any sent delivery fails the run")
-	th := Thresholds{MinAvailability: 0.999, MaxReadyMillis: 500, MaxRSSGrowth: 0.25, MaxFDGrowth: 64, MaxWALBytes: 256 << 20, Warmup: 10 * time.Minute}
+	shadow := fs.Bool("shadow", true, "fail if any notification delivery was sent")
+	th := Thresholds{
+		MinAvailability: 0.999,
+		MaxReadyMillis:  500,
+		MaxRSSGrowth:    0.25,
+		MaxFDGrowth:     64,
+		MaxWALBytes:     256 << 20,
+		Warmup:          10 * time.Minute,
+	}
 	fs.Float64Var(&th.MinAvailability, "min-availability", th.MinAvailability, "minimum ready ratio")
 	fs.Float64Var(&th.MaxReadyMillis, "max-ready-ms", th.MaxReadyMillis, "maximum p99 /readyz latency")
 	fs.Float64Var(&th.MaxRSSGrowth, "max-rss-growth", th.MaxRSSGrowth, "maximum RSS growth after warm-up (ratio)")
 	fs.IntVar(&th.MaxFDGrowth, "max-fd-growth", th.MaxFDGrowth, "maximum open-file growth after warm-up")
 	fs.Int64Var(&th.MaxWALBytes, "max-wal-bytes", th.MaxWALBytes, "maximum WAL size")
+	fs.DurationVar(&th.MaxSampleGap, "max-sample-gap", 0, "maximum gap between consecutive samples (default max(3*interval, 60s))")
 	fs.DurationVar(&th.Warmup, "warmup", th.Warmup, "baseline is taken after this time")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	th.ShadowNoSend = *shadow
-	u, err := url.Parse(*base)
-	if err != nil || u.Hostname() == "" {
-		return errors.New("-url must be an http URL")
+	shadowSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "shadow" {
+			shadowSet = true
+		}
+	})
+	switch *mode {
+	case "self-test", "standalone", "shadow":
+	default:
+		return fmt.Errorf("invalid -mode %q (want self-test, standalone, or shadow)", *mode)
 	}
-	if h := u.Hostname(); h != "127.0.0.1" && h != "localhost" && h != "::1" {
-		return errors.New("-url must be a loopback address (the tool never reaches beyond the host)")
+	switch {
+	case *mode == "shadow":
+		th.ShadowNoSend = true
+	case shadowSet:
+		th.ShadowNoSend = *shadow
+	case *mode == "standalone":
+		th.ShadowNoSend = false
+	default:
+		th.ShadowNoSend = *shadow
+	}
+	if err := validateLoopbackURL(*base); err != nil {
+		return fmt.Errorf("-url: %w", err)
+	}
+	if *promURL != "" {
+		if err := validateLoopbackURL(*promURL); err != nil {
+			return fmt.Errorf("-prom-url: %w", err)
+		}
 	}
 	if *out == "" {
 		return errors.New("-out is required")
 	}
+	if *interval < 50*time.Millisecond || *duration < *interval {
+		return errors.New("-interval must be >= 50ms and <= -duration")
+	}
+	if th.MaxSampleGap <= 0 {
+		th.MaxSampleGap = 3 * *interval
+		if th.MaxSampleGap < 60*time.Second {
+			th.MaxSampleGap = 60 * time.Second
+		}
+	}
+
+	var configSHA string
+	if *configPath != "" {
+		rawCfg, err := readBounded(*configPath, 1<<20)
+		if err != nil {
+			return fmt.Errorf("-config: %w", err)
+		}
+		sum := sha256.Sum256(rawCfg)
+		configSHA = hex.EncodeToString(sum[:])
+	}
+
+	var password string
+	if *passwordFile != "" {
+		rawPw, err := readBounded(*passwordFile, 4096)
+		if err != nil {
+			return fmt.Errorf("-password-file: %w", err)
+		}
+		password = strings.TrimRight(string(rawPw), "\r\n")
+	} else if *passwordEnv != "" {
+		password = os.Getenv(*passwordEnv)
+	}
+
+	evalOpts := EvalOptions{
+		Mode:          *mode,
+		ToolVersion:   toolVersion,
+		BinaryVersion: strings.TrimSpace(*binaryVer),
+		ConfigSHA256:  configSHA,
+	}
+	if *parityFile != "" {
+		evalOpts.V1ParityChecked = true
+		ok, perr := inspectParityFile(*parityFile)
+		if perr != nil {
+			evalOpts.V1ParityError = perr.Error()
+		} else {
+			evalOpts.V1ParityPassed = ok
+		}
+	}
+
 	if err := os.Mkdir(*out, 0o700); err != nil {
 		return fmt.Errorf("-out: %w", err)
-	}
-	if *interval < time.Second || *duration < *interval {
-		return errors.New("-interval must be >= 1s and <= -duration")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -132,22 +270,44 @@ func run(args []string, stdout io.Writer) error {
 	}
 	defer f.Close()
 	enc := json.NewEncoder(f)
-	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	var db *sql.DB
-	if *dataDir != "" {
-		db, err = sql.Open("sqlite", "file:"+filepath.Join(*dataDir, "monitor.db")+"?mode=ro&_pragma=busy_timeout(2000)")
-		if err != nil {
-			return err
-		}
-		defer db.Close()
-		db.SetMaxOpenConns(1)
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Jar:     jar,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
+	trimmedBase := strings.TrimRight(*base, "/")
+	if *username != "" && password != "" {
+		_ = loginLoopback(ctx, client, trimmedBase, *username, password)
+	}
+
+	var db *sql.DB
+	var dbOpenErr string
+	if *dataDir != "" {
+		dbPath := filepath.Join(*dataDir, "monitor.db")
+		if _, err := os.Stat(dbPath); err != nil {
+			dbOpenErr = "missing_db"
+		} else {
+			db, err = sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_pragma=busy_timeout(2000)")
+			if err != nil {
+				dbOpenErr = classifyDB(err)
+			} else {
+				defer db.Close()
+				db.SetMaxOpenConns(1)
+			}
+		}
+	}
+
 	var samples []Sample
 	deadline := time.Now().Add(*duration)
 	tick := time.NewTicker(*interval)
 	defer tick.Stop()
+	trimmedProm := strings.TrimRight(*promURL, "/")
 	for {
-		s := sample(ctx, client, strings.TrimRight(*base, "/"), *pid, *dataDir, db)
+		s := sample(ctx, client, trimmedBase, *pid, *dataDir, db, dbOpenErr, *wsID, *username, password, trimmedProm)
 		samples = append(samples, s)
 		if err := enc.Encode(s); err != nil {
 			return err
@@ -163,16 +323,57 @@ func run(args []string, stdout io.Writer) error {
 		}
 		break
 	}
-	rep := Evaluate(samples, *require, th)
+
+	rep := EvaluateWithOptions(samples, *require, th, evalOpts)
 	raw, _ := json.MarshalIndent(rep, "", "  ")
 	if err := os.WriteFile(filepath.Join(*out, "report.json"), append(raw, '\n'), 0o600); err != nil {
 		return err
 	}
-	_, err = stdout.Write(append(raw, '\n'))
-	return err
+	if _, err := stdout.Write(append(raw, '\n')); err != nil {
+		return err
+	}
+	switch rep.Verdict {
+	case "failed", "no_samples", "incomplete_evidence":
+		return fmt.Errorf("v2soak verdict %s", rep.Verdict)
+	}
+	return nil
 }
 
-func sample(ctx context.Context, c *http.Client, base string, pid int, dataDir string, db *sql.DB) Sample {
+func validateLoopbackURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+		return errors.New("must be a loopback http/https URL without credentials")
+	}
+	h := strings.ToLower(u.Hostname())
+	if h != "127.0.0.1" && h != "localhost" && h != "::1" {
+		return errors.New("must be a loopback address (never contacts remote hosts)")
+	}
+	return nil
+}
+
+func loginLoopback(ctx context.Context, c *http.Client, base, username, password string) error {
+	body, err := json.Marshal(map[string]string{"username": username, "password": password})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v2/auth/login", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.Do(req)
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("login_http_%d", resp.StatusCode)
+	}
+	return nil
+}
+
+func sample(ctx context.Context, c *http.Client, base string, pid int, dataDir string, db *sql.DB, dbOpenErr, wsID, username, password, promBase string) Sample {
 	s := Sample{At: time.Now().UTC()}
 	start := time.Now()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/readyz", nil)
@@ -186,22 +387,231 @@ func sample(ctx context.Context, c *http.Client, base string, pid int, dataDir s
 		s.ReadyStatus = resp.StatusCode
 		s.Ready = resp.StatusCode == http.StatusOK
 	}
+
 	if pid > 0 {
-		s.RSSBytes, s.Threads, s.ProcessAlive = procStatus(pid)
-		if ents, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid)); err == nil {
-			s.OpenFiles = len(ents)
-		}
+		s.RSSBytes, s.Threads, s.OpenFiles, s.ProcessStartTicks, s.ProcessCmdline, s.ProcessAlive = procIdentity(pid)
 	}
+
 	if dataDir != "" {
 		s.DBBytes = size(filepath.Join(dataDir, "monitor.db"))
 		s.WALBytes = size(filepath.Join(dataDir, "monitor.db-wal"))
+		s.DBReadAttempted = true
+		if dbOpenErr != "" {
+			s.DBReadError = dbOpenErr
+		} else if db != nil {
+			qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			if qerr := db.QueryRowContext(qctx, `SELECT count(*) FILTER (WHERE state='sent'), count(*) FILTER (WHERE state LIKE 'suppressed%') FROM notification_deliveries`).Scan(&s.Sent, &s.Suppressed); qerr != nil {
+				s.DBReadError = classifyDB(qerr)
+			}
+			cancel()
+		}
 	}
-	if db != nil {
-		qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		_ = db.QueryRowContext(qctx, `SELECT count(*) FILTER (WHERE state='sent'), count(*) FILTER (WHERE state LIKE 'suppressed%') FROM notification_deliveries`).Scan(&s.Sent, &s.Suppressed)
-		cancel()
+
+	if wsID != "" && username != "" && password != "" {
+		probeLiveAndSSE(ctx, c, base, wsID, username, password, &s)
+	}
+	if promBase != "" {
+		probeProm(ctx, c, promBase, &s)
 	}
 	return s
+}
+
+func probeLiveAndSSE(ctx context.Context, c *http.Client, base, wsID, username, password string, s *Sample) {
+	doLive := func() (int, []byte, error) {
+		lctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(lctx, http.MethodGet, base+"/api/v2/workspaces/"+url.PathEscape(wsID)+"/live", nil)
+		if err != nil {
+			return 0, nil, err
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer resp.Body.Close()
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		return resp.StatusCode, raw, rerr
+	}
+
+	s.LiveAttempted = true
+	code, raw, err := doLive()
+	if err == nil && code == http.StatusUnauthorized {
+		if lerr := loginLoopback(ctx, c, base, username, password); lerr == nil {
+			code, raw, err = doLive()
+		}
+	}
+	if err != nil {
+		s.LiveError = classify(err)
+	} else {
+		s.LiveStatus = code
+		if code == http.StatusOK {
+			s.LiveOK = true
+			s.LiveSystemHealthOK = checkLiveEnvelopeOK(raw)
+			if !s.LiveSystemHealthOK {
+				s.LiveOK = false
+				s.LiveError = "system_health_degraded"
+			}
+		} else {
+			s.LiveError = fmt.Sprintf("http_%d", code)
+		}
+	}
+
+	s.SSEAttempted = true
+	sctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	sreq, err := http.NewRequestWithContext(sctx, http.MethodGet, base+"/api/v2/workspaces/"+url.PathEscape(wsID)+"/stream", nil)
+	if err != nil {
+		s.SSEError = "request"
+		return
+	}
+	sresp, err := c.Do(sreq)
+	if err != nil {
+		s.SSEError = classify(err)
+		return
+	}
+	defer sresp.Body.Close()
+	if sresp.StatusCode != http.StatusOK || !strings.Contains(strings.ToLower(sresp.Header.Get("Content-Type")), "text/event-stream") {
+		s.SSEError = fmt.Sprintf("http_%d", sresp.StatusCode)
+		return
+	}
+	sc := bufio.NewScanner(io.LimitReader(sresp.Body, 256<<10))
+	for sc.Scan() {
+		ln := strings.TrimSpace(sc.Text())
+		if ln != "" {
+			s.SSEOK = true
+			return
+		}
+	}
+	if serr := sc.Err(); serr != nil {
+		s.SSEError = classify(serr)
+		return
+	}
+	s.SSEError = "empty_stream"
+}
+
+func checkLiveEnvelopeOK(raw []byte) bool {
+	var env struct {
+		Data struct {
+			Domains map[string]struct {
+				Expired bool            `json:"expired"`
+				Body    json.RawMessage `json:"body"`
+			} `json:"domains"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil || env.Data.Domains == nil {
+		return false
+	}
+	sh, hasSH := env.Data.Domains["system_health"]
+	if !hasSH {
+		return true
+	}
+	if sh.Expired {
+		return false
+	}
+	var hb struct {
+		ComponentStates map[string]struct {
+			State string `json:"state"`
+		} `json:"component_states"`
+		WAL string `json:"wal"`
+	}
+	if len(sh.Body) > 0 && json.Unmarshal(sh.Body, &hb) == nil {
+		if st, ok := hb.ComponentStates["storage"]; ok && (st.State == "unavailable" || st.State == "critical") {
+			return false
+		}
+	}
+	return true
+}
+
+func probeProm(ctx context.Context, c *http.Client, promBase string, s *Sample) {
+	s.PromAttempted = true
+	q := func(expr string) (int64, error) {
+		pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(pctx, http.MethodGet, promBase+"/api/v1/query?query="+url.QueryEscape(expr), nil)
+		if err != nil {
+			return 0, err
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+		if err != nil {
+			return 0, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			return 0, fmt.Errorf("http_%d", resp.StatusCode)
+		}
+		var out struct {
+			Status string `json:"status"`
+			Data   struct {
+				Result []struct {
+					Value []any `json:"value"`
+				} `json:"result"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil || out.Status != "success" {
+			return 0, errors.New("prom_bad_json")
+		}
+		if len(out.Data.Result) == 0 || len(out.Data.Result[0].Value) < 2 {
+			return 0, nil
+		}
+		vstr, _ := out.Data.Result[0].Value[1].(string)
+		v, _ := strconv.ParseInt(vstr, 10, 64)
+		return v, nil
+	}
+
+	up, err := q(`count(up==1)`)
+	if err != nil {
+		s.PromError = err.Error()
+		return
+	}
+	probes, err := q(`count(probe_success)`)
+	if err != nil {
+		s.PromError = err.Error()
+		return
+	}
+	s.PromUpTargets = up
+	s.PromProbeSeries = probes
+	s.PromOK = true
+}
+
+func inspectParityFile(path string) (bool, error) {
+	raw, err := readBounded(path, 4<<20)
+	if err != nil {
+		return false, err
+	}
+	var p v1ParityReport
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return false, fmt.Errorf("invalid parity json: %w", err)
+	}
+	if p.Passed == nil || !*p.Passed {
+		return false, errors.New("v1 parity report did not pass")
+	}
+	if p.V1Mutated == nil || *p.V1Mutated {
+		return false, errors.New("v1 parity report indicates v1 mutation or missing v1_mutated=false")
+	}
+	if p.ComparedTargets <= 0 && p.ComparedDevices <= 0 && p.TotalCompared <= 0 {
+		return false, errors.New("v1 parity report has zero compared entities")
+	}
+	return true, nil
+}
+
+func readBounded(path string, max int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > max {
+		return nil, fmt.Errorf("%s exceeds %d bytes", path, max)
+	}
+	return raw, nil
 }
 
 func classify(err error) string {
@@ -215,12 +625,54 @@ func classify(err error) string {
 	return "connect"
 }
 
-func procStatus(pid int) (rss int64, threads int, alive bool) {
-	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
-	if err != nil {
-		return 0, 0, false
+func classifyDB(err error) string {
+	if err == nil {
+		return ""
 	}
-	for _, line := range strings.Split(string(raw), "\n") {
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "locked") || strings.Contains(msg, "busy"):
+		return "sqlite_busy"
+	case strings.Contains(msg, "no such table"):
+		return "sqlite_missing_table"
+	default:
+		return "sqlite_read_failed"
+	}
+}
+
+func parseProcStatStartTicks(raw string) (uint64, bool) {
+	idx := strings.LastIndexByte(raw, ')')
+	if idx < 0 || idx+1 >= len(raw) {
+		return 0, false
+	}
+	fields := strings.Fields(raw[idx+1:])
+	// fields[0] is field 3 (state); field 22 (starttime) is index 19.
+	if len(fields) <= 19 {
+		return 0, false
+	}
+	ticks, err := strconv.ParseUint(fields[19], 10, 64)
+	if err != nil || ticks == 0 {
+		return 0, false
+	}
+	return ticks, true
+}
+
+func procIdentity(pid int) (rss int64, threads int, openFiles int, startTicks uint64, cmdline string, alive bool) {
+	statRaw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0, 0, 0, 0, "", false
+	}
+	ticks, ok := parseProcStatStartTicks(string(statRaw))
+	if !ok {
+		return 0, 0, 0, 0, "", false
+	}
+	startTicks = ticks
+
+	statusRaw, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		return 0, 0, 0, 0, "", false
+	}
+	for _, line := range strings.Split(string(statusRaw), "\n") {
 		k, v, ok := strings.Cut(line, ":")
 		if !ok {
 			continue
@@ -237,7 +689,13 @@ func procStatus(pid int) (rss int64, threads int, alive bool) {
 			threads, _ = strconv.Atoi(fields[0])
 		}
 	}
-	return rss, threads, true
+	if cmdRaw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); err == nil {
+		cmdline = strings.TrimSpace(strings.ReplaceAll(string(cmdRaw), "\x00", " "))
+	}
+	if ents, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid)); err == nil {
+		openFiles = len(ents)
+	}
+	return rss, threads, openFiles, startTicks, cmdline, true
 }
 
 func size(path string) int64 {
@@ -248,23 +706,68 @@ func size(path string) int64 {
 	return info.Size()
 }
 
-// Evaluate computes the report of samples (pure; tested).
+// Evaluate computes the report of samples in self-test mode (preserved for
+// unit tests; real acceptance runs use EvaluateWithOptions).
 func Evaluate(samples []Sample, require time.Duration, th Thresholds) Report {
-	rep := Report{Required: require.String(), Samples: len(samples), Thresholds: th, Failures: []string{},
-		Note: "short runs validate the tool and the isolated instance only; the 72 h shadow run and field acceptance remain RC/production gates"}
+	return EvaluateWithOptions(samples, require, th, EvalOptions{Mode: "self-test"})
+}
+
+// EvaluateWithOptions computes the acceptance report enforcing process
+// identity, DB read integrity, sample interval continuity, operational probes,
+// and missing-evidence rejection for standalone/shadow runs.
+func EvaluateWithOptions(samples []Sample, require time.Duration, th Thresholds, opts EvalOptions) Report {
+	mode := opts.Mode
+	if mode == "" {
+		mode = "self-test"
+	}
+	rep := Report{
+		Mode:            mode,
+		ToolVersion:     opts.ToolVersion,
+		BinaryVersion:   opts.BinaryVersion,
+		ConfigSHA256:    opts.ConfigSHA256,
+		Required:        require.String(),
+		Samples:         len(samples),
+		Thresholds:      th,
+		MissingEvidence: []string{},
+		Failures:        []string{},
+		V1ParityPassed:  opts.V1ParityPassed,
+		Note:            "short runs validate the tool and isolated instance only; the 72 h shadow run, parity check, and field acceptance remain RC/production gates",
+	}
 	if len(samples) == 0 {
 		rep.Verdict = "no_samples"
 		return rep
 	}
+
 	first, last := samples[0], samples[len(samples)-1]
 	observed := last.At.Sub(first.At)
 	rep.Observed = observed.Round(time.Second).String()
+
 	ready := 0
 	lat := make([]float64, 0, len(samples))
 	baseIdx := -1
-	wasAlive := true
+	wasAlive := first.ProcessAlive
+	prevTicks := first.ProcessStartTicks
+	prevCmdline := first.ProcessCmdline
 	sent0 := first.Sent
+
+	var (
+		hasPIDEvidence    bool
+		hasSQLiteEvidence bool
+		liveAttempted     int
+		liveOK            int
+		sseAttempted      int
+		sseOK             int
+		promAttempted     int
+		promOK            int
+	)
+
 	for i, s := range samples {
+		if i > 0 {
+			gap := s.At.Sub(samples[i-1].At).Seconds()
+			if gap > rep.MaxSampleGapSeconds {
+				rep.MaxSampleGapSeconds = gap
+			}
+		}
 		if s.Ready {
 			ready++
 		}
@@ -281,11 +784,50 @@ func Evaluate(samples []Sample, require time.Duration, th Thresholds) Report {
 		if s.WALBytes > rep.WALMax {
 			rep.WALMax = s.WALBytes
 		}
-		if i > 0 && wasAlive && !s.ProcessAlive && first.ProcessAlive {
-			rep.Restarts++
+		if s.ProcessAlive && s.ProcessStartTicks > 0 {
+			hasPIDEvidence = true
+		}
+		if i > 0 {
+			if wasAlive && !s.ProcessAlive {
+				rep.Restarts++
+			} else if s.ProcessAlive && ((prevTicks > 0 && s.ProcessStartTicks > 0 && s.ProcessStartTicks != prevTicks) ||
+				(prevCmdline != "" && s.ProcessCmdline != "" && s.ProcessCmdline != prevCmdline)) {
+				rep.Restarts++
+			}
 		}
 		wasAlive = s.ProcessAlive
+		if s.ProcessStartTicks > 0 {
+			prevTicks = s.ProcessStartTicks
+		}
+		if s.ProcessCmdline != "" {
+			prevCmdline = s.ProcessCmdline
+		}
+
+		if s.DBReadError != "" {
+			rep.DBReadErrors++
+		} else if s.DBReadAttempted {
+			hasSQLiteEvidence = true
+		}
+		if s.LiveAttempted {
+			liveAttempted++
+			if s.LiveOK {
+				liveOK++
+			}
+		}
+		if s.SSEAttempted {
+			sseAttempted++
+			if s.SSEOK {
+				sseOK++
+			}
+		}
+		if s.PromAttempted {
+			promAttempted++
+			if s.PromOK {
+				promOK++
+			}
+		}
 	}
+
 	if baseIdx < 0 {
 		baseIdx = 0
 	}
@@ -294,6 +836,14 @@ func Evaluate(samples []Sample, require time.Duration, th Thresholds) Report {
 	rep.Availability = float64(ready) / float64(len(samples))
 	rep.ReadyP99 = percentile(lat, 0.99)
 	rep.Sent = last.Sent - sent0
+	if liveAttempted > 0 {
+		rep.LiveAvailability = float64(liveOK) / float64(liveAttempted)
+	}
+	rep.SSEChecksPassed = sseOK
+	if promAttempted > 0 {
+		rep.PromAvailability = float64(promOK) / float64(promAttempted)
+	}
+
 	if rep.Availability < th.MinAvailability {
 		rep.Failures = append(rep.Failures, fmt.Sprintf("availability %.5f < %.5f", rep.Availability, th.MinAvailability))
 	}
@@ -310,14 +860,58 @@ func Evaluate(samples []Sample, require time.Duration, th Thresholds) Report {
 		rep.Failures = append(rep.Failures, fmt.Sprintf("wal reached %d bytes", rep.WALMax))
 	}
 	if rep.Restarts > 0 {
-		rep.Failures = append(rep.Failures, fmt.Sprintf("process disappeared %d time(s)", rep.Restarts))
+		rep.Failures = append(rep.Failures, fmt.Sprintf("process disappeared or restarted %d time(s)", rep.Restarts))
+	}
+	if th.MaxSampleGap > 0 && rep.MaxSampleGapSeconds > th.MaxSampleGap.Seconds() {
+		rep.Failures = append(rep.Failures, fmt.Sprintf("max sample gap %.1fs > %.1fs", rep.MaxSampleGapSeconds, th.MaxSampleGap.Seconds()))
+	}
+	if rep.DBReadErrors > 0 {
+		rep.Failures = append(rep.Failures, fmt.Sprintf("sqlite read errors: %d", rep.DBReadErrors))
 	}
 	if th.ShadowNoSend && (rep.Sent != 0 || first.Sent != 0) {
 		rep.Failures = append(rep.Failures, fmt.Sprintf("shadow mode: %d deliveries were sent", last.Sent))
 	}
+	if liveAttempted > 0 && rep.LiveAvailability < th.MinAvailability {
+		rep.Failures = append(rep.Failures, fmt.Sprintf("live api availability %.5f < %.5f", rep.LiveAvailability, th.MinAvailability))
+	}
+	if sseAttempted > 0 && sseOK == 0 {
+		rep.Failures = append(rep.Failures, "sse stream probe failed all attempts")
+	}
+	if promAttempted > 0 && rep.PromAvailability < th.MinAvailability {
+		rep.Failures = append(rep.Failures, fmt.Sprintf("prometheus availability %.5f < %.5f", rep.PromAvailability, th.MinAvailability))
+	}
+	if opts.V1ParityChecked && opts.V1ParityError != "" {
+		rep.Failures = append(rep.Failures, "v1 parity check failed: "+opts.V1ParityError)
+	} else if opts.V1ParityChecked && !opts.V1ParityPassed {
+		rep.Failures = append(rep.Failures, "v1 parity check failed")
+	}
+
+	if mode == "standalone" || mode == "shadow" {
+		if !hasPIDEvidence {
+			rep.MissingEvidence = append(rep.MissingEvidence, "pid_identity")
+		}
+		if !hasSQLiteEvidence {
+			rep.MissingEvidence = append(rep.MissingEvidence, "sqlite_read")
+		}
+		if liveAttempted == 0 {
+			rep.MissingEvidence = append(rep.MissingEvidence, "live_api")
+		}
+		if sseAttempted == 0 {
+			rep.MissingEvidence = append(rep.MissingEvidence, "live_sse")
+		}
+		if promAttempted == 0 {
+			rep.MissingEvidence = append(rep.MissingEvidence, "prometheus")
+		}
+		if mode == "shadow" && !opts.V1ParityChecked {
+			rep.MissingEvidence = append(rep.MissingEvidence, "v1_parity")
+		}
+	}
+
 	switch {
 	case len(rep.Failures) > 0:
 		rep.Verdict = "failed"
+	case len(rep.MissingEvidence) > 0:
+		rep.Verdict = "incomplete_evidence"
 	case observed >= require:
 		rep.Verdict = "passed_72h"
 		if require != 72*time.Hour {

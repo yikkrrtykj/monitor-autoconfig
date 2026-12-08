@@ -232,21 +232,23 @@ func TestHTTPSenderClassifiesWithoutLeakingToken(t *testing.T) {
 		t.Fatalf("request %s %v", seen[0].URL, bodies[0])
 	}
 	cases := []struct {
-		resp  *http.Response
-		err   error
-		code  string
-		retry bool
+		resp      *http.Response
+		err       error
+		code      string
+		retry     bool
+		uncertain bool
 	}{
-		{resp(302, ""), nil, "redirect_refused", false},
-		{resp(500, ""), nil, "http_500", true},
-		{resp(429, ""), nil, "http_429", true},
-		{resp(400, ""), nil, "http_400", false},
-		{resp(200, `{"code":19021,"msg":"sign match fail"}`), nil, "feishu_19021", false},
-		{resp(200, `{"code":11232}`), nil, "feishu_11232", true},
-		{resp(200, `{"StatusCode":0}`), nil, "", false},
-		{resp(200, `not json`), nil, "response_invalid", true},
-		{nil, errors.New(`Post "https://open.feishu.cn/open-apis/bot/v2/hook/SECRET-TOKEN-123": dial tcp: connection refused`), "connect", true},
-		{nil, context.DeadlineExceeded, "timeout", true},
+		{resp(302, ""), nil, "redirect_refused", false, false},
+		{resp(500, ""), nil, "http_500", true, false},
+		{resp(429, ""), nil, "http_429", true, false},
+		{resp(400, ""), nil, "http_400", false, false},
+		{resp(200, `{"code":19021,"msg":"sign match fail"}`), nil, "feishu_19021", false, false},
+		{resp(200, `{"code":11232}`), nil, "feishu_11232", true, false},
+		{resp(200, `{"StatusCode":0}`), nil, "", false, false},
+		{resp(200, `not json`), nil, "response_invalid", false, true},
+		{nil, errors.New(`Post "https://open.feishu.cn/open-apis/bot/v2/hook/SECRET-TOKEN-123": dial tcp: connection refused`), "connect", true, false},
+		{nil, context.DeadlineExceeded, "timeout", false, true},
+		{nil, context.Canceled, "cancelled", false, true},
 	}
 	for _, c := range cases {
 		next, nextErr = []*http.Response{c.resp}, c.err
@@ -258,8 +260,8 @@ func TestHTTPSenderClassifiesWithoutLeakingToken(t *testing.T) {
 			continue
 		}
 		var de *DeliveryError
-		if !errors.As(err, &de) || de.Code != c.code || de.Retry != c.retry || strings.Contains(err.Error(), "SECRET") {
-			t.Fatalf("want %s/%v got %v", c.code, c.retry, err)
+		if !errors.As(err, &de) || de.Code != c.code || de.Retry != c.retry || de.Uncertain != c.uncertain || strings.Contains(err.Error(), "SECRET") {
+			t.Fatalf("want %s/retry=%v/uncertain=%v got %v", c.code, c.retry, c.uncertain, err)
 		}
 	}
 	if len(seen) != 1+len(cases) {

@@ -411,21 +411,26 @@ func (s *Service) UpdateMeta(ctx context.Context, g Guard, ws string, req MetaUp
 // DeleteEligibility reports whether a Workspace's data could be cleaned
 // up. V2 never cleans automatically: a delete only tombstones the
 // Workspace (its ID is never reused) and keeps every history row; physical
-// cleanup needs a verified, drilled archive of the current generation.
+// cleanup needs a fresh, verified, restore-drilled COMPLETE archive of the
+// current generation.
 type DeleteEligibility struct {
-	State          string   `json:"state"`
-	Eligible       bool     `json:"cleanup_eligible"`
-	Blockers       []string `json:"blockers"`
-	OpenWindows    int      `json:"open_windows"`
-	HistoryRows    int      `json:"history_rows"`
-	VerifiedBackup bool     `json:"verified_backup"`
-	// Archive is the verified, drilled archive that covers the history.
-	Archive string `json:"archive,omitempty"`
+	State               string   `json:"state"`
+	Eligible            bool     `json:"cleanup_eligible"`
+	Blockers            []string `json:"blockers"`
+	OpenWindows         int      `json:"open_windows"`
+	HistoryRows         int      `json:"history_rows"`
+	VerifiedBackup      bool     `json:"verified_backup"`
+	Archive             string   `json:"archive,omitempty"`
+	ArchiveCompleteness string   `json:"archive_completeness,omitempty"`
+	MetricsArchived     bool     `json:"metrics_archived"`
+	PartialArchive      string   `json:"partial_archive,omitempty"`
 }
 
 // Eligibility computes the delete/cleanup eligibility of ws.
 func (s *Service) Eligibility(ctx context.Context, ws string) (DeleteEligibility, error) {
 	var e DeleteEligibility
+	now := s.nowTime()
+	maxAge := s.verifyMaxAge()
 	err := s.store.Read(ctx, func(tx *sql.Tx) error {
 		lc, err := LoadLifecycleTx(ctx, tx, ws)
 		if err != nil {
@@ -455,22 +460,42 @@ func (s *Service) Eligibility(ctx context.Context, ws string) (DeleteEligibility
 			e.Blockers = append(e.Blockers, "open_authorization_windows")
 		}
 		if e.HistoryRows > 0 {
-			// Cleanup of real history needs a Workspace archive of the
-			// current lifecycle generation, taken while not active, that
-			// was verified and passed an isolated restore drill (V2.0-E
-			// E4); a backup is not an archive. V2 itself never deletes
-			// history: eligibility only reports.
-			var id string
-			err := tx.QueryRowContext(ctx, `SELECT id FROM workspace_archives WHERE workspace_id=? AND lifecycle_generation=?
-				AND lifecycle_state<>'active' AND verified_at IS NOT NULL AND drill_outcome='passed' AND created_at>=?
-				ORDER BY created_at DESC LIMIT 1`, ws, lc.Generation, lc.UpdatedAt).Scan(&id)
+			var id, path, manifestSHA256, verifiedAt, completeness string
+			var metricsIncluded int
+			err := tx.QueryRowContext(ctx, `SELECT id, path, manifest_sha256, verified_at, completeness, metrics_included
+				FROM workspace_archives
+				WHERE workspace_id=? AND lifecycle_generation=?
+					AND lifecycle_state<>'active' AND verified_at IS NOT NULL
+					AND drill_outcome='passed' AND created_at>=?
+				ORDER BY (completeness='complete' AND metrics_included=1) DESC, created_at DESC
+				LIMIT 1`, ws, lc.Generation, lc.UpdatedAt).Scan(&id, &path, &manifestSHA256, &verifiedAt, &completeness, &metricsIncluded)
 			switch {
-			case err == nil:
-				e.Archive = id
 			case errors.Is(err, sql.ErrNoRows):
 				e.Blockers = append(e.Blockers, "archive_missing")
-			default:
+			case err != nil:
 				return err
+			default:
+				isComplete := completeness == "complete" && metricsIncluded == 1
+				if isComplete {
+					e.ArchiveCompleteness = "complete"
+				} else {
+					e.ArchiveCompleteness = "partial"
+					e.PartialArchive = id
+				}
+				vt, perr := timefmt.Parse(verifiedAt)
+				if perr != nil || now.Sub(vt) > maxAge {
+					e.Blockers = append(e.Blockers, "archive_verification_expired")
+					if !isComplete {
+						e.Blockers = append(e.Blockers, "archive_metrics_missing")
+					}
+					break
+				}
+				if blocker := inspectArchiveDisk(path, manifestSHA256, completeness == "complete", metricsIncluded == 1); blocker != "" {
+					e.Blockers = append(e.Blockers, blocker)
+					break
+				}
+				e.Archive = id
+				e.MetricsArchived = true
 			}
 		}
 		e.Eligible = len(e.Blockers) == 0

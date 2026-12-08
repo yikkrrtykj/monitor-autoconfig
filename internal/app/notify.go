@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strconv"
 	"time"
@@ -13,21 +14,46 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/wsconfig"
 )
 
-// V2.0-E E3: alert evaluation and Feishu delivery. Shadow mode is a hard
-// ban: the service gets the refusing transport and never an HTTP client.
+// V2.0-E E3 / E-R03: alert evaluation and Feishu delivery. Shadow mode and
+// NotificationsEnabled=false are hard bans: the service gets Refuse{} and no
+// HTTP client is created.
 func (a *App) newNotify() {
 	var tr notify.Transport = notify.Refuse{}
-	if !a.Config.ShadowMode {
+	if !a.Config.ShadowMode && a.Config.NotificationsEnabled {
 		tr = notify.NewHTTPSender(a.Config.NotifySendTimeout.D())
 	}
-	a.Notify = &notify.Service{Store: a.Store, Transport: tr, Shadow: a.Config.ShadowMode,
-		SendTimeout: a.Config.NotifySendTimeout.D(),
-		Scopes:      a.alertScopes, Channel: a.alertChannel, Signals: a.alertSignals,
+	a.Notify = &notify.Service{
+		Store:                 a.Store,
+		Transport:             tr,
+		Shadow:                a.Config.ShadowMode,
+		NotificationsDisabled: !a.Config.NotificationsEnabled,
+		SendTimeout:           a.Config.NotifySendTimeout.D(),
+		Scopes:                a.alertScopes,
+		Channel:               a.alertChannel,
+		Lifecycle:             a.notifyLifecycle,
+		Signals:               a.alertSignals,
 		Audit: func(ctx context.Context, actor, ws, action, object, result string, detail map[string]any) {
+			if a.Auth == nil {
+				return
+			}
 			if err := a.Auth.Audit(ctx, actor, ws, action, object, result, detail); err != nil {
 				a.Logger.Warn("notification audit failed", "error", err.Error())
 			}
-		}}
+		},
+	}
+}
+
+func (a *App) notifyLifecycle(ctx context.Context, ws string) (notify.LifecycleInfo, error) {
+	var info notify.LifecycleInfo
+	err := a.Store.Read(ctx, func(tx *sql.Tx) error {
+		lc, err := workspace.LoadLifecycleTx(ctx, tx, ws)
+		if err != nil {
+			return err
+		}
+		info = notify.LifecycleInfo{State: lc.State, Generation: lc.Generation}
+		return nil
+	})
+	return info, err
 }
 
 func (a *App) alertScopes(ctx context.Context) ([]notify.Scope, error) {
@@ -165,8 +191,14 @@ func validAt(s string, now time.Time) bool {
 	return err == nil && now.Before(t)
 }
 
-// runNotify runs the evaluator until ctx ends.
+// runNotify recovers stale in-flight deliveries left by prior process runs,
+// then runs the evaluator until ctx ends.
 func (a *App) runNotify(ctx context.Context) {
+	if n, err := a.Notify.RecoverInFlight(ctx, time.Now()); err != nil && !errors.Is(err, context.Canceled) {
+		a.Logger.Warn("notify in-flight recovery failed", "error", err.Error())
+	} else if n > 0 {
+		a.Logger.Warn("recovered interrupted notification deliveries", "count", n)
+	}
 	a.Notify.Run(ctx, a.Config.NotifyInterval.D(), func(err error) {
 		if !errors.Is(err, context.Canceled) {
 			a.Logger.Warn("alert evaluation failed", "error", err.Error())

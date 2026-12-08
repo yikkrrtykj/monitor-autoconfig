@@ -1,11 +1,17 @@
 package app
 
 import (
+	"context"
+	"io"
+	"log/slog"
 	"testing"
 	"time"
 
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/config"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/logging"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/notify"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/testutil"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/wsconfig"
 )
@@ -66,5 +72,45 @@ func TestChannelDefaultsAndDisabledWithoutWebhook(t *testing.T) {
 	agg.Notifications.Feishu.Enabled = true // no webhook: evaluation only
 	if ch, _ = channelOf(agg, "ws", nil); ch.Enabled {
 		t.Fatal("enabled without webhook")
+	}
+}
+
+func TestNewNotifyStandaloneOptInAndLifecycle(t *testing.T) {
+	st := testutil.Store(t)
+	testutil.Workspace(t, st, "ws1")
+	ep, err := notify.ParseWebhook("abcdef123456")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.ShadowMode = false
+	cfg.DeployMode = "standalone"
+	cfg.NotificationsEnabled = false
+
+	a := &App{Config: cfg, Store: st, Logger: logging.New(io.Discard, slog.LevelInfo)}
+	a.newNotify()
+	if _, ok := a.Notify.Transport.(notify.Refuse); !ok {
+		t.Fatalf("expected Refuse transport when notifications_enabled=false, got %T", a.Notify.Transport)
+	}
+	a.Notify.Channel = func(context.Context, string) (notify.Channel, error) {
+		return notify.Channel{Enabled: true, Endpoint: ep, Language: "zh-CN", Rules: notify.Rules{}}, nil
+	}
+	d, err := a.Notify.Test(context.Background(), "ws1", "admin", time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.State != notify.DeliverySuppressedDisabled {
+		t.Fatalf("want suppressed_disabled when NotificationsEnabled=false, got %+v", d)
+	}
+
+	cfg.NotificationsEnabled = true
+	a2 := &App{Config: cfg, Store: st, Logger: logging.New(io.Discard, slog.LevelInfo)}
+	a2.newNotify()
+	if _, ok := a2.Notify.Transport.(*notify.HTTPSender); !ok {
+		t.Fatalf("expected HTTPSender when shadow=false and notifications_enabled=true, got %T", a2.Notify.Transport)
+	}
+	lc, err := a2.notifyLifecycle(context.Background(), "ws1")
+	if err != nil || lc.State == "" || lc.Generation < 1 {
+		t.Fatalf("notifyLifecycle failed: %+v err=%v", lc, err)
 	}
 }

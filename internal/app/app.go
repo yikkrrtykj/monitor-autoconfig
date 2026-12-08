@@ -78,6 +78,8 @@ type App struct {
 	Notify          *notify.Service
 	Loaded          wsconfig.Tracker
 	last            lastApplied
+	infraPingDir    *ping.InfraTargetDir
+	snmpTargetDir   *infra.SNMPTargetDir
 	windowSync      func(context.Context, []ping.Config, time.Time) error
 	invCache        versionCache
 	infraCache      versionCache
@@ -181,6 +183,15 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 				}
 				targetDir = &d
 			}
+			var snmpDir *infra.SNMPTargetDir
+			if cfg.InfraSNMPTargetDir != "" {
+				sd, err := infra.OpenSNMPTargetDir(cfg.InfraSNMPTargetDir)
+				if err != nil {
+					closeAll()
+					return nil, err
+				}
+				snmpDir = &sd
+			}
 			// WAN history (D-F01) has its own client: a 7 d read never
 			// takes a refresh's request slots.
 			historyClient, err := prom.NewClient(cfg.PrometheusURL, infra.ClientLimits())
@@ -188,6 +199,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 				closeAll()
 				return nil, err
 			}
+			a.snmpTargetDir = snmpDir
 			a.Infra = infra.NewRuntime(infra.Options{Reader: infraClient, History: historyClient, Store: infra.InventoryStore{Store: store},
 				Attributor: infra.StoreAttributor{Store: store}, TargetDir: targetDir,
 				Interval: cfg.InfraRefreshInterval.D(), Logger: logger})

@@ -193,6 +193,16 @@ type Config struct {
 	// AlertMaxRows bounds the resolved alert events and settled
 	// deliveries kept per Workspace (open events are never pruned).
 	AlertMaxRows int `json:"alert_max_rows"`
+
+	// E-R01: DeployMode is "" (inferred from shadow_mode), "shadow", or
+	// "standalone". NotificationsEnabled defaults to false so real Feishu
+	// outbound traffic remains off even in Standalone mode unless opted in.
+	// MonitorInfraTargetDir and InfraSNMPTargetDir write Standalone Prometheus
+	// file_sd target lists and are refused in shadow mode.
+	DeployMode            string `json:"deploy_mode"`
+	NotificationsEnabled  bool   `json:"notifications_enabled"`
+	MonitorInfraTargetDir string `json:"monitor_infra_target_dir"`
+	InfraSNMPTargetDir    string `json:"infra_snmp_target_dir"`
 }
 
 // Default returns the defaults used for any field the file omits.
@@ -432,6 +442,9 @@ func (c Config) Validate() error {
 	if c.InfraAPTargetDir != "" && !filepath.IsAbs(c.InfraAPTargetDir) {
 		problems = append(problems, "infra_ap_target_dir must be an absolute path")
 	}
+	if c.InfraSNMPTargetDir != "" && !filepath.IsAbs(c.InfraSNMPTargetDir) {
+		problems = append(problems, "infra_snmp_target_dir must be an absolute path")
+	}
 	if c.MonitorEnabled && (c.MonitorFile == "" || !filepath.IsAbs(c.MonitorFile) || c.PrometheusURL == "") {
 		problems = append(problems, "monitor_file must be an absolute path and prometheus_url set when monitor_enabled is true")
 	}
@@ -444,10 +457,34 @@ func (c Config) Validate() error {
 	if c.MonitorPlayerTargetDir != "" && !filepath.IsAbs(c.MonitorPlayerTargetDir) {
 		problems = append(problems, "monitor_player_target_dir must be an absolute path")
 	}
-	if targetDirsOverlap(c.MonitorPlayerTargetDir, c.MonitorCustomTargetDir) ||
-		targetDirsOverlap(c.MonitorPlayerTargetDir, c.InfraAPTargetDir) ||
-		targetDirsOverlap(c.MonitorCustomTargetDir, c.InfraAPTargetDir) {
+	if c.MonitorInfraTargetDir != "" && !filepath.IsAbs(c.MonitorInfraTargetDir) {
+		problems = append(problems, "monitor_infra_target_dir must be an absolute path")
+	}
+	targetDirs := []string{c.MonitorPlayerTargetDir, c.MonitorCustomTargetDir, c.MonitorInfraTargetDir, c.InfraAPTargetDir, c.InfraSNMPTargetDir}
+	dirOverlap := false
+	for i := 0; i < len(targetDirs) && !dirOverlap; i++ {
+		for j := i + 1; j < len(targetDirs); j++ {
+			if targetDirsOverlap(targetDirs[i], targetDirs[j]) {
+				dirOverlap = true
+				break
+			}
+		}
+	}
+	if dirOverlap {
 		problems = append(problems, "target directories must not overlap")
+	}
+	switch c.DeployMode {
+	case "":
+	case "shadow":
+		if !c.ShadowMode {
+			problems = append(problems, "deploy_mode shadow requires shadow_mode: true")
+		}
+	case "standalone":
+		if c.ShadowMode {
+			problems = append(problems, "deploy_mode standalone requires shadow_mode: false (real alerts stay off unless notifications_enabled is also true)")
+		}
+	default:
+		problems = append(problems, "deploy_mode must be empty, shadow or standalone")
 	}
 	problems = append(problems, c.shadowProblems()...)
 	if c.SSEMaxConnections < 1 || c.SSEMaxConnections > 10000 || c.SSEMaxPerPrincipal < 1 || c.SSEMaxPerPrincipal > c.SSEMaxConnections ||
@@ -463,6 +500,17 @@ func (c Config) Validate() error {
 	return nil
 }
 
+// EffectiveDeployMode returns "shadow" or "standalone".
+func (c Config) EffectiveDeployMode() string {
+	if c.DeployMode != "" {
+		return c.DeployMode
+	}
+	if c.ShadowMode {
+		return "shadow"
+	}
+	return "standalone"
+}
+
 // V1TargetDirs are the V1 Prometheus target locations (container path and
 // Docker volume root). V2 never writes there in shadow mode.
 var V1TargetDirs = []string{"/etc/prometheus/targets", "/var/lib/docker/volumes"}
@@ -476,6 +524,12 @@ func (c Config) shadowProblems() []string {
 		return nil
 	}
 	var out []string
+	if c.MonitorInfraTargetDir != "" {
+		out = append(out, "shadow_mode: monitor_infra_target_dir is disallowed in shadow mode (Standalone only)")
+	}
+	if c.InfraSNMPTargetDir != "" {
+		out = append(out, "shadow_mode: infra_snmp_target_dir is disallowed in shadow mode (Standalone only)")
+	}
 	for _, d := range []string{c.InfraAPTargetDir, c.MonitorCustomTargetDir, c.MonitorPlayerTargetDir, c.DataDir} {
 		if d == "" {
 			continue

@@ -31,10 +31,14 @@ export interface NotificationDelivery {
   channel: "feishu";
   state:
     | "pending"
+    | "sending"
     | "sent"
     | "failed"
+    | "uncertain"
     | "suppressed_shadow"
-    | "suppressed_disabled";
+    | "suppressed_disabled"
+    | "suppressed_lifecycle"
+    | "suppressed_target_changed";
   attempts: number;
   next_attempt_at: string | null;
   last_error: string | null;
@@ -50,7 +54,9 @@ export interface AlertsResponse {
     stats: {
       sent: number;
       failed: number;
+      uncertain?: number;
       suppressed: number;
+      persist_failures?: number;
       fired: number;
       resolved: number;
     };

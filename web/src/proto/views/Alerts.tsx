@@ -31,9 +31,13 @@ const eventTone = (e: AlertEvent) =>
 const deliveryTone: Record<NotificationDelivery["state"], string> = {
   sent: "text-state-normal",
   pending: "text-state-degraded",
+  sending: "text-state-degraded",
   failed: "text-state-critical",
+  uncertain: "text-state-degraded",
   suppressed_shadow: "text-slate-400",
   suppressed_disabled: "text-slate-400",
+  suppressed_lifecycle: "text-slate-400",
+  suppressed_target_changed: "text-slate-400",
 };
 
 export function AlertsPanel({ ws }: { ws?: string }) {
