@@ -181,6 +181,11 @@ type Config struct {
 	// delivery is recorded as suppressed_shadow and no request ever leaves
 	// the process. Only an explicit "shadow_mode": false enables Feishu.
 	ShadowMode bool `json:"shadow_mode"`
+	// ShadowCollectionApproved records the Owner approval of the V2 SNMP
+	// collector scope (collection_file) during shadow running (Roadmap
+	// 8.1 #1: no second full SNMP walk of the venue switches). Without it
+	// shadow mode refuses collection_enabled.
+	ShadowCollectionApproved bool `json:"shadow_collection_approved"`
 	// NotifyInterval is the alert evaluation and delivery tick;
 	// NotifySendTimeout bounds one Feishu request.
 	NotifyInterval    Duration `json:"notify_interval"`
@@ -444,6 +449,7 @@ func (c Config) Validate() error {
 		targetDirsOverlap(c.MonitorCustomTargetDir, c.InfraAPTargetDir) {
 		problems = append(problems, "target directories must not overlap")
 	}
+	problems = append(problems, c.shadowProblems()...)
 	if c.SSEMaxConnections < 1 || c.SSEMaxConnections > 10000 || c.SSEMaxPerPrincipal < 1 || c.SSEMaxPerPrincipal > c.SSEMaxConnections ||
 		c.SSEMaxPerWorkspace < 1 || c.SSEMaxPerWorkspace > 4096 ||
 		c.SSEMaxEventBytes < 4096 || c.SSEMaxEventBytes > 16<<20 ||
@@ -455,6 +461,38 @@ func (c Config) Validate() error {
 		return errors.New("invalid config: " + strings.Join(problems, "; "))
 	}
 	return nil
+}
+
+// V1TargetDirs are the V1 Prometheus target locations (container path and
+// Docker volume root). V2 never writes there in shadow mode.
+var V1TargetDirs = []string{"/etc/prometheus/targets", "/var/lib/docker/volumes"}
+
+// shadowProblems enforces the shadow-mode hard ban (Roadmap 8.1): no
+// external notification (enforced by the runtime), no write into V1
+// target locations or the V1 deployment, and no V2 SNMP collection without
+// the approved scope.
+func (c Config) shadowProblems() []string {
+	if !c.ShadowMode {
+		return nil
+	}
+	var out []string
+	for _, d := range []string{c.InfraAPTargetDir, c.MonitorCustomTargetDir, c.MonitorPlayerTargetDir, c.DataDir} {
+		if d == "" {
+			continue
+		}
+		for _, v1 := range V1TargetDirs {
+			if targetDirsOverlap(d, v1) {
+				out = append(out, fmt.Sprintf("shadow_mode: %s overlaps the V1 location %s", d, v1))
+			}
+		}
+		if strings.Contains(d, "librenms+grafana") {
+			out = append(out, fmt.Sprintf("shadow_mode: %s is inside the V1 deployment", d))
+		}
+	}
+	if c.CollectionEnabled && !c.ShadowCollectionApproved {
+		out = append(out, "shadow_mode: collection_enabled needs shadow_collection_approved (Owner-approved collection_file scope)")
+	}
+	return out
 }
 
 func targetDirsOverlap(a, b string) bool {

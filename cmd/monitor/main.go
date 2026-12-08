@@ -50,6 +50,7 @@ commands:
   backup-create    write an authenticated, verified SQLite backup
   backup-verify    verify a backup directory
   backup-restore   restore a backup to a new database path
+  import-v1-incidents  import the V1 incident store read-only (-workspace -file)
   archive-create   archive one non-active Workspace (-workspace)
   archive-list     list the archives of a Workspace (-workspace)
   archive-verify   verify a registered archive (-id)
@@ -231,6 +232,23 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 			return err
 		}
 		return json.NewEncoder(stdout).Encode(map[string]any{"import_run": runID, "issues": plan.Issues, "wireless": plan.Wireless})
+	case "import-v1-incidents":
+		// The V1 incident store is read only; nothing is written back.
+		raw, err := readLimited(*fixture, v1import.MaxIncidentFileBytes)
+		if err != nil {
+			return err
+		}
+		rep, err := v1import.ImportIncidents(ctx, a.Store, *wsID, "cli", raw, time.Now())
+		outcome := "success"
+		if err != nil {
+			outcome = "failure"
+		}
+		_ = a.Auth.Audit(ctx, "cli", *wsID, "workspace.v1_incidents.import", rep.SourceSHA256, outcome,
+			map[string]any{"read": rep.Read, "imported": rep.Imported, "new_versions": rep.Versions, "unchanged": rep.Unchanged})
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(stdout).Encode(rep)
 	case "load-fixture":
 		raw, err := readBounded(*fixture)
 		if err != nil {
@@ -265,20 +283,21 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 // runs alongside a server on the current schema. Ownership is taken before
 // any side effect.
 var commandModes = map[string]app.Mode{
-	"serve":            app.ModeServe,
-	"migrate":          app.ModeMigrate,
-	"user-create":      app.ModeOnline,
-	"user-grant":       app.ModeOnline,
-	"user-revoke":      app.ModeOnline,
-	"review-list":      app.ModeOnline,
-	"review-show":      app.ModeOnline,
-	"review-resolve":   app.ModeOnline,
-	"wal-status":       app.ModeOnline,
-	"observe":          app.ModeOnline,
-	"workspace-create": app.ModeOnline,
-	"import-v1":        app.ModeOnline,
-	"load-fixture":     app.ModeOnline,
-	"backup-create":    app.ModeOnline,
+	"serve":               app.ModeServe,
+	"migrate":             app.ModeMigrate,
+	"user-create":         app.ModeOnline,
+	"user-grant":          app.ModeOnline,
+	"user-revoke":         app.ModeOnline,
+	"review-list":         app.ModeOnline,
+	"review-show":         app.ModeOnline,
+	"review-resolve":      app.ModeOnline,
+	"wal-status":          app.ModeOnline,
+	"observe":             app.ModeOnline,
+	"workspace-create":    app.ModeOnline,
+	"import-v1":           app.ModeOnline,
+	"import-v1-incidents": app.ModeOnline,
+	"load-fixture":        app.ModeOnline,
+	"backup-create":       app.ModeOnline,
 	// Workspace archives (E4) run alongside a server; the restore drill
 	// writes only a new isolated database.
 	"archive-create":        app.ModeOnline,
@@ -293,6 +312,10 @@ var commandModes = map[string]app.Mode{
 }
 
 func readBounded(path string) ([]byte, error) {
+	return readLimited(path, v1import.MaxInputBytes)
+}
+
+func readLimited(path string, max int) ([]byte, error) {
 	if path == "" {
 		return nil, errors.New("input file is required")
 	}
@@ -301,12 +324,12 @@ func readBounded(path string) ([]byte, error) {
 		return nil, err
 	}
 	defer file.Close()
-	raw, err := io.ReadAll(io.LimitReader(file, v1import.MaxInputBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(file, int64(max)+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) > v1import.MaxInputBytes {
-		return nil, fmt.Errorf("%s exceeds %d bytes", path, v1import.MaxInputBytes)
+	if len(raw) > max {
+		return nil, fmt.Errorf("%s exceeds %d bytes", path, max)
 	}
 	return raw, nil
 }

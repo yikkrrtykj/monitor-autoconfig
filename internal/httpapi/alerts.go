@@ -7,6 +7,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/auth"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/notify"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/v1import"
 )
 
 // V2.0-E E3: alert events, deliveries and the channel test.
@@ -19,6 +20,7 @@ func alertRoutes(s *Server) []Route {
 	return []Route{
 		{Method: "GET", Path: "/api/v2/workspaces/{ws}/alerts", Scope: ScopeWorkspace, Action: auth.ActionMetricsRead, Handler: s.alertEvents},
 		{Method: "GET", Path: "/api/v2/workspaces/{ws}/notifications/deliveries", Scope: ScopeWorkspace, Action: auth.ActionMetricsRead, Handler: s.notifyDeliveries},
+		{Method: "GET", Path: "/api/v2/workspaces/{ws}/v1-incidents", Scope: ScopeWorkspace, Action: auth.ActionMetricsRead, Handler: s.v1Incidents},
 		{Method: "POST", Path: "/api/v2/workspaces/{ws}/notifications/test", Scope: ScopeWorkspace, Action: auth.ActionConfigWrite, Handler: s.notifyTest},
 	}
 }
@@ -85,5 +87,15 @@ func (s *Server) notifyTest(w http.ResponseWriter, r *http.Request, rc *requestC
 		return err
 	}
 	writeJSON(w, http.StatusOK, envelope{Data: d})
+	return nil
+}
+
+// v1Incidents lists the V1 incident history imported read-only (E6).
+func (s *Server) v1Incidents(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
+	list, err := v1import.Incidents(r.Context(), s.deps.Store, rc.ws, limitParam(r))
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: map[string]any{"incidents": list}})
 	return nil
 }
