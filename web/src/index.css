@@ -1,0 +1,20 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+body {
+  @apply bg-bg-0 text-slate-200 antialiased;
+  font-variant-numeric: tabular-nums;
+}
+:lang(en-US) .label-caps {
+  letter-spacing: 0.04em;
+}
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
+  }
+}

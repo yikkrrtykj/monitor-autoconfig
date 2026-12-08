@@ -32,12 +32,15 @@ const (
 	ActionBackupRestore      Action = "instance.backup.restore"
 	ActionUserManage         Action = "instance.users.manage"
 	ActionWorkspaceCreate    Action = "instance.workspace.create"
+	// ActionWorkspaceManage changes a Workspace's lifecycle state, name and
+	// metadata (V2.0-C C1); Admin only.
+	ActionWorkspaceManage Action = "instance.workspace.manage"
 )
 
 // instanceActions apply to the whole instance and are only granted to Admin.
 var instanceActions = map[Action]bool{
 	ActionAuditRead: true, ActionBackupCreate: true, ActionBackupRestore: true,
-	ActionUserManage: true, ActionWorkspaceCreate: true,
+	ActionUserManage: true, ActionWorkspaceCreate: true, ActionWorkspaceManage: true,
 }
 
 // Matrix is the role × action table for Workspace-scoped actions. Anything

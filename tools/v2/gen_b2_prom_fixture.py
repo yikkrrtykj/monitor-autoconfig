@@ -32,6 +32,19 @@ Workspace B (198.51.100.0/24):
 Both Workspaces (B2-R01 overlap):
   WAN  192.0.2.8 ifIndex 1  70 Mbit/s; both Workspaces' devices hold the
        address for the whole window: attributed to neither.
+Switch ports (C-R01 Inspector live metrics, infra-switch-ifmib every 30 s,
+sysUpTime in infra-switch-snmp every 600 s, boot one day before):
+  192.0.2.30 ifIndex 3  200/20 Mbit/s, 3 errors/s in, ifHighSpeed 1000
+  192.0.2.31 ifIndex 1  address reuse: Workspace B's device until
+       10:58:05, Workspace A's since; one continuous counter (900 Mbit/s
+       before, 10 Mbit/s after)
+  192.0.2.32 ifIndex 7  re-assigned from port X to port Y at 10:58:05
+       (counter continues, 500 Mbit/s before, 10 after); X moves to
+       ifIndex 8 (300 Mbit/s from 10:58:05)
+  192.0.2.33 ifIndex 1  fast reboot at 10:58:05, discontinuity time stays
+       0, the counter restarts ABOVE its previous value, no failed scrape;
+       only sysUpTime (11:00 sample) shows the boot; 20 Mbit/s
+  192.0.2.34 ifIndex 1  no sysUpTime at all, 50 Mbit/s
 """
 import argparse
 import os
@@ -123,6 +136,46 @@ def gen():
     add("ifOperStatus", svi, [(t, 1) for t in range(T0, END + 1, 30)])
     add("ifCounterDiscontinuityTime", svi, [(t, 0) for t in range(T0, END + 1, 30)])
     add("up", sw, [(t, 1) for t in range(T0, END + 1, 30)])
+    # Switch ports (C-R01).
+    ev = T0 + 3485
+    swboot = T0 - 86400
+    def port(addr, idx, samples_in, samples_out=None, extra=None):
+        lb = {"job": "infra-switch-ifmib", "target_ip": addr, "ifIndex": str(idx)}
+        add("ifHCInOctets", lb, samples_in)
+        if samples_out is not None:
+            add("ifHCOutOctets", lb, samples_out)
+        add("ifCounterDiscontinuityTime", lb, [(t, 0) for t, _ in samples_in])
+        add("ifOperStatus", lb, [(t, 1) for t, _ in samples_in])
+        for name, vals in (extra or {}).items():
+            add(name, lb, vals)
+    def two(before, after, start=T0, jump=0):
+        # One counter: before Mbit/s until ev, after Mbit/s since (plus
+        # jump at ev: a restart above the previous value).
+        out = []
+        for t in range(start, END + 1, 30):
+            v = 1e9 + (min(t, ev) - T0) * before * 125000
+            if t >= ev:
+                v += jump + (t - ev) * after * 125000
+            out.append((t, int(v)))
+        return out
+    every30 = list(range(T0, END + 1, 30))
+    port("192.0.2.30", 3, counter(200, 30), counter(20, 30),
+         {"ifInErrors": [(t, 1000 + (t - T0) * 3) for t in every30],
+          "ifOutErrors": [(t, 0) for t in every30],
+          "ifInDiscards": [(t, 5) for t in every30],
+          "ifOutDiscards": [(t, 5) for t in every30],
+          "ifHighSpeed": [(t, 1000) for t in every30]})
+    port("192.0.2.31", 1, two(900, 10))
+    port("192.0.2.32", 7, two(500, 10))
+    port("192.0.2.32", 8, [(t, int(5e9 + (t - ev) * 300 * 125000)) for t in every30 if t >= ev])
+    port("192.0.2.33", 1, two(20, 20, jump=5e12))
+    port("192.0.2.34", 1, counter(50, 30))
+    for addr in ("192.0.2.30", "192.0.2.31", "192.0.2.32", "192.0.2.33", "192.0.2.34"):
+        add("up", {"job": "infra-switch-ifmib", "target_ip": addr}, [(t, 1) for t in every30])
+    for addr in ("192.0.2.30", "192.0.2.31", "192.0.2.32"):
+        add("sysUpTime", {"job": "infra-switch-snmp", "target_ip": addr}, [(t, (t - swboot) * 100) for t in range(T0, END + 1, 600)])
+    add("sysUpTime", {"job": "infra-switch-snmp", "target_ip": "192.0.2.33"},
+        [(t, (t - (swboot if t < ev else ev)) * 100) for t in range(T0, END + 1, 600)])
     # ICMP.
     core = {"job": "infra-core-ping", "target_ip": "192.0.2.50"}
     ts = list(range(END - 180, END + 1, 2))

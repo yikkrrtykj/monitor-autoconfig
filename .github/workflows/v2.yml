@@ -284,7 +284,7 @@ jobs:
           bin="$RUNNER_TEMP/monitor"
           printf '{"data_dir":"%s/data","listen":"127.0.0.1:18391"}\n' "$work" > "$work/config.json"
           "$bin" version | grep -Fx "$GITHUB_SHA"
-          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=15'
+          "$bin" migrate -config "$work/config.json" | grep -Fx "schema_version=$(find internal/storage/migrations -name '[0-9][0-9][0-9][0-9]_*.sql' | wc -l)"
           printf 'ci-only-password-%s\n' "$RANDOM$RANDOM" > "$work/pw"
           "$bin" user-create -config "$work/config.json" -username admin < "$work/pw" > /dev/null
           "$bin" user-grant -config "$work/config.json" -username admin -role admin
@@ -347,7 +347,7 @@ jobs:
            "topology":{"enabled":true,"refresh_seconds":5}}}}
           JSON
           printf '{"data_dir":"%s/data","listen":"127.0.0.1:18392","monitor_enabled":true,"monitor_file":"%s/monitor.json","prometheus_url":"http://127.0.0.1:9"}\n' "$work" "$work" > "$work/config.json"
-          "$bin" migrate -config "$work/config.json" | grep -Fx 'schema_version=15'
+          "$bin" migrate -config "$work/config.json" | grep -Fx "schema_version=$(find internal/storage/migrations -name '[0-9][0-9][0-9][0-9]_*.sql' | wc -l)"
           printf 'ci-only-password-%s\n' "$RANDOM$RANDOM" > "$work/pw"
           "$bin" user-create -config "$work/config.json" -username admin < "$work/pw" > /dev/null
           "$bin" user-grant -config "$work/config.json" -username admin -role admin
@@ -425,9 +425,48 @@ jobs:
           .github/workflows/v2.yml
           .github/workflows/full-qualification.yml
 
+  frontend:
+    name: V2 frontend, i18n and browser E2E
+    needs: scope
+    if: needs.scope.outputs.v2_go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: No dependency or build output is committed
+        run: test -z "$(git ls-files node_modules dist/app)"
+      - name: Go builds without a frontend build (placeholder embed)
+        working-directory: .
+        run: go build ./... && go test -count=1 ./web
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - name: Translation keys and hardcoded UI text
+        run: npm run check:i18n
+      - run: npx vite build
+      - name: Embedded build is served by the Go binary
+        working-directory: .
+        run: go test -count=1 ./web ./internal/httpapi -run 'TestDist|TestC10'
+      - run: npx playwright install --with-deps chromium
+      - name: Real Go binary + SQLite + browser E2E (four roles, both languages)
+        run: npx playwright test --trace off
+
   v2-gate:
     name: V2 CI Gate
-    needs: [scope, test, prometheus, snmp, race, vuln, static, contracts]
+    needs: [scope, test, prometheus, snmp, race, vuln, static, contracts, frontend]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -439,5 +478,5 @@ jobs:
         env:
           GATE_NAME: V2 CI Gate
           NEEDS_JSON: ${{ toJSON(needs) }}
-          SPEC_JSON: '[{"job":"test","label":"V2 Go tests","flag":"v2_go"},{"job":"prometheus","label":"V2 isolated Prometheus","flag":"v2_prometheus"},{"job":"snmp","label":"V2 real SNMP agents","flag":"v2_snmp"},{"job":"race","label":"V2 Go race detector","flag":"v2_go"},{"job":"vuln","label":"V2 Go vulnerability scan","flag":"v2_go"},{"job":"static","label":"V2 static build","flag":"v2_go"},{"job":"contracts","label":"V2 contracts, goldens and action pins","flag":"v2_contracts"}]'
+          SPEC_JSON: '[{"job":"test","label":"V2 Go tests","flag":"v2_go"},{"job":"prometheus","label":"V2 isolated Prometheus","flag":"v2_prometheus"},{"job":"snmp","label":"V2 real SNMP agents","flag":"v2_snmp"},{"job":"race","label":"V2 Go race detector","flag":"v2_go"},{"job":"vuln","label":"V2 Go vulnerability scan","flag":"v2_go"},{"job":"static","label":"V2 static build","flag":"v2_go"},{"job":"contracts","label":"V2 contracts, goldens and action pins","flag":"v2_contracts"},{"job":"frontend","label":"V2 frontend, i18n and browser E2E","flag":"v2_go"}]'
         run: python3 tools/ci/ci_gate.py --mode scoped

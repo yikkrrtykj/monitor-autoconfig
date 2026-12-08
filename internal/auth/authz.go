@@ -134,6 +134,17 @@ type TxGuard struct {
 	principalID string
 	action      Action
 	session     *Principal
+	// states are the lifecycle states the write is allowed in (nil:
+	// active only). Lifecycle management itself is allowed in any state.
+	states []string
+}
+
+// WithStates allows the guarded write in the given Workspace lifecycle
+// states instead of active only (e.g. configuration drafts of a disabled
+// candidate Workspace).
+func (g TxGuard) WithStates(states ...string) TxGuard {
+	g.states = append([]string(nil), states...)
+	return g
 }
 
 // Guard returns a session-bound guard for an authenticated request.
@@ -190,7 +201,30 @@ func (g TxGuard) Authorize(ctx context.Context, tx *sql.Tx, ws string) error {
 	if !p.Can(g.action, ws) {
 		return apperr.New(apperr.CodeForbidden, "not allowed")
 	}
-	return nil
+	if ws == "" || g.action == ActionWorkspaceManage {
+		return nil
+	}
+	// V2.0-C C1: a Workspace write commits only in an allowed lifecycle
+	// state, checked in the same transaction (a disabled, archived,
+	// template or deleted Workspace is read-only history).
+	var state string
+	err = tx.QueryRowContext(ctx, `SELECT state FROM workspace_lifecycle WHERE workspace_id=?`, ws).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return apperr.New(apperr.CodeNotFound, "workspace not found")
+	}
+	if err != nil {
+		return err
+	}
+	allowed := g.states
+	if allowed == nil {
+		allowed = []string{"active"}
+	}
+	for _, s := range allowed {
+		if s == state {
+			return nil
+		}
+	}
+	return apperr.Reasoned(apperr.CodeConflict, "workspace_not_writable", "workspace is "+state+"; writes are not allowed", map[string]any{"state": state})
 }
 
 // Audit appends an audit entry in tx and returns its sequence number.

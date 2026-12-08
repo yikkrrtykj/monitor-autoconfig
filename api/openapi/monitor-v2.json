@@ -324,6 +324,70 @@
             "bearerSession": []
           }
         ]
+      },
+      "post": {
+        "operationId": "createWorkspace",
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Workspace"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "instance.workspace.create",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceCreateRequest"
+              }
+            }
+          }
+        }
       }
     },
     "/api/v2/workspaces/{ws}": {
@@ -387,6 +451,93 @@
             }
           }
         ]
+      },
+      "patch": {
+        "operationId": "updateWorkspaceMeta",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "workspace": {
+                          "$ref": "#/components/schemas/Workspace"
+                        },
+                        "lifecycle": {
+                          "$ref": "#/components/schemas/WorkspaceLifecycle"
+                        }
+                      },
+                      "additionalProperties": false,
+                      "required": [
+                        "workspace",
+                        "lifecycle"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "instance.workspace.manage",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceMetaUpdate"
+              }
+            }
+          }
+        }
       }
     },
     "/api/v2/workspaces/{ws}/devices": {
@@ -2871,7 +3022,28 @@
                   "properties": {
                     "data": {
                       "type": "object",
-                      "additionalProperties": true
+                      "additionalProperties": true,
+                      "properties": {
+                        "ports": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "properties": {
+                              "live": {
+                                "oneOf": [
+                                  {
+                                    "$ref": "#/components/schemas/PortLiveMetrics"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              }
+                            }
+                          }
+                        }
+                      }
                     },
                     "expired": {
                       "type": "boolean"
@@ -2938,7 +3110,7 @@
             }
           }
         ],
-        "description": "Unified Inspector of one node from the same publication: node, its edges with both ports and LAG, neighbours and its Ping targets."
+        "description": "Unified Inspector of one node from the same publication: node, its edges with both ports and LAG, neighbours and its Ping targets. Each port carries `live` (C9 PortLiveMetrics, null when not measured)."
       }
     },
     "/api/v2/workspaces/{ws}/topology/changes": {
@@ -3230,6 +3402,2087 @@
         ],
         "description": "B3-8 Server-Sent Events of the unified snapshot. Credentials only from the session cookie or Authorization header (no query parameters at all). Events: snapshot (full, id = current event id), domain (one domain's current state; id = <epoch>-<n>, monotonic per Workspace), resync (Last-Event-ID not replayable or the per-connection queue overflowed; a snapshot follows), revoked (session or rights changed: revalidated every sse_revalidate_interval), close (shutdown). Last-Event-ID replays the coalesced domain changes kept in the bounded ring. Limits: sse_max_connections, sse_max_per_principal (429). Not bounded by the request timeout; each write has its own deadline and a slow client is closed."
       }
+    },
+    "/api/v2/workspaces/{ws}/lifecycle": {
+      "get": {
+        "operationId": "getWorkspaceLifecycle",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "lifecycle": {
+                          "$ref": "#/components/schemas/WorkspaceLifecycle"
+                        },
+                        "events": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/LifecycleEvent"
+                          }
+                        }
+                      },
+                      "additionalProperties": false,
+                      "required": [
+                        "lifecycle",
+                        "events"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "workspace.read",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/workspaces/{ws}/lifecycle/transitions": {
+      "post": {
+        "operationId": "transitionWorkspace",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/WorkspaceLifecycle"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "instance.workspace.manage",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LifecycleTransitionRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/workspaces/{ws}/lifecycle/eligibility": {
+      "get": {
+        "operationId": "workspaceDeleteEligibility",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DeleteEligibility"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "instance.workspace.manage",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/me/preferences": {
+      "get": {
+        "operationId": "getPreferences",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Preferences"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ]
+      },
+      "put": {
+        "operationId": "putPreferences",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Preferences"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreferencesUpdate"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/workspaces/{ws}/config": {
+      "get": {
+        "operationId": "getConfig",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "revision": {
+                          "$ref": "#/components/schemas/ConfigRevision"
+                        },
+                        "config": {
+                          "$ref": "#/components/schemas/ConfigAggregate"
+                        },
+                        "runtime": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/ConfigRuntimeRevision"
+                          }
+                        },
+                        "modules": {
+                          "type": "object",
+                          "properties": {
+                            "remote_ob": {
+                              "type": "string"
+                            },
+                            "business_vlan": {
+                              "type": "string"
+                            }
+                          },
+                          "additionalProperties": false,
+                          "required": [
+                            "remote_ob",
+                            "business_vlan"
+                          ]
+                        }
+                      },
+                      "additionalProperties": false,
+                      "required": [
+                        "revision",
+                        "config",
+                        "runtime",
+                        "modules"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "workspace.config.write",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/workspaces/{ws}/config/revisions": {
+      "get": {
+        "operationId": "listConfigRevisions",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ConfigRevision"
+                      }
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "workspace.config.write",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/workspaces/{ws}/config/revisions/{rev}": {
+      "get": {
+        "operationId": "getConfigRevision",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "revision": {
+                          "$ref": "#/components/schemas/ConfigRevision"
+                        },
+                        "config": {
+                          "$ref": "#/components/schemas/ConfigAggregate"
+                        }
+                      },
+                      "additionalProperties": false,
+                      "required": [
+                        "revision",
+                        "config"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "workspace.config.write",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "rev",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/workspaces/{ws}/config/revisions/{rev}/restore": {
+      "post": {
+        "operationId": "restoreConfigRevision",
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ConfigDraft"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "workspace.config.write",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "rev",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/workspaces/{ws}/config/drafts": {
+      "get": {
+        "operationId": "listConfigDrafts",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ConfigDraft"
+                      }
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "workspace.config.write",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      },
+      "post": {
+        "operationId": "createConfigDraft",
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ConfigDraft"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "workspace.config.write",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigDraftSave"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/workspaces/{ws}/config/drafts/{id}": {
+      "get": {
+        "operationId": "getConfigDraft",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ConfigDraft"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "workspace.config.write",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      },
+      "put": {
+        "operationId": "saveConfigDraft",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ConfigDraft"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "workspace.config.write",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigDraftSave"
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteConfigDraft",
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "204": {
+            "description": "Deleted"
+          }
+        },
+        "x-monitor-action": "workspace.config.write",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/workspaces/{ws}/config/drafts/{id}/diff": {
+      "get": {
+        "operationId": "diffConfigDraft",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ConfigDraftDiff"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "workspace.config.write",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/workspaces/{ws}/config/drafts/{id}/preflight": {
+      "post": {
+        "operationId": "preflightConfigDraft",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ConfigPreflight"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "workspace.config.write",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/workspaces/{ws}/config/apply": {
+      "post": {
+        "operationId": "applyConfig",
+        "responses": {
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "operation": {
+                          "$ref": "#/components/schemas/ConfigOperation"
+                        },
+                        "repeated": {
+                          "type": "boolean"
+                        }
+                      },
+                      "additionalProperties": false,
+                      "required": [
+                        "operation",
+                        "repeated"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "workspace.config.write",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigApplyRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/workspaces/{ws}/config/operations": {
+      "get": {
+        "operationId": "listConfigOperations",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ConfigOperation"
+                      }
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "workspace.config.write",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/workspaces/{ws}/config/operations/{id}": {
+      "get": {
+        "operationId": "getConfigOperation",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ConfigOperation"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "workspace.config.write",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/workspaces/{ws}/config/operations/{id}/recheck": {
+      "post": {
+        "operationId": "recheckConfigOperation",
+        "responses": {
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ConfigOperation"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "workspace.config.write",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/workspaces/{ws}/config/runtime": {
+      "get": {
+        "operationId": "getConfigRuntime",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "modules": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/ConfigRuntimeRevision"
+                          }
+                        },
+                        "last_operation": {
+                          "oneOf": [
+                            {
+                              "$ref": "#/components/schemas/ConfigOperation"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        }
+                      },
+                      "additionalProperties": false,
+                      "required": [
+                        "modules",
+                        "last_operation"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "workspace.config.write",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/imports/v1/plan": {
+      "post": {
+        "operationId": "planV1Import",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/V1ImportPlan"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "instance.workspace.create",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/V1ImportRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/imports/v1": {
+      "post": {
+        "operationId": "createV1ImportCandidate",
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "workspace": {
+                          "$ref": "#/components/schemas/Workspace"
+                        },
+                        "import_run": {
+                          "type": "string"
+                        },
+                        "issues": {
+                          "type": [
+                            "array",
+                            "null"
+                          ],
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": true
+                          }
+                        },
+                        "wireless": {
+                          "type": "object",
+                          "additionalProperties": true
+                        },
+                        "conversion": {
+                          "$ref": "#/components/schemas/V1ImportConversion"
+                        },
+                        "draft": {
+                          "$ref": "#/components/schemas/ConfigDraft"
+                        },
+                        "draft_error": {
+                          "type": "string",
+                          "description": "stable reason when the import draft could not be saved (the disabled candidate exists; recreate it with POST /api/v2/workspaces/{ws}/imports/v1/draft)"
+                        }
+                      },
+                      "additionalProperties": false,
+                      "required": [
+                        "workspace",
+                        "import_run",
+                        "issues",
+                        "wireless",
+                        "conversion"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "instance.workspace.create",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/V1ImportRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/workspaces/{ws}/imports/v1/draft": {
+      "post": {
+        "operationId": "recreateV1ImportDraft",
+        "description": "Recreates the importing Admin's V1 import draft of a candidate from the latest stored import plan on the active revision (recovery when the draft could not be created, was deleted, or its Apply failed). Only applying the newest import draft (operation applied) releases the enable gate (import_review_required, detail review: draft_missing / not_applied / operation_<state>).",
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ConfigDraft"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "instance.workspace.manage",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/workspaces/{ws}/config/compare": {
+      "get": {
+        "operationId": "compareConfig",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "base": {
+                          "type": "object",
+                          "properties": {
+                            "workspace_id": {
+                              "type": "string"
+                            },
+                            "revision": {
+                              "$ref": "#/components/schemas/ConfigRevision"
+                            }
+                          },
+                          "additionalProperties": false,
+                          "required": [
+                            "workspace_id",
+                            "revision"
+                          ]
+                        },
+                        "candidate": {
+                          "type": "object",
+                          "properties": {
+                            "workspace_id": {
+                              "type": "string"
+                            },
+                            "revision": {
+                              "$ref": "#/components/schemas/ConfigRevision"
+                            }
+                          },
+                          "additionalProperties": false,
+                          "required": [
+                            "workspace_id",
+                            "revision"
+                          ]
+                        },
+                        "diff": {
+                          "$ref": "#/components/schemas/ConfigDiff"
+                        }
+                      },
+                      "additionalProperties": false,
+                      "required": [
+                        "base",
+                        "candidate",
+                        "diff"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "instance.workspace.manage",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "with",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/templates": {
+      "post": {
+        "operationId": "saveTemplate",
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Workspace"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "instance.workspace.create",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceCopyRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/workspaces/from-template": {
+      "post": {
+        "operationId": "createFromTemplate",
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Workspace"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "instance.workspace.create",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceCopyRequest"
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3260,6 +5513,17 @@
               },
               "request_id": {
                 "type": "string"
+              },
+              "reason": {
+                "type": "string",
+                "description": "Stable language-neutral sub-code; the UI translates it. Never parse message."
+              },
+              "params": {
+                "type": "object",
+                "additionalProperties": true
+              },
+              "detail": {
+                "description": "Structured payload such as the redacted diff of a revision conflict."
               }
             },
             "required": [
@@ -3488,6 +5752,20 @@
           },
           "created_at": {
             "type": "string"
+          },
+          "lifecycle": {
+            "type": "string",
+            "enum": [
+              "active",
+              "disabled",
+              "archived",
+              "template",
+              "deleted"
+            ]
+          },
+          "lifecycle_generation": {
+            "type": "integer",
+            "minimum": 1
           }
         },
         "required": [
@@ -3496,7 +5774,9 @@
           "mode",
           "status",
           "config_revision",
-          "created_at"
+          "created_at",
+          "lifecycle",
+          "lifecycle_generation"
         ],
         "additionalProperties": false
       },
@@ -4356,6 +6636,14 @@
           },
           "refresh_failing_since": {
             "type": "string"
+          },
+          "bigscreen_language": {
+            "type": "string",
+            "enum": [
+              "zh-CN",
+              "en-US"
+            ],
+            "description": "The big screen's own UI language (C11); absent in snapshots stored before C11."
           }
         },
         "required": [
@@ -4445,6 +6733,14 @@
               "unknown"
             ],
             "description": "Present only when stale: the last computed network_health (network_health is then unknown)."
+          },
+          "language": {
+            "type": "string",
+            "enum": [
+              "zh-CN",
+              "en-US"
+            ],
+            "description": "The screen's own UI language (C11), independent of any operator preference; zh-CN when unset."
           }
         },
         "required": [
@@ -4461,7 +6757,8 @@
           "players_online",
           "stage_layout",
           "stage_groups",
-          "freshness"
+          "freshness",
+          "language"
         ],
         "additionalProperties": false
       },
@@ -6755,6 +9052,1275 @@
             "type": "string"
           }
         }
+      },
+      "WorkspaceLifecycle": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "active",
+              "disabled",
+              "archived",
+              "template",
+              "deleted"
+            ]
+          },
+          "generation": {
+            "type": "integer"
+          },
+          "description": {
+            "type": "string"
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "template_of": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "updated_by": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "workspace_id",
+          "state",
+          "generation",
+          "description",
+          "metadata",
+          "updated_at",
+          "updated_by"
+        ]
+      },
+      "LifecycleEvent": {
+        "type": "object",
+        "properties": {
+          "seq": {
+            "type": "integer"
+          },
+          "from_state": {
+            "type": "string"
+          },
+          "to_state": {
+            "type": "string"
+          },
+          "generation": {
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "audit_seq": {
+            "type": "integer"
+          },
+          "at": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "seq",
+          "from_state",
+          "to_state",
+          "generation",
+          "reason",
+          "actor",
+          "at"
+        ]
+      },
+      "LifecycleTransitionRequest": {
+        "type": "object",
+        "properties": {
+          "to": {
+            "type": "string",
+            "enum": [
+              "active",
+              "disabled",
+              "archived",
+              "deleted"
+            ]
+          },
+          "expected_generation": {
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "confirm_name": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "to",
+          "expected_generation"
+        ]
+      },
+      "WorkspaceMetaUpdate": {
+        "type": "object",
+        "properties": {
+          "expected_generation": {
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "expected_generation"
+        ]
+      },
+      "WorkspaceCreateRequest": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "name"
+        ]
+      },
+      "DeleteEligibility": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string"
+          },
+          "cleanup_eligible": {
+            "type": "boolean"
+          },
+          "blockers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "open_windows": {
+            "type": "integer"
+          },
+          "history_rows": {
+            "type": "integer"
+          },
+          "verified_backup": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "cleanup_eligible",
+          "blockers",
+          "open_windows",
+          "history_rows",
+          "verified_backup"
+        ]
+      },
+      "Preferences": {
+        "type": "object",
+        "properties": {
+          "language": {
+            "type": "string",
+            "enum": [
+              "zh-CN",
+              "en-US"
+            ]
+          },
+          "current_workspace": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "PreferencesUpdate": {
+        "type": "object",
+        "properties": {
+          "language": {
+            "type": "string",
+            "enum": [
+              "zh-CN",
+              "en-US",
+              ""
+            ]
+          },
+          "current_workspace": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ConfigSecret": {
+        "type": "object",
+        "properties": {
+          "$secret": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Responses always carry {\"set\": bool}; requests send {\"keep\": true}, {\"value\": \"...\"} or {\"clear\": true}. Ciphertext is never accepted or returned."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "$secret"
+        ]
+      },
+      "ConfigModule": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "mappings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "target": {
+                  "type": "string"
+                },
+                "interface": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "target",
+                "interface"
+              ]
+            }
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "enabled",
+          "mappings",
+          "source"
+        ]
+      },
+      "ConfigAggregate": {
+        "type": "object",
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "enum": [
+              2
+            ]
+          },
+          "basics": {
+            "type": "object",
+            "properties": {
+              "event_name": {
+                "type": "string"
+              },
+              "timezone": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "event_name"
+            ]
+          },
+          "collection": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "collect.WorkspaceFile (validated by the collection runtime); absent = not managed"
+          },
+          "infra": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "infra.WorkspaceFile; wireless.publish_targets must stay false (B2 gate)"
+          },
+          "monitor": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "ping.WorkspaceFile including players and topology; Custom Ping entries are managed by their own API"
+          },
+          "remote_ob": {
+            "$ref": "#/components/schemas/ConfigModule"
+          },
+          "business_vlan": {
+            "$ref": "#/components/schemas/ConfigModule"
+          },
+          "bigscreen": {
+            "type": "object",
+            "properties": {
+              "layout": {
+                "type": "string"
+              },
+              "stage_groups": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                }
+              },
+              "language": {
+                "type": "string",
+                "enum": [
+                  "zh-CN",
+                  "en-US"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "layout",
+              "stage_groups",
+              "language"
+            ]
+          },
+          "integrations": {
+            "type": "object",
+            "properties": {
+              "librenms": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "username": {
+                    "type": "string"
+                  },
+                  "token": {
+                    "$ref": "#/components/schemas/ConfigSecret"
+                  },
+                  "password": {
+                    "$ref": "#/components/schemas/ConfigSecret"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "enabled"
+                ]
+              },
+              "unpoller": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "username": {
+                    "type": "string"
+                  },
+                  "token": {
+                    "$ref": "#/components/schemas/ConfigSecret"
+                  },
+                  "password": {
+                    "$ref": "#/components/schemas/ConfigSecret"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "enabled"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "librenms",
+              "unpoller"
+            ]
+          },
+          "notifications": {
+            "type": "object",
+            "properties": {
+              "feishu": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "webhook": {
+                    "$ref": "#/components/schemas/ConfigSecret"
+                  },
+                  "mentions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "enabled"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "feishu"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "schema_version",
+          "basics",
+          "remote_ob",
+          "business_vlan",
+          "bigscreen",
+          "integrations",
+          "notifications"
+        ],
+        "description": "V2.0-C unified Workspace configuration aggregate (schema 2), secrets redacted."
+      },
+      "ConfigRevision": {
+        "type": "object",
+        "properties": {
+          "revision": {
+            "type": "integer"
+          },
+          "schema_version": {
+            "type": "integer"
+          },
+          "source": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "digest": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "revision",
+          "schema_version",
+          "source",
+          "actor",
+          "created_at",
+          "digest"
+        ]
+      },
+      "ConfigDraft": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "base_revision": {
+            "type": "integer"
+          },
+          "version": {
+            "type": "integer"
+          },
+          "digest": {
+            "type": "string"
+          },
+          "body": {
+            "$ref": "#/components/schemas/ConfigAggregate"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "workspace_id",
+          "owner",
+          "base_revision",
+          "version",
+          "digest",
+          "body",
+          "created_at",
+          "updated_at"
+        ]
+      },
+      "ConfigDraftSave": {
+        "type": "object",
+        "properties": {
+          "expected_version": {
+            "type": "integer"
+          },
+          "base_revision": {
+            "type": "integer"
+          },
+          "body": {
+            "$ref": "#/components/schemas/ConfigAggregate"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "expected_version",
+          "body"
+        ]
+      },
+      "ConfigChange": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "section": {
+            "type": "string"
+          },
+          "op": {
+            "type": "string",
+            "enum": [
+              "added",
+              "removed",
+              "changed"
+            ]
+          },
+          "before": {},
+          "after": {},
+          "secret": {
+            "type": "boolean"
+          },
+          "before_set": {
+            "type": "boolean"
+          },
+          "after_set": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "section",
+          "op"
+        ]
+      },
+      "ConfigDiff": {
+        "type": "object",
+        "properties": {
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConfigChange"
+            }
+          },
+          "sections": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "total": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "changes",
+          "sections",
+          "truncated",
+          "total"
+        ]
+      },
+      "ConfigDraftDiff": {
+        "type": "object",
+        "properties": {
+          "base_revision": {
+            "type": "integer"
+          },
+          "active_revision": {
+            "type": "integer"
+          },
+          "diff": {
+            "$ref": "#/components/schemas/ConfigDiff"
+          },
+          "changed_since_base": {
+            "$ref": "#/components/schemas/ConfigDiff"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "base_revision",
+          "active_revision",
+          "diff"
+        ]
+      },
+      "PreflightCheck": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pass",
+              "warn",
+              "fail",
+              "not_applicable"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "params": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "status"
+        ]
+      },
+      "ConfigPreflight": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "draft_id": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PreflightCheck"
+            }
+          },
+          "errors": {
+            "type": "integer"
+          },
+          "warnings": {
+            "type": "integer"
+          },
+          "candidate_digest": {
+            "type": "string"
+          },
+          "base_revision": {
+            "type": "integer"
+          },
+          "lifecycle_generation": {
+            "type": "integer"
+          },
+          "evidence_digest": {
+            "type": "string"
+          },
+          "checked_at": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string"
+          },
+          "impact": {
+            "type": "object",
+            "properties": {
+              "modules": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "risk": {
+                "type": "string",
+                "enum": [
+                  "low",
+                  "medium",
+                  "high"
+                ]
+              },
+              "reasons": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "modules",
+              "risk",
+              "reasons"
+            ]
+          },
+          "diff": {
+            "$ref": "#/components/schemas/ConfigDiff"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "draft_id",
+          "ok",
+          "checks",
+          "errors",
+          "warnings",
+          "candidate_digest",
+          "base_revision",
+          "lifecycle_generation",
+          "evidence_digest",
+          "checked_at",
+          "expires_at",
+          "impact",
+          "diff"
+        ]
+      },
+      "ConfigApplyRequest": {
+        "type": "object",
+        "properties": {
+          "draft_id": {
+            "type": "string"
+          },
+          "preflight_id": {
+            "type": "string"
+          },
+          "expected_revision": {
+            "type": "integer"
+          },
+          "request_key": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 128
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "draft_id",
+          "preflight_id",
+          "expected_revision",
+          "request_key"
+        ]
+      },
+      "ConfigStep": {
+        "type": "object",
+        "properties": {
+          "persisted": {
+            "type": "boolean"
+          },
+          "runtime_loaded": {
+            "type": "string",
+            "enum": [
+              "done",
+              "pending",
+              "failed",
+              "not_applicable"
+            ]
+          },
+          "published": {
+            "type": "string",
+            "enum": [
+              "done",
+              "pending",
+              "failed",
+              "not_applicable"
+            ]
+          },
+          "sampled": {
+            "type": "string",
+            "enum": [
+              "done",
+              "pending",
+              "failed",
+              "not_applicable"
+            ]
+          },
+          "verified": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "persisted",
+          "runtime_loaded",
+          "published",
+          "sampled",
+          "verified"
+        ]
+      },
+      "ConfigOperation": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "apply",
+              "recovery",
+              "restore"
+            ]
+          },
+          "parent_id": {
+            "type": "string"
+          },
+          "from_revision": {
+            "type": "integer"
+          },
+          "to_revision": {
+            "type": "integer"
+          },
+          "lifecycle_generation": {
+            "type": "integer"
+          },
+          "modules": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "applying",
+              "applied",
+              "failed",
+              "recovering",
+              "recovered",
+              "recovery_failed"
+            ]
+          },
+          "steps": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ConfigStep"
+            }
+          },
+          "attempts": {
+            "type": "integer"
+          },
+          "rechecks": {
+            "type": "integer"
+          },
+          "next_check_at": {
+            "type": "string"
+          },
+          "deadline_at": {
+            "type": "string"
+          },
+          "error_reason": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "workspace_id",
+          "kind",
+          "from_revision",
+          "to_revision",
+          "lifecycle_generation",
+          "modules",
+          "state",
+          "steps",
+          "attempts",
+          "rechecks",
+          "deadline_at",
+          "actor",
+          "created_at",
+          "updated_at"
+        ]
+      },
+      "ConfigRuntimeRevision": {
+        "type": "object",
+        "properties": {
+          "module": {
+            "type": "string"
+          },
+          "applied_revision": {
+            "type": "integer"
+          },
+          "lifecycle_generation": {
+            "type": "integer"
+          },
+          "verified_at": {
+            "type": "string"
+          },
+          "operation_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "module",
+          "applied_revision",
+          "lifecycle_generation",
+          "verified_at",
+          "operation_id"
+        ]
+      },
+      "V1ImportRequest": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "event_config": {
+            "type": "string",
+            "description": "V1 event-config.yml content (≤4 MiB); sensitive paths are excluded and never echoed"
+          },
+          "dns_state": {
+            "type": "string"
+          },
+          "env": {
+            "type": "string",
+            "description": "V1 .env content (optional, ≤4 MiB); sensitive values are dropped while parsing and never stored or echoed"
+          },
+          "custom_ping": {
+            "type": "string",
+            "description": "V1 custom-ping.json manifest (optional, ≤4 MiB); targets are imported disabled"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "event_config"
+        ]
+      },
+      "V1ImportPlan": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "Migration report: mapping entries (status per V1 path, values of sensitive paths never included), settings, device seeds, DNS targets, wireless retirement, issues."
+      },
+      "WorkspaceCopyRequest": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "source",
+          "id",
+          "name"
+        ]
+      },
+      "PortLiveMetrics": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "up",
+              "down",
+              "unknown"
+            ]
+          },
+          "sampled_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "in_bps": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "out_bps": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "in_errors_per_s": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "out_errors_per_s": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "in_discards_per_s": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "out_discards_per_s": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "capacity_bps": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Current ifHighSpeed of the same port segment x 1e6; null (reasons.capacity_bps=capacity_unknown) without a trusted value."
+          },
+          "in_utilization": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "in_bps / capacity_bps (fraction); null when either is unknown."
+          },
+          "out_utilization": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "field_sampled_at": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Sample time of each published field (status, in_bps, ..., capacity_bps)."
+          },
+          "valid_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "min(newest used sample + 95 s, end of the port's current binding window); null when nothing is valid."
+          },
+          "validity": {
+            "type": "string",
+            "enum": [
+              "valid",
+              "partial",
+              "unknown",
+              "stale"
+            ]
+          },
+          "continuity": {
+            "type": "string",
+            "enum": [
+              "confirmed",
+              "unverified"
+            ]
+          },
+          "binding": {
+            "type": "string",
+            "description": "Attribution state of the port at the refresh (B0/B2 windows): bound, or why not (no_port, ambiguous, untrusted, fragmented, changed, inactive_ws, port_replaced, not_current, mismatch, unknown). Only a bound port carries values."
+          },
+          "if_index": {
+            "type": "integer",
+            "description": "ifIndex of the current binding segment."
+          },
+          "boot_epoch": {
+            "type": "string",
+            "description": "Boot epoch of the current binding segment."
+          },
+          "source": {
+            "type": "string"
+          },
+          "reasons": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Per field without a value: reset, discontinuity, gap, invalid, no_samples, stale, sample_too_old, current_segment_pending, capacity_unknown; key source: query_failed, binding_read_failed, not_measured; key binding: binding_<state>, binding_changed (the binding changed during the request), attribution_unavailable; key budget: port_budget_exceeded (stable selection by key; the rest are stated, never silently dropped); ..."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "sampled_at",
+          "in_bps",
+          "out_bps",
+          "in_errors_per_s",
+          "out_errors_per_s",
+          "in_discards_per_s",
+          "out_discards_per_s",
+          "capacity_bps",
+          "in_utilization",
+          "out_utilization",
+          "valid_until",
+          "validity",
+          "source",
+          "binding"
+        ],
+        "description": "V2.0-C current values of one port, computed at the topology refresh from the switch ifmib counters (ifHC*Octets, if*Errors, if*Discards, ifOperStatus, ifHighSpeed, ifCounterDiscontinuityTime), the scrape status and sysUpTime. C-R01: values come only from samples attributed to this Workspace's port in the current segment of its binding (address window, ifIndex window, boot epoch; other holders' windows excluded; the binding is re-read after the request and a change yields binding_changed). A counter reset, discontinuity change or boot yields null with a reason, never a negative, huge or zero rate; continuity is confirmed only with discontinuity, scrape and boot evidence, else unverified. A GET only serialises the published values (no Prometheus query, no SNMP walk)."
+      },
+      "V1ImportConversion": {
+        "type": "object",
+        "description": "V1 -> Schema 2 conversion (C-R04): converted sections, one status row per V1 source and the count of critical rows that keep enabling refused until a reviewed revision is applied.",
+        "properties": {
+          "collection": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "infra": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "monitor": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "unpoller_url": {
+            "type": "string"
+          },
+          "unpoller_enabled": {
+            "type": "boolean"
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "source": {
+                  "type": "string"
+                },
+                "target": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "converted",
+                    "needs_manual_input",
+                    "sensitive_not_imported",
+                    "retired",
+                    "not_applicable",
+                    "conflict_unsupported"
+                  ]
+                },
+                "critical": {
+                  "type": "boolean"
+                },
+                "note": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "source",
+                "status",
+                "note"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "blocking": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "custom_targets": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          }
+        },
+        "required": [
+          "fields",
+          "blocking"
+        ],
+        "additionalProperties": false
       }
     },
     "responses": {

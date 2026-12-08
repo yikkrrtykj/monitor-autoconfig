@@ -3,10 +3,12 @@ package ping
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/timefmt"
@@ -175,6 +177,15 @@ func SyncPlayerWindows(ctx context.Context, st *storage.Store, want map[string][
 			if scope != nil && !scope[ws] {
 				continue
 			}
+			// V2.0-C C5: an old players task never re-opens a window of a
+			// Workspace that left active after it computed its targets.
+			var status string
+			if err := tx.QueryRowContext(ctx, `SELECT status FROM workspaces WHERE id=?`, ws).Scan(&status); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if status != "active" {
+				continue
+			}
 			addrs := append([]string(nil), want[ws]...)
 			sort.Strings(addrs)
 			for _, a := range addrs {
@@ -269,16 +280,33 @@ func hasTargetWindow(ctx context.Context, st *storage.Store, ws, key string) (st
 	return addr, err == nil, err
 }
 
+// HistoryWindowBudget bounds the authorization windows read per subject
+// and holder for one history query (V2.0-C C5).
+const HistoryWindowBudget = infra.MaxBindingWindows * 4
+
+// ErrHistoryWindowBudget is the explicit error of a history query whose
+// authorization windows exceed the budget: the result would be incomplete
+// (and could misattribute another holder's samples), so none is returned.
+func ErrHistoryWindowBudget() error {
+	return apperr.Reasoned(apperr.CodeBadRequest, "history_window_budget_exceeded",
+		"too many authorization windows in the requested range; narrow the time range", map[string]any{"limit": HistoryWindowBudget})
+}
+
 // authWindows returns the persisted authorization windows of a non-custom
 // target in ws (its probe windows: configured targets and player probe
 // targets alike, B3-R3) and the windows in which another Workspace probed
 // the same address. Physical seat bindings are not authorization.
 func authWindows(ctx context.Context, st *storage.Store, ws string, t Target, from, to time.Time) (own, others []infra.Interval, err error) {
 	lo, hi := timefmt.Format(from), timefmt.Format(to)
-	limit := infra.MaxBindingWindows * 4
+	limit := HistoryWindowBudget + 1
 	scan := func(rows *sql.Rows, dst *[]infra.Interval) error {
 		defer rows.Close()
 		for rows.Next() {
+			if len(*dst) >= HistoryWindowBudget {
+				// More windows than the budget: refuse the whole result
+				// rather than silently dropping another holder's windows.
+				return ErrHistoryWindowBudget()
+			}
 			var f string
 			var tt sql.NullString
 			if err := rows.Scan(&f, &tt); err != nil {

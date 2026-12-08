@@ -116,9 +116,14 @@ func count(t *testing.T, s *storage.Store, q string, args ...any) int {
 	return n
 }
 
+// waitTimeout bounds every wait on an observable condition: generous so a
+// loaded CI runner (race detector, parallel packages) only slows a test
+// down, never fails it; a condition that never holds still fails.
+const waitTimeout = 60 * time.Second
+
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(waitTimeout)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
@@ -127,9 +132,18 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+// outcomePeriod / outcomeTimeout: tests that assert collection outcomes
+// (not timeouts) give each run a budget a loaded race-detector runner can
+// meet (a run gets period/2); with 150 ms / 200 ms every walk could be
+// truncated under load and the observed conditions never hold.
+const (
+	outcomePeriod  = time.Second
+	outcomeTimeout = time.Second
+)
+
 func TestEngineEndToEnd(t *testing.T) {
-	r := setup(t)
-	if err := r.engine.Apply(context.Background(), r.plan(150*time.Millisecond)); err != nil {
+	r := setup(t, outcomeTimeout)
+	if err := r.engine.Apply(context.Background(), r.plan(outcomePeriod)); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "two devices and one link", func() bool {
@@ -153,7 +167,13 @@ func TestEngineEndToEnd(t *testing.T) {
 	if loc.IfIndex != 20102 || loc.DeviceID == "" {
 		t.Fatalf("fdb location %+v", loc)
 	}
-	time.Sleep(600 * time.Millisecond) // several more polls
+	// Several more polls: wait for the counters they produce instead of a
+	// fixed sleep (bounded by waitTimeout).
+	waitFor(t, "repeated polls", func() bool {
+		st := r.engine.Status()
+		return st.Counters["links_resolved"] >= 1 && st.Counters["links_unchanged"] >= 1 &&
+			st.Gaps["neighbor_"+snmp.NeighborRemoteUnverified] >= 1 && st.EpochVerdict[snmp.EpochSame] >= 2
+	})
 	st := r.engine.Status()
 	if st.Counters["links_resolved"] < 1 || st.Counters["links_unchanged"] < 1 || st.Gaps["neighbor_"+snmp.NeighborRemoteUnverified] < 1 {
 		t.Fatalf("status counters %+v gaps %+v", st.Counters, st.Gaps)
@@ -276,9 +296,9 @@ func TestRestartKeepsEpochAndRebootIsDetected(t *testing.T) {
 }
 
 func TestWorkspaceLifecycleAndTargetRemoval(t *testing.T) {
-	r := setup(t)
+	r := setup(t, outcomeTimeout)
 	testutil.Workspace(t, r.store, "ws-b")
-	plan := r.plan(150 * time.Millisecond)
+	plan := r.plan(outcomePeriod)
 	// ws-b has its own switch (same fixture, so the same MACs) at another
 	// address: one target is never polled for two Workspaces.
 	other, err := snmptest.Listen("127.0.0.4:0", community, loadFixture(t, "synthetic-cisco-access.snmprec"))
@@ -286,7 +306,7 @@ func TestWorkspaceLifecycleAndTargetRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = other.Close() })
-	planB := Workspace{ID: "ws-b", Targets: []Target{target(other, "access", 150*time.Millisecond)}}
+	planB := Workspace{ID: "ws-b", Targets: []Target{target(other, "access", outcomePeriod)}}
 	plan.Workspaces = append(plan.Workspaces, planB)
 	if err := r.engine.Apply(context.Background(), plan); err != nil {
 		t.Fatal(err)

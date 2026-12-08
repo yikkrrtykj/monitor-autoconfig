@@ -29,4 +29,4 @@ for _ in $(seq 1 60); do
 done
 curl -fsS "$url/-/ready" > /dev/null || { cat "$work/prometheus.log" >&2; exit 1; }
 cd "$root/internal/infra"
-MONITOR_V2_PROMETHEUS_URL="$url" "$testbin" -test.v -test.run '^TestRealPrometheusInfra$' -test.timeout=120s
+MONITOR_V2_PROMETHEUS_URL="$url" "$testbin" -test.v -test.run '^(TestRealPrometheusInfra|TestRealPrometheusPortMetrics)$' -test.timeout=120s

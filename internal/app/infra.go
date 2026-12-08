@@ -9,20 +9,35 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 )
 
-// applyInfraFile re-reads the infra file and applies it for the active
-// Workspaces it names. A file that does not parse keeps the current plan.
+// applyInfraFile re-reads the infra file and applies it, composed with the
+// managed (database) sections, for the active Workspaces. A file that does
+// not parse keeps its last parsed plan; managed sections still apply.
 func (a *App) applyInfraFile(ctx context.Context) {
-	f, err := os.Open(a.Config.InfraFile)
-	if err != nil {
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
+	file := a.last.infraFile
+	if f, err := os.Open(a.Config.InfraFile); err != nil {
 		a.Logger.Warn("infra file unreadable; keeping the current plan")
+	} else {
+		plan, err := infra.ParseFile(f)
+		_ = f.Close()
+		if err != nil {
+			a.Logger.Warn("infra file rejected; keeping the current plan", "error", err.Error())
+		} else {
+			file = &plan
+		}
+	}
+	var base infra.Plan
+	if file != nil {
+		base = *file
+	}
+	a.last.infraFile = file
+	managed, ok := a.managedConfigs(ctx, "infra")
+	if !ok {
 		return
 	}
-	plan, err := infra.ParseFile(f)
-	_ = f.Close()
-	if err != nil {
-		a.Logger.Warn("infra file rejected; keeping the current plan", "error", err.Error())
-		return
-	}
+	plan, revs, errs := a.composeInfra(base, managed)
+	now := time.Now()
 	active := collect.StoreChecker(a.Store.Reader())
 	var keep infra.Plan
 	for _, c := range plan.Workspaces {
@@ -31,6 +46,15 @@ func (a *App) applyInfraFile(ctx context.Context) {
 		}
 	}
 	a.Infra.Apply(keep)
+	a.last.infra = map[string]infra.Config{}
+	for _, c := range keep.Workspaces {
+		a.last.infra[c.WorkspaceID] = c
+	}
+	configured := map[string]bool{}
+	for _, c := range keep.Workspaces {
+		configured[c.WorkspaceID] = true
+	}
+	a.track("infra", revs, configured, errs, now)
 }
 
 // runInfra applies the infra file at start and every reload interval and

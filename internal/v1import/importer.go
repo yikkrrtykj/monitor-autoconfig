@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/netip"
@@ -34,10 +35,14 @@ var StageLayouts = map[string][][]int{
 	"tournament-6":         {{1, 2, 3}, {4, 5, 6}},
 }
 
-// Inputs are raw V1 files. DNSState is optional.
+// Inputs are raw V1 files (read only). DNSState, Env (the V1 .env) and
+// CustomPing (the V1 custom-ping.json manifest) are optional. Sensitive
+// .env values are dropped while parsing and never reach the plan.
 type Inputs struct {
 	EventConfig []byte
 	DNSState    []byte
+	Env         []byte
+	CustomPing  []byte
 }
 
 // Issue is a report item for the Owner.
@@ -92,6 +97,10 @@ type Plan struct {
 	Wireless       Wireless           `json:"wireless"`
 	Issues         []Issue            `json:"issues"`
 	Inputs         map[string]string  `json:"inputs"`
+	// Conversion is the Schema 2 aggregate content and its per-field
+	// matrix (C-R04); it supersedes the DEFERRED phases of Mapping for
+	// every row it converts.
+	Conversion Conversion `json:"conversion"`
 }
 
 var (
@@ -138,7 +147,8 @@ func str(v any) string {
 // BuildPlan parses V1 inputs into a plan. It never fails silently: anything
 // not imported is listed in Issues.
 func BuildPlan(in Inputs) (Plan, error) {
-	if len(in.EventConfig) == 0 || len(in.EventConfig) > MaxInputBytes || len(in.DNSState) > MaxInputBytes {
+	if len(in.EventConfig) == 0 || len(in.EventConfig) > MaxInputBytes || len(in.DNSState) > MaxInputBytes ||
+		len(in.Env) > MaxInputBytes || len(in.CustomPing) > MaxInputBytes {
 		return Plan{}, apperr.New(apperr.CodeBadRequest, "event config is required and inputs are limited to 4 MiB")
 	}
 	parsed, err := ParseSimpleYAML(string(in.EventConfig))
@@ -217,6 +227,21 @@ func BuildPlan(in Inputs) (Plan, error) {
 			plan.DNSTargets = targets
 		}
 	}
+	var env map[string]string
+	if len(in.Env) > 0 {
+		plan.Inputs[".env"] = digest(in.Env)
+		env = parseEnv(in.Env)
+	}
+	var custom []CustomTarget
+	var customErr error
+	if len(in.CustomPing) > 0 {
+		plan.Inputs["custom-ping.json"] = digest(in.CustomPing)
+		custom, customErr = parseCustom(in.CustomPing)
+		if customErr != nil {
+			plan.Issues = append(plan.Issues, Issue{"custom-ping.json", customErr.Error(), "needs_decision"})
+		}
+	}
+	plan.Conversion = convert(doc, plan.Mapping, env, len(in.Env) > 0, custom, customErr)
 	return plan, nil
 }
 
@@ -383,33 +408,204 @@ func importDNS(raw []byte) ([]DNSTarget, error) {
 
 // Apply creates candidate Workspace id from plan in one transaction: the
 // Workspace, its first configuration revision, DNS history and the import
-// report. Any failure leaves nothing behind.
+// report. Any failure leaves nothing behind. (CLI; see ApplyCandidate for
+// the isolated, disabled candidate of the V2.0-C cut-over flow.)
 func Apply(ctx context.Context, store *storage.Store, id, name, actor string, plan Plan, now time.Time) (string, error) {
-	report, err := json.Marshal(plan)
-	if err != nil {
-		return "", err
-	}
-	inputs, _ := json.Marshal(plan.Inputs)
-	runID := "imp_" + digest([]byte(id + now.String()))[:16]
-	err = store.Write(ctx, func(tx *sql.Tx) error {
+	runID := runIDOf(id, now)
+	err := store.Write(ctx, func(tx *sql.Tx) error {
 		if err := workspace.CreateTx(ctx, tx, id, name, plan.Settings, "v1-import", actor, now); err != nil {
 			return err
 		}
-		for _, t := range plan.DNSTargets {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO dns_targets (workspace_id, id, address, current_generation) VALUES (?, ?, ?, ?)`,
-				id, t.ID, t.Address, t.CurrentGeneration); err != nil {
-				return err
-			}
-			for _, g := range t.Generations {
-				if _, err := tx.ExecContext(ctx, `INSERT INTO dns_generations (workspace_id, target_id, generation, ip, started_at, ended_at, sample_not_before)
-					VALUES (?, ?, ?, ?, ?, ?, ?)`, id, t.ID, g.Generation, g.IP, g.Start, g.End, g.SampleNotBefore); err != nil {
-					return err
-				}
-			}
-		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO import_runs (workspace_id, id, source, inputs, report, created_at) VALUES (?, ?, 'v1', ?, ?, ?)`,
-			id, runID, string(inputs), string(report), timefmt.Format(now))
-		return err
+		return writeImportTx(ctx, tx, id, runID, plan, now)
 	})
 	return runID, err
+}
+
+// ApplyCandidate creates the plan as an isolated candidate Workspace
+// (V2.0-C C7): disabled at generation 1, so nothing runs, publishes or
+// writes target files until an Admin reviews it (configuration diff and
+// pre-flight) and enables it. No V1 file is read beyond the given inputs or
+// modified; the production cut-over itself belongs to V2.0-E.
+func ApplyCandidate(ctx context.Context, svc *workspace.Service, g workspace.Guard, id, name string, plan Plan, now time.Time) (workspace.Workspace, string, error) {
+	runID := runIDOf(id, now)
+	settings := plan.Settings
+	ws, err := svc.CreateDisabled(ctx, g, workspace.CreateRequest{ID: id, Name: name, Settings: &settings, Source: "v1-import",
+		Description: "V1 import candidate", Metadata: map[string]string{"import_run": runID, "source": "v1"},
+		Within: func(ctx context.Context, tx *sql.Tx) error { return writeImportTx(ctx, tx, id, runID, plan, now) }}, now)
+	return ws, runID, err
+}
+
+func runIDOf(id string, now time.Time) string { return "imp_" + digest([]byte(id + now.String()))[:16] }
+
+func writeImportTx(ctx context.Context, tx *sql.Tx, id, runID string, plan Plan, now time.Time) error {
+	report, err := json.Marshal(plan)
+	if err != nil {
+		return err
+	}
+	inputs, _ := json.Marshal(plan.Inputs)
+	// V1 DNS history is history only: generations still open in V1 are
+	// closed at the import time (the V1 resolver no longer answers for
+	// this Workspace), no endpoint authorization window is created from
+	// them, and new V2 generations are numbered after the highest imported
+	// one (dns_generation_unique).
+	nowEp := float64(now.UnixNano()) / 1e9
+	maxGen := 0
+	for _, t := range plan.DNSTargets {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO dns_targets (workspace_id, id, address, current_generation) VALUES (?, ?, ?, ?)`,
+			id, t.ID, t.Address, t.CurrentGeneration); err != nil {
+			return err
+		}
+		for _, g := range t.Generations {
+			end := g.End
+			if end == nil {
+				e := math.Max(g.Start, nowEp)
+				end = &e
+			}
+			if g.Generation > maxGen {
+				maxGen = g.Generation
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO dns_generations (workspace_id, target_id, generation, ip, started_at, ended_at, sample_not_before)
+				VALUES (?, ?, ?, ?, ?, ?, ?)`, id, t.ID, g.Generation, g.IP, g.Start, end, g.SampleNotBefore); err != nil {
+				return err
+			}
+		}
+	}
+	// V1 custom Ping targets are imported disabled: enabling one is a new,
+	// explicit probe authorization (its endpoint window opens then).
+	ts := timefmt.Format(now)
+	for _, t := range plan.Conversion.CustomTargets {
+		cidrs, _ := json.Marshal(t.PrivateCIDRs)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO custom_ping_targets (workspace_id, id, name, grp, kind, address, private_cidrs, enabled, revision, endpoint_revision, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1, 1, ?, ?)`, id, t.ID, t.Name, t.Group, t.Kind, t.Address, string(cidrs), ts, ts); err != nil {
+			return err
+		}
+	}
+	if len(plan.Conversion.CustomTargets) > 0 || maxGen > 0 {
+		rev := 0
+		if len(plan.Conversion.CustomTargets) > 0 {
+			rev = 1
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO custom_ping_meta (workspace_id, revision, last_generation) VALUES (?, ?, ?)`, id, rev, maxGen); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO import_runs (workspace_id, id, source, inputs, report, created_at) VALUES (?, ?, 'v1', ?, ?, ?)`,
+		id, runID, string(inputs), string(report), timefmt.Format(now))
+	return err
+}
+
+// ReasonImportReviewRequired refuses enabling a V1 import candidate whose
+// import draft (the converted Schema 2 aggregate) has not been applied.
+const ReasonImportReviewRequired = "import_review_required"
+
+// Review states of the latest import run (detail "review" of
+// import_review_required).
+const (
+	ReviewDraftMissing = "draft_missing" // no import draft linked (creation failed, CLI import)
+	ReviewNotApplied   = "not_applied"   // the import draft has not been applied
+)
+
+// latestRunSQL selects the id of the Workspace's latest import run.
+const latestRunSQL = `SELECT id FROM import_runs WHERE workspace_id=? ORDER BY created_at DESC, id DESC LIMIT 1`
+
+// LatestPlanTx returns the latest import run of ws and its stored plan
+// (the import report is the plan; V1 credentials were never part of it).
+func LatestPlanTx(ctx context.Context, tx *sql.Tx, ws string) (string, Plan, error) {
+	var id, report string
+	err := tx.QueryRowContext(ctx, `SELECT id, report FROM import_runs WHERE workspace_id=? ORDER BY created_at DESC, id DESC LIMIT 1`, ws).Scan(&id, &report)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", Plan{}, apperr.Reasoned(apperr.CodeNotFound, "import_not_found", "the Workspace has no V1 import", nil)
+	}
+	if err != nil {
+		return "", Plan{}, err
+	}
+	var p Plan
+	if err := json.Unmarshal([]byte(report), &p); err != nil {
+		return "", Plan{}, apperr.Wrap(apperr.CodeIntegrity, "stored import report is invalid", err)
+	}
+	return id, p, nil
+}
+
+// LinkDraftTx records draftID as the import draft of run (replacing an
+// earlier one and its operation): only applying this draft releases the
+// enable gate.
+func LinkDraftTx(ctx context.Context, tx *sql.Tx, ws, run, draftID string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE import_runs SET report=json_remove(json_set(report, '$.review.draft_id', ?), '$.review.operation_id')
+		WHERE workspace_id=? AND id=?`, draftID, ws, run)
+	return err
+}
+
+// BindApplyTx records, in the Apply transaction, that operation op applies
+// the latest import run's draft draftID. Any other draft is not an import
+// review and changes nothing.
+func BindApplyTx(ctx context.Context, tx *sql.Tx, ws, draftID, op string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE import_runs SET report=json_set(report, '$.review.operation_id', ?)
+		WHERE workspace_id=? AND id=(`+latestRunSQL+`) AND json_extract(report, '$.review.draft_id')=?`, op, ws, ws, draftID)
+	return err
+}
+
+// EnableGateTx is the lifecycle in-transaction hook of V1 import
+// candidates (C-R04): enabling is refused until the latest import run's
+// own import draft — the converted Schema 2 aggregate, with its critical
+// rows completed so its pre-flight passed — has been applied (operation
+// Applied). Neither an unrelated Apply nor a conversion without critical
+// rows releases it: otherwise the candidate would run without the imported
+// configuration. A failed or recovered import Apply keeps it closed; the
+// import draft is then recreated from the stored plan.
+func EnableGateTx(ctx context.Context, tx *sql.Tx, ws, to string) error {
+	if to != "active" {
+		return nil
+	}
+	var blocking int
+	var draftID, opID sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT ifnull(json_extract(report, '$.conversion.blocking'), 0), json_extract(report, '$.review.draft_id'),
+		json_extract(report, '$.review.operation_id') FROM import_runs WHERE workspace_id=? ORDER BY created_at DESC, id DESC LIMIT 1`, ws).Scan(&blocking, &draftID, &opID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	refuse := func(review string) error {
+		return apperr.Reasoned(apperr.CodeConflict, ReasonImportReviewRequired,
+			"the V1 import draft has not been applied: review it, pass pre-flight and apply it first", map[string]any{"blocking": blocking, "review": review})
+	}
+	if !draftID.Valid || draftID.String == "" {
+		return refuse(ReviewDraftMissing)
+	}
+	if !opID.Valid {
+		return refuse(ReviewNotApplied)
+	}
+	var state string
+	err = tx.QueryRowContext(ctx, `SELECT state FROM config_operations WHERE workspace_id=? AND id=? AND kind='apply'`, ws, opID.String).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return refuse(ReviewNotApplied)
+	}
+	if err != nil {
+		return err
+	}
+	if state != "applied" {
+		return refuse("operation_" + state)
+	}
+	// The applied revision must still carry the conversion (ReviewGaps):
+	// an import draft emptied of its converted configuration is not a
+	// review, even though its pre-flight would refuse it first.
+	var body string
+	err = tx.QueryRowContext(ctx, `SELECT c.body FROM config_operations o JOIN workspace_config c ON c.workspace_id=o.workspace_id AND c.revision=o.to_revision
+		WHERE o.workspace_id=? AND o.id=?`, ws, opID.String).Scan(&body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return refuse(ReviewNotApplied)
+	}
+	if err != nil {
+		return err
+	}
+	_, plan, err := LatestPlanTx(ctx, tx, ws)
+	if err != nil {
+		return err
+	}
+	if missing, _ := ReviewGaps(plan.Conversion, []byte(body)); len(missing) > 0 {
+		return apperr.Reasoned(apperr.CodeConflict, ReasonImportReviewRequired,
+			"the applied V1 import draft no longer carries the converted configuration", map[string]any{"blocking": blocking, "review": ReviewConversionMissing, "missing": missing})
+	}
+	return nil
 }

@@ -3,8 +3,11 @@ package topology
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"net/netip"
 	"net/url"
 	"sort"
+	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 )
@@ -26,6 +29,8 @@ const (
 	OperUnknown        = "unknown"
 	ReasonNotPublished = "port_operational_values_not_published_by_b3"
 	ReasonB2Interface  = "b2_interface_state"
+	// ReasonPortMetrics: the state comes from the C9 port counters.
+	ReasonPortMetrics = "port_metrics"
 )
 
 // IndexWindow is the current ifIndex mapping of a port.
@@ -59,6 +64,77 @@ type PortOperational struct {
 	Discards  *string `json:"discards"`
 	Source    string  `json:"source"`
 	Reason    string  `json:"reason,omitempty"`
+}
+
+// PortMetricsSource reads the current values of ports of a Workspace at a
+// topology refresh (bounded batch requests, attributed through the B0/B2
+// binding history; never at a GET). V2.0-C C9 / C-R01.
+type PortMetricsSource func(ctx context.Context, ws string, subjects []infra.PortSubject, now time.Time) (map[string]infra.PortMetrics, error)
+
+// portKey is the subject key of a port.
+func portKey(dev, port string) string { return dev + "|" + port }
+
+// applyPortMetrics measures every port with a current ifIndex on a device
+// with an IPv4 management address and attaches the values as Live; a port
+// whose state no other source published takes the counters' state. A
+// failed binding read or query marks the ports unknown (never a stale or
+// zero rate).
+func applyPortMetrics(ctx context.Context, ws string, src PortMetricsSource, meta map[string]nodeMeta, now time.Time) error {
+	var subjects []infra.PortSubject
+	for dev, m := range meta {
+		target := ""
+		for _, a := range m.ManagementAddresses {
+			if ad, err := netip.ParseAddr(a); err == nil && ad.Is4() {
+				target = ad.String()
+				break
+			}
+		}
+		if target == "" {
+			continue
+		}
+		for _, p := range m.Ports {
+			if p.Index == nil {
+				continue
+			}
+			subjects = append(subjects, infra.PortSubject{Key: portKey(dev, p.ID), DeviceID: dev, PortID: p.ID, Address: target, IfIndex: p.Index.IfIndex})
+		}
+	}
+	if len(subjects) == 0 {
+		return nil
+	}
+	measured := make(map[string]bool, len(subjects))
+	for _, sub := range subjects {
+		measured[sub.Key] = true
+	}
+	got, err := src(ctx, ws, subjects, now)
+	failReason := "query_failed"
+	if errors.Is(err, infra.ErrPortBindingRead) {
+		failReason = "binding_read_failed"
+	}
+	for dev, m := range meta {
+		for i := range m.Ports {
+			p := &m.Ports[i]
+			k := portKey(dev, p.ID)
+			var v infra.PortMetrics
+			if !measured[k] {
+				continue
+			}
+			if err != nil {
+				v = infra.UnknownPortMetrics("source", failReason)
+			} else if v0, ok := got[k]; ok {
+				v = v0
+			} else {
+				v = infra.UnknownPortMetrics("source", "not_measured")
+			}
+			lv := v
+			p.Live = &lv
+			if p.Operational.Reason == ReasonNotPublished && v.Status != OperUnknown {
+				p.Operational = PortOperational{Status: v.Status, SampledAt: v.SampledAt, Source: v.Source, Reason: ReasonPortMetrics}
+			}
+		}
+		meta[dev] = m
+	}
+	return err
 }
 
 // HistoryLink is a read-only history query of the subject (server-built

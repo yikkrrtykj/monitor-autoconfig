@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -29,6 +30,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/wsconfig"
 )
 
 // SessionCookie is the session cookie name.
@@ -63,6 +65,8 @@ type Route struct {
 
 // Deps are the services the API uses.
 type Deps struct {
+	// Web is the embedded frontend build (nil: API only).
+	Web        fs.FS
 	Store      *storage.Store
 	Auth       *auth.Service
 	Workspaces *workspace.Service
@@ -98,6 +102,8 @@ type Deps struct {
 	// replay (bounded history reads).
 	Topology    TopologyView
 	TopologyLog TopologyLog
+	// Config is the V2.0-C configuration transaction service.
+	Config *wsconfig.Service
 	// HistoryAfterReadHook is an optional test hook invoked after
 	// History.Read completes and before post-query revalidation runs.
 	HistoryAfterReadHook func()
@@ -264,6 +270,9 @@ func New(deps Deps) *Server {
 		s.mux.HandleFunc(key, func(w http.ResponseWriter, r *http.Request) { s.serve(w, r, route) })
 	}
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if s.serveWeb(w, r) {
+			return
+		}
 		s.httpStats.unmatched404.Add(1)
 		writeError(w, requestID(r), apperr.New(apperr.CodeNotFound, "route not found"))
 	})
@@ -421,8 +430,14 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request, route Route, rc 
 			s.deny(r, rc, route, "action not granted")
 			return apperr.New(apperr.CodeForbidden, "not allowed")
 		}
-		if _, err := s.deps.Workspaces.Get(r.Context(), rc.ws); err != nil {
+		wsRow, err := s.deps.Workspaces.Get(r.Context(), rc.ws)
+		if err != nil {
 			return err
+		}
+		// A deleted (tombstoned) Workspace is visible to Admins only, for
+		// its preserved history; every write is refused in its transaction.
+		if wsRow.Lifecycle == workspace.StateDeleted && !principal.IsAdmin() {
+			return apperr.New(apperr.CodeNotFound, "workspace not found")
 		}
 	case ScopeInstance:
 		if !principal.Can(route.Action, "") {
@@ -492,15 +507,19 @@ func (s *Server) authenticate(r *http.Request) (auth.Principal, bool, error) {
 
 type errorBody struct {
 	Error struct {
-		Code      apperr.Code `json:"code"`
-		Message   string      `json:"message"`
-		RequestID string      `json:"request_id"`
+		Code      apperr.Code    `json:"code"`
+		Reason    string         `json:"reason,omitempty"`
+		Params    map[string]any `json:"params,omitempty"`
+		Detail    any            `json:"detail,omitempty"`
+		Message   string         `json:"message"`
+		RequestID string         `json:"request_id"`
 	} `json:"error"`
 }
 
 func writeError(w http.ResponseWriter, id string, err *apperr.Error) {
 	var body errorBody
 	body.Error.Code, body.Error.Message, body.Error.RequestID = err.Code, err.Message, id
+	body.Error.Reason, body.Error.Params, body.Error.Detail = err.Reason, err.Params, err.Detail
 	if err.Code == apperr.CodeUnauthenticated {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="monitor"`)
 	}
@@ -523,10 +542,16 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func decodeJSON(r *http.Request, w http.ResponseWriter, v any) error {
+	return decodeJSONLimit(r, w, v, maxBodyBytes)
+}
+
+// decodeJSONLimit is decodeJSON with an explicit body bound (configuration
+// drafts are bounded by the aggregate's own limit).
+func decodeJSONLimit(r *http.Request, w http.ResponseWriter, v any, limit int64) error {
 	if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
 		return apperr.New(apperr.CodeBadRequest, "content type must be application/json")
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		return apperr.Wrap(apperr.CodeBadRequest, "invalid JSON body", err)

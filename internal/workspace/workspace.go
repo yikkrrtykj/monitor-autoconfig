@@ -28,6 +28,10 @@ type Workspace struct {
 	Status         string `json:"status"`
 	ConfigRevision int    `json:"config_revision"`
 	CreatedAt      string `json:"created_at"`
+	// Lifecycle is the lifecycle state (C1) and Generation its counter;
+	// both are separate from the config revision.
+	Lifecycle  string `json:"lifecycle"`
+	Generation int64  `json:"lifecycle_generation"`
 }
 
 // Mapping is one configured Remote OB tunnel or Business VLAN interface.
@@ -64,6 +68,10 @@ type Settings struct {
 	StageGroups  [][]int `json:"stage_groups"`
 	RemoteOB     Module  `json:"remote_ob"`
 	BusinessVLAN Module  `json:"business_vlan"`
+	// BigscreenLanguage is the tournament screen's own UI language
+	// (schema 2 bigscreen.language; zh-CN for schema 1), never an
+	// operator's preference (V2.0-C C11).
+	BigscreenLanguage string `json:"bigscreen_language,omitempty"`
 }
 
 // DefaultSettings are used for a new (not imported) Workspace: Remote OB is
@@ -77,7 +85,10 @@ func DefaultSettings() Settings {
 }
 
 // Service is the Workspace repository.
-type Service struct{ store *storage.Store }
+type Service struct {
+	store *storage.Store
+	hooks lifecycleHooks
+}
 
 // New returns a Workspace service.
 func New(store *storage.Store) *Service { return &Service{store: store} }
@@ -131,17 +142,24 @@ func CreateTx(ctx context.Context, tx *sql.Tx, id, name string, settings Setting
 func (s *Service) Get(ctx context.Context, id string) (Workspace, error) {
 	s.store.Note("workspace.read")
 	var w Workspace
-	err := s.store.Reader().QueryRowContext(ctx, `SELECT id, name, mode, status, config_revision, created_at FROM workspaces WHERE id=?`, id).
-		Scan(&w.ID, &w.Name, &w.Mode, &w.Status, &w.ConfigRevision, &w.CreatedAt)
+	err := s.store.Reader().QueryRowContext(ctx, `SELECT w.id, w.name, w.mode, w.status, w.config_revision, w.created_at, l.state, l.generation FROM workspaces w JOIN workspace_lifecycle l ON l.workspace_id=w.id WHERE w.id=?`, id).
+		Scan(&w.ID, &w.Name, &w.Mode, &w.Status, &w.ConfigRevision, &w.CreatedAt, &w.Lifecycle, &w.Generation)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Workspace{}, apperr.New(apperr.CodeNotFound, "workspace not found")
 	}
 	return w, err
 }
 
-// List returns all Workspaces, or only ids when ids is non-nil.
+// List returns all Workspaces except deleted ones, or only ids when ids is
+// non-nil.
 func (s *Service) List(ctx context.Context, ids map[string]bool) ([]Workspace, error) {
-	rows, err := s.store.Reader().QueryContext(ctx, `SELECT id, name, mode, status, config_revision, created_at FROM workspaces ORDER BY id`)
+	return s.ListAll(ctx, ids, false)
+}
+
+// ListAll is List that can include deleted (tombstoned) Workspaces.
+func (s *Service) ListAll(ctx context.Context, ids map[string]bool, deleted bool) ([]Workspace, error) {
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT w.id, w.name, w.mode, w.status, w.config_revision, w.created_at, l.state, l.generation
+		FROM workspaces w JOIN workspace_lifecycle l ON l.workspace_id=w.id WHERE ? OR l.state <> 'deleted' ORDER BY w.id`, deleted)
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +167,7 @@ func (s *Service) List(ctx context.Context, ids map[string]bool) ([]Workspace, e
 	out := []Workspace{}
 	for rows.Next() {
 		var w Workspace
-		if err := rows.Scan(&w.ID, &w.Name, &w.Mode, &w.Status, &w.ConfigRevision, &w.CreatedAt); err != nil {
+		if err := rows.Scan(&w.ID, &w.Name, &w.Mode, &w.Status, &w.ConfigRevision, &w.CreatedAt, &w.Lifecycle, &w.Generation); err != nil {
 			return nil, err
 		}
 		if ids == nil || ids[w.ID] {
@@ -162,44 +180,55 @@ func (s *Service) List(ctx context.Context, ids map[string]bool) ([]Workspace, e
 // Settings returns the active configuration and its revision.
 func (s *Service) Settings(ctx context.Context, id string) (Settings, int, error) {
 	var body string
-	var revision int
-	err := s.store.Reader().QueryRowContext(ctx, `SELECT c.body, c.revision FROM workspace_config c JOIN workspaces w
-		ON w.id=c.workspace_id AND w.config_revision=c.revision WHERE w.id=?`, id).Scan(&body, &revision)
+	var revision, schema int
+	err := s.store.Reader().QueryRowContext(ctx, `SELECT c.body, c.revision, c.schema_version FROM workspace_config c JOIN workspaces w
+		ON w.id=c.workspace_id AND w.config_revision=c.revision WHERE w.id=?`, id).Scan(&body, &revision, &schema)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Settings{}, 0, apperr.New(apperr.CodeNotFound, "workspace not found")
 	}
 	if err != nil {
 		return Settings{}, 0, err
 	}
-	var settings Settings
-	if err := json.Unmarshal([]byte(body), &settings); err != nil {
+	settings, err := DecodeSettings(schema, []byte(body))
+	if err != nil {
 		return Settings{}, 0, apperr.Wrap(apperr.CodeIntegrity, "stored workspace configuration is invalid", err)
 	}
 	return settings, revision, nil
 }
 
-// UpdateSettings stores a new revision only if expectedRevision is current.
-// The candidate, the revision bump and the check happen in one transaction.
-func (s *Service) UpdateSettings(ctx context.Context, id string, expectedRevision int, settings Settings, source, actor string, now time.Time) (int, error) {
-	body, err := json.Marshal(settings)
-	if err != nil {
-		return 0, err
+// projectionV2 is the part of a schema 2 aggregate body (package wsconfig)
+// that the Workspace view and the big-screen projection read.
+type projectionV2 struct {
+	Basics struct {
+		EventName string `json:"event_name"`
+	} `json:"basics"`
+	Bigscreen struct {
+		Layout      string  `json:"layout"`
+		StageGroups [][]int `json:"stage_groups"`
+		Language    string  `json:"language"`
+	} `json:"bigscreen"`
+	RemoteOB     Module `json:"remote_ob"`
+	BusinessVLAN Module `json:"business_vlan"`
+}
+
+// DecodeSettings reads the descriptive settings of a stored configuration
+// body of any supported schema (1: V2.0-A Settings; 2: the V2.0-C
+// aggregate). Every configuration write goes through the V2.0-C
+// transaction (package wsconfig); this package only reads.
+func DecodeSettings(schema int, body []byte) (Settings, error) {
+	switch schema {
+	case 1:
+		var s Settings
+		err := json.Unmarshal(body, &s)
+		s.BigscreenLanguage = "zh-CN"
+		return s, err
+	case 2:
+		var p projectionV2
+		if err := json.Unmarshal(body, &p); err != nil {
+			return Settings{}, err
+		}
+		return Settings{EventName: p.Basics.EventName, StageLayout: p.Bigscreen.Layout, StageGroups: p.Bigscreen.StageGroups,
+			RemoteOB: p.RemoteOB, BusinessVLAN: p.BusinessVLAN, BigscreenLanguage: p.Bigscreen.Language}, nil
 	}
-	next := expectedRevision + 1
-	err = s.store.Write(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE workspaces SET config_revision=? WHERE id=? AND config_revision=?`, next, id, expectedRevision)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n != 1 {
-			return apperr.New(apperr.CodeConflict, "workspace configuration revision changed")
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO workspace_config (workspace_id, revision, schema_version, body, source, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			id, next, ConfigSchemaVersion, string(body), source, actor, ts(now)); err != nil {
-			return err
-		}
-		_, err = storage.BumpState(ctx, tx, id, now)
-		return err
-	})
-	return next, err
+	return Settings{}, errors.New("unsupported configuration schema")
 }

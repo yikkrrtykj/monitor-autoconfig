@@ -262,3 +262,95 @@ func TestRealPrometheusInfra(t *testing.T) {
 	}
 	t.Logf("B2 real Prometheus: requests ws-a=%d ws-b=%d build_ms=%.1f", a.Requests, vb.Snapshot.Requests, a.BuildMillis)
 }
+
+// TestRealPrometheusPortMetrics runs the C-R01 Inspector port reader
+// against the same isolated Prometheus (switch ports of the synthetic
+// fixture): an address reused by another Workspace, an ifIndex re-assigned
+// to another port and a fast reboot without a failed scrape never lend a
+// sample to the current port; without sysUpTime the continuity is
+// "unverified"; the capacity comes from ifHighSpeed.
+func TestRealPrometheusPortMetrics(t *testing.T) {
+	url := os.Getenv("MONITOR_V2_PROMETHEUS_URL")
+	if url == "" {
+		t.Skip("MONITOR_V2_PROMETHEUS_URL not set")
+	}
+	client, err := prom.NewClient(url, ClientLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 11, 20, 11, 0, 0, 0, time.UTC)
+	ev := time.Date(2026, 11, 20, 10, 58, 5, 0, time.UTC)
+	s := testutil.Store(t)
+	testutil.Workspace(t, s, "ws-a")
+	testutil.Workspace(t, s, "ws-b")
+	db := b0{t, s}
+	dev := func(ws, id, addr string, from, to time.Time) {
+		db.device(ws, id, "verified", "active")
+		db.address(ws, id, addr, from, to)
+	}
+	port := func(ws, d, p string, idx int, from, to time.Time) {
+		db.port(ws, d, p, "present")
+		db.index(ws, d, p, idx, "b1", from, to)
+	}
+	dev("ws-a", "s30", "192.0.2.30", epoch0, time.Time{})
+	port("ws-a", "s30", "s30-p3", 3, epoch0, time.Time{})
+	dev("ws-b", "s31b", "192.0.2.31", epoch0, ev)
+	port("ws-b", "s31b", "s31b-p1", 1, epoch0, time.Time{})
+	dev("ws-a", "s31", "192.0.2.31", ev, time.Time{})
+	port("ws-a", "s31", "s31-p1", 1, ev, time.Time{})
+	dev("ws-a", "s32", "192.0.2.32", epoch0, time.Time{})
+	db.port("ws-a", "s32", "s32-x", "present")
+	db.index("ws-a", "s32", "s32-x", 7, "b1", epoch0, ev)
+	db.index("ws-a", "s32", "s32-x", 8, "b1", ev, time.Time{})
+	port("ws-a", "s32", "s32-y", 7, ev, time.Time{})
+	dev("ws-a", "s33", "192.0.2.33", epoch0, time.Time{})
+	port("ws-a", "s33", "s33-p1", 1, epoch0, time.Time{})
+	dev("ws-a", "s34", "192.0.2.34", epoch0, time.Time{})
+	port("ws-a", "s34", "s34-p1", 1, epoch0, time.Time{})
+
+	pr := PortReader{Reader: client, Attributor: StoreAttributor{Store: s}}
+	sub := func(d, p, addr string, idx int) PortSubject {
+		return PortSubject{Key: d + "|" + p, DeviceID: d, PortID: p, Address: addr, IfIndex: idx}
+	}
+	a, err := pr.Read(context.Background(), "ws-a", []PortSubject{
+		sub("s30", "s30-p3", "192.0.2.30", 3), sub("s31", "s31-p1", "192.0.2.31", 1),
+		sub("s32", "s32-y", "192.0.2.32", 7), sub("s32", "s32-x", "192.0.2.32", 8),
+		sub("s33", "s33-p1", "192.0.2.33", 1), sub("s34", "s34-p1", "192.0.2.34", 1),
+	}, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := pr.Read(context.Background(), "ws-b", []PortSubject{sub("s31b", "s31b-p1", "192.0.2.31", 1)}, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range a {
+		t.Logf("ws-a %s in=%s out=%s cap=%s util=%s cont=%s validity=%s reasons=%v", k, fmtRate(v.InBPS), fmtRate(v.OutBPS), fmtRate(v.CapacityBPS), fmtRate(v.InUtilization), v.Continuity, v.Validity, v.Reasons)
+	}
+	t.Logf("ws-b s31b in=%s reasons=%v", fmtRate(b["s31b|s31b-p1"].InBPS), b["s31b|s31b-p1"].Reasons)
+	near := func(v *float64, want float64) bool { return v != nil && math.Abs(*v-want) <= want*0.001 }
+
+	p30 := a["s30|s30-p3"]
+	if !near(p30.InBPS, 200e6) || !near(p30.OutBPS, 20e6) || !near(p30.InErrors, 3) || !near(p30.CapacityBPS, 1e9) ||
+		!near(p30.InUtilization, 0.2) || p30.Continuity != "confirmed" || p30.Validity != "valid" || p30.Status != "up" {
+		t.Fatalf("normal port: %+v", p30)
+	}
+	if v := a["s31|s31-p1"]; !near(v.InBPS, 10e6) {
+		t.Fatalf("address reuse leaked the other Workspace's samples: %s %v", fmtRate(v.InBPS), v.Reasons)
+	}
+	if v := b["s31b|s31b-p1"]; v.InBPS != nil {
+		t.Fatalf("the previous holder reads the new holder's samples: %s", fmtRate(v.InBPS))
+	}
+	if v := a["s32|s32-y"]; !near(v.InBPS, 10e6) {
+		t.Fatalf("re-assigned ifIndex leaked the old port's samples: %s %v", fmtRate(v.InBPS), v.Reasons)
+	}
+	if v := a["s32|s32-x"]; !near(v.InBPS, 300e6) {
+		t.Fatalf("moved port: %s %v", fmtRate(v.InBPS), v.Reasons)
+	}
+	if v := a["s33|s33-p1"]; !near(v.InBPS, 20e6) || v.Continuity != "confirmed" {
+		t.Fatalf("fast reboot: %s %q %v", fmtRate(v.InBPS), v.Continuity, v.Reasons)
+	}
+	if v := a["s34|s34-p1"]; !near(v.InBPS, 50e6) || v.Continuity != "unverified" {
+		t.Fatalf("no boot evidence: %s %q", fmtRate(v.InBPS), v.Continuity)
+	}
+}

@@ -163,3 +163,9 @@ func (s *Service) VerifyAuditChain(ctx context.Context) (int, error) {
 	}
 	return n, rows.Err()
 }
+
+// SystemAudit appends an audit entry for a system-initiated change (for
+// example a configuration recovery revision) inside tx.
+func (s *Service) SystemAudit(ctx context.Context, tx *sql.Tx, ws, action, object, result string, detail map[string]any) (int64, error) {
+	return appendAuditSeq(ctx, tx, s.now(), "system", ws, action, object, result, detail)
+}

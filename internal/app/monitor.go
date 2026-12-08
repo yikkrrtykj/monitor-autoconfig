@@ -14,20 +14,40 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/topology"
 )
 
-// applyMonitorFile re-reads the monitor file and applies it for the active
-// Workspaces it names. A file that does not parse keeps the current plan.
+// applyMonitorFile re-reads the monitor file and applies it, composed with
+// the managed (database) sections, for the active Workspaces. A file that
+// does not parse keeps its last parsed plan; managed sections still apply.
 func (a *App) applyMonitorFile(ctx context.Context) {
-	f, err := os.Open(a.Config.MonitorFile)
-	if err != nil {
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
+	file := a.last.monitorFile
+	if f, err := os.Open(a.Config.MonitorFile); err != nil {
 		a.Logger.Warn("monitor file unreadable; keeping the current plan")
+	} else {
+		parsed, err := ping.ParseFile(f)
+		_ = f.Close()
+		if err != nil {
+			a.Logger.Warn("monitor file rejected; keeping the current plan", "error", err.Error())
+		} else {
+			file = parsed
+			if file == nil {
+				file = []ping.Config{}
+			}
+		}
+	}
+	a.last.monitorFile = file
+	managed, ok := a.managedConfigs(ctx, "ping", "players", "topology")
+	if !ok {
 		return
 	}
-	cfgs, err := ping.ParseFile(f)
-	_ = f.Close()
-	if err != nil {
-		a.Logger.Warn("monitor file rejected; keeping the current plan", "error", err.Error())
-		return
-	}
+	cfgs, revs, errs := a.composeMonitor(file, managed)
+	now := time.Now()
+	configured := map[string]map[string]bool{"ping": {}, "players": {}, "topology": {}}
+	defer func() {
+		for m, c := range configured {
+			a.track(m, revs, c, errs, now)
+		}
+	}()
 	active := collect.StoreChecker(a.Store.Reader())
 	var keep []ping.Config
 	pcfgs := map[string]players.Config{}
@@ -37,27 +57,62 @@ func (a *App) applyMonitorFile(ctx context.Context) {
 			pc, err := players.Parse(c.Players)
 			if err != nil {
 				a.Logger.Warn("monitor file rejected; keeping the current plan", "error", err.Error())
+				for ws := range revs {
+					errs[ws] = "monitor_plan_rejected"
+				}
 				return
 			}
 			tc, err := topology.Parse(c.Topology)
 			if err != nil {
 				a.Logger.Warn("monitor file rejected; keeping the current plan", "error", err.Error())
+				for ws := range revs {
+					errs[ws] = "monitor_plan_rejected"
+				}
 				return
 			}
 			keep = append(keep, c)
 			pcfgs[c.WorkspaceID] = pc
 			tcfgs[c.WorkspaceID] = tc
+			configured["ping"][c.WorkspaceID] = true
+			configured["players"][c.WorkspaceID] = pc.Enabled
+			configured["topology"][c.WorkspaceID] = tc.Enabled
+		}
+	}
+	// Authorization windows of the configured targets are persisted before
+	// any target becomes effective (V2.0-C C5, fail-closed): when they
+	// cannot be written, no new or changed target starts; each still
+	// active Workspace keeps the targets it ran with (whose windows are
+	// unchanged) and a Workspace that left active is still removed.
+	// Retried on every reload.
+	if err := a.syncTargetWindows(ctx, keep, time.Now()); err != nil {
+		a.Logger.Warn("ping target windows not persisted; new targets withheld", "error", err.Error())
+		for ws := range revs {
+			errs[ws] = "window_sync_failed"
+		}
+		safe := keep[:0:0]
+		for _, c := range keep {
+			if prev, ok := a.last.monitor[c.WorkspaceID]; ok {
+				safe = append(safe, prev)
+			} else {
+				delete(pcfgs, c.WorkspaceID)
+				delete(tcfgs, c.WorkspaceID)
+			}
+		}
+		keep = safe
+		for _, c := range keep {
+			pc, _ := players.Parse(c.Players)
+			tc, _ := topology.Parse(c.Topology)
+			pcfgs[c.WorkspaceID], tcfgs[c.WorkspaceID] = pc, tc
 		}
 	}
 	// Players first: the next Ping refresh probes the new player targets.
 	a.Players.Apply(pcfgs)
 	a.Ping.Apply(keep)
-	// Authorization windows of the configured targets (history reads only
-	// inside them); retried on every reload.
-	if err := ping.SyncTargetWindows(ctx, a.Store, keep, time.Now()); err != nil {
-		a.Logger.Warn("ping target windows not persisted", "error", err.Error())
-	}
 	a.Topology.Apply(tcfgs)
+	a.last.monitor = map[string]ping.Config{}
+	for _, c := range keep {
+		a.last.monitor[c.WorkspaceID] = c
+	}
 	ids := make([]string, 0, len(keep))
 	activeSet := make(map[string]bool, len(keep))
 	for _, c := range keep {
@@ -170,7 +225,11 @@ func (a *App) newMonitor() error {
 			}
 			full, _, ok := a.Infra.GetPair(ws)
 			return full.Snapshot, ok && full.Snapshot != nil
-		}}
+		},
+		// C9 / C-R01: port counters read at the refresh and attributed
+		// through the B0/B2 binding history (the Inspector GET only
+		// serialises the published values).
+		PortMetrics: infra.PortReader{Reader: client, Attributor: infra.StoreAttributor{Store: a.Store}}.Read}
 	a.healthWake = make(chan struct{}, 1)
 	a.Live = live.NewComposer(a.liveSources(), nil)
 	return nil

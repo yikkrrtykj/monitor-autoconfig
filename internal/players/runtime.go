@@ -164,10 +164,17 @@ func targetAddrs(ts []ping.Target) []string {
 // (closing those of removed or disabled ones), otherwise only ws, to
 // addrs. The window follows the target offered to the Ping runtime,
 // independent of the physical seat binding and of any sample. A failure
-// leaves winDirty set and the next refresh retries. Caller holds r.commit.
-func (r *Runtime) syncWindowsLocked(ws string, addrs []string) {
+// leaves winDirty set (System Health: player_window_sync_pending) and the
+// next refresh retries; the caller must not offer a target whose window
+// was not written. Caller holds r.commit.
+//
+// Recovery is by re-derivation: the retry state lives in memory, and a
+// restarted process re-synchronises every Workspace's windows from the
+// targets it offers (none until validated) at its first Apply, closing
+// any window a previous process left open.
+func (r *Runtime) syncWindowsLocked(ws string, addrs []string) error {
 	if r.Store == nil {
-		return
+		return nil
 	}
 	want := map[string][]string{}
 	var scope map[string]bool
@@ -193,6 +200,7 @@ func (r *Runtime) syncWindowsLocked(ws string, addrs []string) {
 	if err != nil && r.Logger != nil {
 		r.Logger.Warn("player probe window sync failed", "error", err.Error())
 	}
+	return err
 }
 
 // WindowSyncPending reports whether the last probe window synchronisation
@@ -313,11 +321,13 @@ func (r *Runtime) Apply(cfgs map[string]Config) {
 			st = &wsState{pubStatus: PublicationStatus{State: ping.PublishDisabled}}
 			r.ws[ws] = st
 		}
-		// Configuration changed: invalidate the previous view and reset
-		// targets to static; the file is republished under the new
-		// generation (pubGen differs) even when the target set is equal.
+		// Configuration changed: invalidate the previous view and offer
+		// no target until the next refresh has validated the new set
+		// (C-R02: static targets pass the same occupancy check and window
+		// write as discovered ones); the file is republished under the
+		// new generation (pubGen differs) even when the set is equal.
 		st.cfg, st.gen, st.cur, st.built, st.pingGen = c, r.gen, nil, 0, 0
-		st.targets = Targets(c)
+		st.targets = nil
 		st.pubDigest = ""
 	}
 	r.mu.Unlock()
@@ -648,11 +658,19 @@ func (r *Runtime) commitTargets(ctx context.Context, ws string, gen int64, targe
 
 	r.mu.Lock()
 	changed = !targetsEqual(st.targets, targets)
+	old := append([]ping.Target(nil), st.targets...)
 	r.mu.Unlock()
+	var werr error
 	if changed {
 		// Windows first: a target is never offered without its window
 		// (a removed one may be pending for one refresh, never read).
-		r.syncWindowsLocked(ws, targetAddrs(targets))
+		if werr = r.syncWindowsLocked(ws, targetAddrs(targets)); werr != nil {
+			// C-R02: no new target enters the offer or the file; only the
+			// previous targets that are still validated (their windows
+			// were written when they were offered) stay.
+			targets = keepAuthorized(old, targets)
+			changed = !targetsEqual(old, targets)
+		}
 	}
 	r.mu.Lock()
 	if changed {
@@ -663,7 +681,34 @@ func (r *Runtime) commitTargets(ctx context.Context, ws string, gen int64, targe
 	if need {
 		r.writeFileLocked(ws, gen, targets, now)
 	}
+	if werr != nil {
+		r.mu.Lock()
+		if st = r.ws[ws]; st != nil && st.gen == gen {
+			st.pubStatus.LastError = "window_sync_failed: " + werr.Error()
+		}
+		r.mu.Unlock()
+	}
 	return changed, true
+}
+
+// keepAuthorized is the part of the previous offer that the new validated
+// set still contains (same key, address and seat).
+func keepAuthorized(old, next []ping.Target) []ping.Target {
+	type id struct {
+		key, addr  string
+		team, seat int
+	}
+	in := make(map[id]bool, len(next))
+	for _, t := range next {
+		in[id{t.Key, t.Address, t.Team, t.Seat}] = true
+	}
+	var out []ping.Target
+	for _, t := range old {
+		if in[id{t.Key, t.Address, t.Team, t.Seat}] {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // writeFileLocked publishes (or, for an empty set, revokes) the file and

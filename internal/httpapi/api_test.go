@@ -3,6 +3,8 @@ package httpapi_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,12 +20,15 @@ import (
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/app"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/auth"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/httpapi"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/testutil"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/v1import"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/wsconfig"
 )
 
 var ctx = context.Background()
@@ -228,6 +233,16 @@ type env struct {
 	inv    *inventory.Repository
 	hub    *snapshot.Hub
 	store  *storage.Store
+	exec   *wsconfig.Executor
+}
+
+// testSealer derives per-Workspace secret keys from a fixed test secret.
+type testSealer struct{}
+
+func (testSealer) KeyID() string { return "k-test" }
+func (testSealer) Key(_, ws string) ([]byte, error) {
+	sum := sha256.Sum256([]byte("httpapi-test|" + ws))
+	return sum[:], nil
 }
 
 type client struct {
@@ -257,11 +272,20 @@ func setup(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	testutil.Workspace(t, store, "other")
-	api := httpapi.New(httpapi.Deps{Store: store, Auth: authService, Workspaces: ws, Inventory: a.Inventory,
+	exec := &wsconfig.Executor{Store: store, Audit: authService.SystemAudit, Drivers: map[string]wsconfig.Driver{}}
+	cfgSvc := &wsconfig.Service{Store: store, Sealer: testSealer{}, Env: collect.Env{Getenv: func(string) string { return "" },
+		ReadFile: func(string) ([]byte, error) { return nil, os.ErrNotExist }, Stat: func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }}}
+	ws.OnLifecycleTx(func(ctx context.Context, tx *sql.Tx, id, _, to string, _ int64, _ time.Time) error {
+		return v1import.EnableGateTx(ctx, tx, id, to)
+	})
+	ws.OnLifecycleTx(func(ctx context.Context, tx *sql.Tx, id, _, _ string, _ int64, now time.Time) error {
+		return wsconfig.CancelInFlightTx(ctx, tx, id, now)
+	})
+	api := httpapi.New(httpapi.Deps{Store: store, Auth: authService, Workspaces: ws, Inventory: a.Inventory, Config: cfgSvc,
 		Snapshots: a.Snapshots, Logger: logger, Ready: func(context.Context) map[string]string { return map[string]string{"storage": "ok"} }})
 	srv := httptest.NewServer(api.Handler())
 	t.Cleanup(srv.Close)
-	e := &env{t: t, spec: loadSpec(t), server: srv, auth: authService, routes: api.Routes(), inv: a.Inventory, hub: a.Snapshots, store: store}
+	e := &env{t: t, spec: loadSpec(t), server: srv, auth: authService, routes: api.Routes(), inv: a.Inventory, hub: a.Snapshots, store: store, exec: exec}
 	for _, u := range []struct {
 		name string
 		role auth.Role
