@@ -6658,6 +6658,101 @@
           }
         ]
       }
+    },
+    "/api/v2/workspaces/{ws}/external-links": {
+      "get": {
+        "operationId": "getWorkspaceExternalLinks",
+        "description": "V2.0-E E5 read-only external links (Grafana, UniFi controller) from the applied configuration: http(s) URL only, never credentials; null when not enabled.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "grafana",
+                        "unifi"
+                      ],
+                      "properties": {
+                        "grafana": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "unifi": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-monitor-action": "metrics.read",
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500
+            }
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -10631,6 +10726,31 @@
               },
               "unpoller": {
                 "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "username": {
+                    "type": "string"
+                  },
+                  "token": {
+                    "$ref": "#/components/schemas/ConfigSecret"
+                  },
+                  "password": {
+                    "$ref": "#/components/schemas/ConfigSecret"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "enabled"
+                ]
+              },
+              "grafana": {
+                "type": "object",
+                "description": "V2.0-E E5 read-only external link: only enabled and url are used; username/token/password fail pre-flight (integration_grafana_credentials).",
                 "properties": {
                   "enabled": {
                     "type": "boolean"

@@ -84,10 +84,15 @@ type Integration struct {
 	Password json.RawMessage `json:"password,omitempty"`
 }
 
-// Integrations groups the optional platforms.
+// Integrations groups the optional platforms. Grafana (V2.0-E E5) is a
+// read-only external link for engineers: only Enabled and URL are used and
+// credentials are refused; V2 never writes to Grafana.
 type Integrations struct {
 	LibreNMS Integration `json:"librenms"`
 	Unpoller Integration `json:"unpoller"`
+	// Grafana is optional so that aggregates without it keep their
+	// canonical form (and digest).
+	Grafana *Integration `json:"grafana,omitempty"`
 }
 
 // Notification is the Workspace's Feishu channel and alert rules (V2.0-E

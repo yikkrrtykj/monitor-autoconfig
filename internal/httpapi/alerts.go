@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"net/http"
+	"net/url"
 	"strconv"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/apperr"
@@ -20,6 +21,7 @@ func alertRoutes(s *Server) []Route {
 	return []Route{
 		{Method: "GET", Path: "/api/v2/workspaces/{ws}/alerts", Scope: ScopeWorkspace, Action: auth.ActionMetricsRead, Handler: s.alertEvents},
 		{Method: "GET", Path: "/api/v2/workspaces/{ws}/notifications/deliveries", Scope: ScopeWorkspace, Action: auth.ActionMetricsRead, Handler: s.notifyDeliveries},
+		{Method: "GET", Path: "/api/v2/workspaces/{ws}/external-links", Scope: ScopeWorkspace, Action: auth.ActionMetricsRead, Handler: s.workspaceLinks},
 		{Method: "GET", Path: "/api/v2/workspaces/{ws}/v1-incidents", Scope: ScopeWorkspace, Action: auth.ActionMetricsRead, Handler: s.v1Incidents},
 		{Method: "POST", Path: "/api/v2/workspaces/{ws}/notifications/test", Scope: ScopeWorkspace, Action: auth.ActionConfigWrite, Handler: s.notifyTest},
 	}
@@ -98,4 +100,32 @@ func (s *Server) v1Incidents(w http.ResponseWriter, r *http.Request, rc *request
 	}
 	writeJSON(w, http.StatusOK, envelope{Data: map[string]any{"incidents": list}})
 	return nil
+}
+
+// workspaceLinks returns the read-only external links of the applied
+// configuration (E5): an enabled integration's http(s) URL without user
+// info, or null. Credentials are never part of the response.
+func (s *Server) workspaceLinks(w http.ResponseWriter, r *http.Request, rc *requestContext) error {
+	out := map[string]*string{"grafana": nil, "unifi": nil}
+	if s.deps.Config != nil {
+		if agg, _, err := s.deps.Config.Active(r.Context(), rc.ws); err == nil {
+			if g := agg.Integrations.Grafana; g != nil && g.Enabled {
+				out["grafana"] = safeLink(g.URL)
+			}
+			if u := agg.Integrations.Unpoller; u.Enabled {
+				out["unifi"] = safeLink(u.URL)
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, envelope{Data: out})
+	return nil
+}
+
+func safeLink(raw string) *string {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || len(raw) > 2048 {
+		return nil
+	}
+	s := u.String()
+	return &s
 }
