@@ -252,7 +252,10 @@ type client struct {
 	bearer string
 }
 
-func setup(t *testing.T) *env {
+func setup(t *testing.T) *env { t.Helper(); return setupWith(t, nil) }
+
+// setupWith is setup with a hook that adjusts the API dependencies.
+func setupWith(t *testing.T, adjust func(*httpapi.Deps)) *env {
 	t.Helper()
 	store := testutil.Store(t)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -281,8 +284,12 @@ func setup(t *testing.T) *env {
 	ws.OnLifecycleTx(func(ctx context.Context, tx *sql.Tx, id, _, _ string, _ int64, now time.Time) error {
 		return wsconfig.CancelInFlightTx(ctx, tx, id, now)
 	})
-	api := httpapi.New(httpapi.Deps{Store: store, Auth: authService, Workspaces: ws, Inventory: a.Inventory, Config: cfgSvc,
-		Snapshots: a.Snapshots, Logger: logger, Ready: func(context.Context) map[string]string { return map[string]string{"storage": "ok"} }})
+	deps := httpapi.Deps{Store: store, Auth: authService, Workspaces: ws, Inventory: a.Inventory, Config: cfgSvc,
+		Snapshots: a.Snapshots, Logger: logger, Ready: func(context.Context) map[string]string { return map[string]string{"storage": "ok"} }}
+	if adjust != nil {
+		adjust(&deps)
+	}
+	api := httpapi.New(deps)
 	srv := httptest.NewServer(api.Handler())
 	t.Cleanup(srv.Close)
 	e := &env{t: t, spec: loadSpec(t), server: srv, auth: authService, routes: api.Routes(), inv: a.Inventory, hub: a.Snapshots, store: store, exec: exec}

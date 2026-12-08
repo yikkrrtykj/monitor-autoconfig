@@ -130,6 +130,21 @@ func (a *App) liveSources() map[string]live.Source {
 			})
 		}
 	}
+	if a.Infra != nil {
+		src[live.DomainEventWAN] = func(ws string) (live.State, bool) {
+			full, _, ok := a.Infra.GetPair(ws)
+			if !ok || full.Snapshot == nil {
+				return live.State{}, false
+			}
+			return a.eventWANCache.get(ws, full.Snapshot.Sequence, full.Snapshot.ConfigGeneration, func() (live.State, bool) {
+				body, ver, gen, built, until, ok := a.Infra.KioskWANBody(ws)
+				if !ok {
+					return live.State{}, false
+				}
+				return live.State{Version: ver, ConfigGeneration: gen, ComputedAt: timefmt.Format(built), ValidUntil: until, Full: body, Redacted: body}, true
+			})
+		}
+	}
 	if a.Ping != nil {
 		src[live.DomainPing] = func(ws string) (live.State, bool) {
 			v, ok := a.Ping.Get(ws)

@@ -6,6 +6,8 @@
 package players
 
 import (
+	"encoding/json"
+	"fmt"
 	"math"
 	"sort"
 	"strconv"
@@ -32,10 +34,16 @@ func seq(from, to int) []int {
 	return out
 }
 
-// layouts mirrors pages.js (golden: fixtures/v2/b3-players/layout-golden.json).
+// layouts mirrors pages.js (golden: fixtures/v2/b3-players/layout-golden.json)
+// with two Owner decisions (2026-12, V2.0-D, Issue #180):
+//   - tournament-6 is the 3-player squad event (Delta Force / Arena
+//     Breakout): 6 teams × 3, V1 had 4;
+//   - every layout's team order can be set: the stage and the order of the
+//     teams on it are only known on site and differ per event (V1 allowed
+//     it only on the three 64-player layouts).
 var layouts = []Layout{
-	{ID: "match-5v5", Kind: "match", TeamSize: 5, Teams: []int{1, 2}, Groups: [][]int{{1, 2}}},
-	{ID: "tournament-6", Kind: "tournament", TeamSize: 4, Teams: seq(1, 6), Groups: [][]int{{1, 2, 3}, {4, 5, 6}}},
+	{ID: "match-5v5", Kind: "match", TeamSize: 5, Teams: []int{1, 2}, Groups: [][]int{{1, 2}}, Configurable: true},
+	{ID: "tournament-6", Kind: "tournament", TeamSize: 3, Teams: seq(1, 6), Groups: [][]int{{1, 2, 3}, {4, 5, 6}}, Configurable: true},
 	{ID: "tournament-64-2layer", Kind: "tournament", TeamSize: 4, Teams: seq(1, 16), Groups: [][]int{seq(9, 16), seq(1, 8)}, Configurable: true},
 	{ID: "tournament-64-233", Kind: "tournament", TeamSize: 4, Teams: seq(1, 16), Groups: [][]int{seq(11, 16), seq(5, 10), seq(1, 4)}, Configurable: true},
 	{ID: "tournament-64-332", Kind: "tournament", TeamSize: 4, Teams: seq(1, 16), Groups: [][]int{seq(13, 16), seq(7, 12), seq(1, 6)}, Configurable: true},
@@ -86,6 +94,8 @@ func jsNumber(v any) (float64, bool) {
 		return x, true
 	case int:
 		return float64(x), true
+	case json.Number: // decoded with UseNumber (V1 import keeps integers exact)
+		return jsNumber(string(x))
 	case string:
 		s := strings.TrimSpace(x)
 		if s == "" {
@@ -98,9 +108,9 @@ func jsNumber(v any) (float64, bool) {
 }
 
 // TeamOrder is V1's teamOrderForPage: a candidate order is used only on a
-// configurable layout and only when it is a permutation of the layout's
-// teams (same length, integers, same set); otherwise the default physical
-// order is kept.
+// configurable layout (all of them in V2) and only when it is a
+// permutation of the layout's teams (same length, integers, same set);
+// otherwise the default physical order is kept.
 func (l Layout) TeamOrder(candidate []any) []int {
 	fallback := l.defaultOrder()
 	if !l.Configurable || candidate == nil || len(candidate) != len(fallback) {
@@ -123,6 +133,30 @@ func (l Layout) TeamOrder(candidate []any) []int {
 		}
 	}
 	return norm
+}
+
+// CheckRows reports whether rows are this layout's stage rows with the
+// teams in another order: same row sizes, every team exactly once.
+func (l Layout) CheckRows(rows [][]int) error {
+	if len(rows) != len(l.Groups) {
+		return fmt.Errorf("%s has %d stage rows, got %d", l.ID, len(l.Groups), len(rows))
+	}
+	want := map[int]bool{}
+	for _, t := range l.Teams {
+		want[t] = true
+	}
+	for i, r := range rows {
+		if len(r) != len(l.Groups[i]) {
+			return fmt.Errorf("%s row %d has %d teams, got %d", l.ID, i+1, len(l.Groups[i]), len(r))
+		}
+		for _, t := range r {
+			if !want[t] {
+				return fmt.Errorf("team %d is not a team of %s or appears twice", t, l.ID)
+			}
+			delete(want, t)
+		}
+	}
+	return nil
 }
 
 // Rows is V1's groupsForPage: the order sliced by the template's row sizes

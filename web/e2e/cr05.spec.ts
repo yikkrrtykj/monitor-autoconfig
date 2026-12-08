@@ -4,7 +4,9 @@ import { PASSWORD } from "./server";
 // C-R05: configuration UI functional closure on the real binary.
 
 async function signIn(page: Page, user: string) {
-  await page.goto("/");
+  // V2.0-D: monitoring views are the landing page; configuration lives in
+  // the Admin view.
+  await page.goto("/#/admin");
   await page.locator('input[name="username"]').fill(user);
   await page.locator('input[name="password"]').fill(PASSWORD);
   await page.getByTestId("login-submit").click();
@@ -179,7 +181,16 @@ test("big-screen language through a real Apply, Kiosk read and refresh", async (
   const kctx = await browser.newContext({ locale: "zh-CN" });
   const kiosk = await kctx.newPage();
   await kiosk.goto(`/#kiosk=${token}`);
-  await expect(kiosk.getByTestId("kiosk-language")).toHaveText("English");
+  // The applied revision is already published (measured 3-27 ms after the
+  // Apply); the bound covers the Kiosk's first load of the event screen.
+  await expect(kiosk.getByTestId("kiosk-language")).toHaveText("English", { timeout: 15_000 });
+  // D-R04: the Kiosk is a restricted projection: seats are shown (real
+  // statuses) but carry no address and link nowhere.
+  await expect(kiosk.getByTestId("tournament-screen")).toHaveAttribute("data-kiosk", "true");
+  await expect(kiosk.locator("li[data-testid^=seat-]").first()).toBeVisible();
+  await expect(kiosk.locator("[data-testid$=-ip]")).toHaveCount(0);
+  await expect(kiosk.locator("[data-testid^=seat-][data-testid$=-link]")).toHaveCount(0);
+  await expect(kiosk.locator("body")).not.toContainText(/\b10\.99\.\d+\.\d+\b/);
   const shown = await (await kiosk.request.get("/api/v2/workspaces/demo/projections/bigscreen")).json();
   expect(shown.data.language).toBe("en-US");
   await kiosk.reload();
@@ -187,6 +198,7 @@ test("big-screen language through a real Apply, Kiosk read and refresh", async (
   // The operator's own language is unaffected; restore the screen language.
   await expect(page.getByTestId("nav-config")).toHaveText(/配置管理/);
   await setLanguage("zh-CN");
+  await expect(kiosk.getByTestId("kiosk-language")).toHaveText("中文", { timeout: 15_000 });
   await kiosk.reload();
   await expect(kiosk.getByTestId("kiosk-language")).toHaveText("中文");
   await kctx.close();

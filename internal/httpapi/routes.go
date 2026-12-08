@@ -37,6 +37,7 @@ func (s *Server) routeTable() []Route {
 	out = append(out, b3Routes(s)...)
 	out = append(out, lifecycleRoutes(s)...)
 	out = append(out, configRoutes(s)...)
+	out = append(out, diagnosticsRoutes(s)...)
 	return append(out, importRoutes(s)...)
 }
 

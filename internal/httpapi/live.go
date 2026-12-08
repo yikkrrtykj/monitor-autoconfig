@@ -155,7 +155,7 @@ func (s *Server) SSEStats() SSEStats {
 var domainAction = map[string]auth.Action{
 	live.DomainInventory: auth.ActionSnapshotRead, live.DomainInfra: auth.ActionSnapshotRead, live.DomainPing: auth.ActionSnapshotRead,
 	live.DomainPlayers: auth.ActionSnapshotRead, live.DomainTopology: auth.ActionSnapshotRead, live.DomainHealth: auth.ActionSnapshotRead,
-	live.DomainTournament: auth.ActionProjectionRead,
+	live.DomainTournament: auth.ActionProjectionRead, live.DomainEventWAN: auth.ActionProjectionRead,
 }
 
 func liveRoutes(s *Server) []Route {

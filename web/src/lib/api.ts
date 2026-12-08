@@ -6,6 +6,7 @@ export class ApiError extends Error {
     readonly code: string,
     readonly reason: string | undefined,
     readonly detail: unknown,
+    readonly params?: Record<string, unknown>,
   ) {
     super(code);
   }
@@ -49,10 +50,13 @@ export async function api<T>(method: string, path: string, body?: unknown, signa
     throw new ApiError(0, "network", undefined, null);
   }
   if (res.status === 204) return undefined as T;
-  const json = (await res.json().catch(() => null)) as { data?: T; error?: { code?: string; reason?: string; detail?: unknown } } | null;
+  const json = (await res.json().catch(() => null)) as {
+    data?: T;
+    error?: { code?: string; reason?: string; detail?: unknown; params?: Record<string, unknown> };
+  } | null;
   if (!res.ok) {
     const e = json?.error;
-    throw new ApiError(res.status, e?.code ?? "internal", e?.reason, e?.detail ?? null);
+    throw new ApiError(res.status, e?.code ?? "internal", e?.reason, e?.detail ?? null, e?.params);
   }
   return json?.data as T;
 }

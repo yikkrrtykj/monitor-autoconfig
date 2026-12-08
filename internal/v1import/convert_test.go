@@ -349,3 +349,35 @@ func TestCR04EnvParser(t *testing.T) {
 		}
 	}
 }
+
+// D-R03: V1 team_orders[default_layout] is the big screen's order on the
+// stage; the import writes it to both the event screen (stage_groups) and
+// the seat runtime (players.team_order), so the import draft passes the
+// stage-consistency pre-flight.
+func TestImportTeamOrderReachesTheEventStage(t *testing.T) {
+	plan, err := BuildPlan(fullInputs(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, _ := players.LayoutByID("tournament-64-233")
+	want := l.Rows([]any{2.0, 1.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0})
+	if plan.Settings.StageLayout != "tournament-64-233" || !equalRows(plan.Settings.StageGroups, want) {
+		t.Fatalf("stage groups %v, want %v", plan.Settings.StageGroups, want)
+	}
+	// An order that is not a permutation keeps the physical default.
+	bad, err := BuildPlan(withEvent(t, func(s string) string {
+		return strings.Replace(s, "      - 2\n      - 1\n", "      - 2\n      - 2\n", 1)
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !equalRows(bad.Settings.StageGroups, StageLayouts["tournament-64-233"]) {
+		t.Fatalf("invalid order changed the stage: %v", bad.Settings.StageGroups)
+	}
+}
+
+func equalRows(a, b [][]int) bool {
+	x, _ := json.Marshal(a)
+	y, _ := json.Marshal(b)
+	return string(x) == string(y)
+}

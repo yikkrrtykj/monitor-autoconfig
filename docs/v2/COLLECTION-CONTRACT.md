@@ -171,7 +171,7 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 | --- | --- | --- | --- |
 | `monitor_enabled` | false | — | B3 运行时总开关；生产保持关闭或受既有显式门禁控制 |
 | `monitor_file` | — | 绝对路径 | 每个 Workspace 的 Ping / 选手 / 拓扑配置 |
-| `monitor_refresh_interval` | 2 s | 1–30 s | Ping 刷新节拍（V1 infra 间隔） |
+| `monitor_refresh_interval` | 1 s | 1–30 s | Ping 与 Players 计算节拍（V2.0-D F02；V2.0-C 及以前为 2 s） |
 | `monitor_custom_target_dir` | 空（从不写） | 绝对路径；不得与 V1 目标目录重叠 | V2 自定义 Ping file_sd 目录；还需该 Workspace `custom.publish=true` |
 | `monitor_player_target_dir` | 空（从不写） | 绝对路径；不得与自定义 Ping、`infra_ap_target_dir` 或 V1 目标目录重叠 | 选手 Ping file_sd 目录（B3-R04）；只写 `player-ping` 目标（静态、有线 ARP+FDB、无线 ARP），从不写 AP 目标；无线选手不做 AP 定位，B2 无线 / AP 目标发布门禁不变 |
 | `sse_max_connections` | 256 | 1–10000 | 进程级 SSE 连接上限（超出 429） |
@@ -181,6 +181,22 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 | `sse_heartbeat` | 15 s | 1 s–1 m | 心跳注释 |
 | `sse_revalidate_interval` | 5 s | 1 s–1 m | 重新校验会话与权限；登出或权限变化发送 `revoked` 并断开 |
 
+**实时节拍（V2.0-D F02 / F03 / D-R06）**：
+
+| 环节 | 默认 | 来源与 V1 隔离说明 |
+| --- | --- | --- |
+| ISP Ping 探测 | 1 s | Prometheus `ISP_PING_SCRAPE_INTERVAL` |
+| Infra / Custom Ping 探测 | 2 s | `INFRA_PING_SCRAPE_INTERVAL`、`custom-ping` job |
+| V2 Player Ping 探测 | 2 s | V2 新部署通过 [deploy/v2/prometheus/v2-scrape.env.example](../../deploy/v2/prometheus/v2-scrape.env.example) 显式启用 `PLAYER_PING_SCRAPE_INTERVAL=2s`；**V1 栈（`librenms+grafana/`）继续默认保持 `5s`**；显式 `5s` 配置继续兼容，切换衔接移交 V2.0-E |
+| AP Ping 探测 | 5 s | `infra-ap-ping` job（AP 自动发布仍关闭） |
+| Ping 计算 / Players 计算 | 1 s | `monitor_refresh_interval` |
+| 统一快照合成 | 500 ms | 只比较已发布版本 |
+| 拓扑结构 | 15 s | Workspace `topology.refresh_seconds` |
+| 拓扑节点健康 | 跟随每个 Ping 版本 | 仅叠加：结构、`seq`、`computed_at` 与变更日志不变，`version` 与 `ping_version` 递增；期间若结构已刷新或配置变化，基于旧结构的叠加被丢弃 |
+
+- 覆盖率按有效探测实际覆盖的时间计算：`MaxProbeGap` 为当前配置或默认节拍的 `1.5x`（默认 `player-ping` 2 s 与 `Infra 2 s` 均为 3 s，`ISP 1 s` 为 1.5 s，`AP 5 s` 或显式配置 `5 s` 为 7.5 s）。V1 5 s 与 V2 2 s 混合窗口仅当相邻连续多条（≥ 3 个间隔）稳定落在 5 s 节拍区间内时按 5 s 计算该局域段；稳定 2 s 下出现单个 4 s/6 s 或更长缺样时仅按 2 s 计数，剩余空洞、失败抓取（`up != 1`）及超过 `MaxProbeGap` 的间距均不得计入有效覆盖，也不跨空洞累计 `ConsecutiveFailures`。
+- 加速不延长任何有效期：Ping 结果有效期仍为 `max(10 s, 3 x 间隔)`，过期即 stale / expired，不靠更长的 TTL 掩盖。
+
 `monitor_file` 每个 Workspace 的段：
 - `targets`：最多 1000 个（job、地址、名称）；`stage_terms`（≤ 16）；`loss_pct` / `rtt_ms` 阈值（未配置为 Unknown）与 `intervals` 同 B2。
 - `custom`：`enabled`、`publish`（默认 false）、`allowed_cidrs` / `reserved_cidrs`（各 ≤ 64）、`nameservers`（≤ 4）。
@@ -188,10 +204,10 @@ Supported 必须按型号/固件/配置绑定可核查证据；Unsupported 需�
 - `topology`：`enabled`、`refresh_seconds`（5–300，默认 15）。
 
 **发布与读取**：
-- 每个域（inventory、infra、ping、players、tournament、topology、system_health）发布不可变视图，带 `version`、`config_generation`、`computed_at` 与发布时固定的 `valid_until`；GET 不做任何 Prometheus / DNS / SQLite 业务读取，也不续期。
+- 每个域（inventory、infra、ping、players、tournament、event_wan、topology、system_health）发布不可变视图，带 `version`、`config_generation`、`computed_at` 与发布时固定的 `valid_until`；GET 不做任何 Prometheus / DNS / SQLite 业务读取，也不续期。
 - Ping 有效期（B3-R2-4）：每个结果带 `valid_until` = 最新样本时刻 + 该目标 `FreshAge`、B0 绑定有效终止、自定义 DNS TTL 与视图上限中的最早者；视图 `valid_until` 取仍有效结果的最早限期。没有新样本的重建不续期旧样本；配置代次变化时视图被撤下。Players 消费过期视图或过期结果时座位条目降为 `stale`（`ping_expired`）；拓扑节点状态忽略过期 Ping 并给出 `status_valid_until`，过此时刻拓扑视图整体 `expired`；统一快照在域跨过 `valid_until` 时发出一条 `expired=true` 的域事件。
 - 无身份值权限的读者拿到按视图密钥脱敏的地址/MAC 令牌；历史读取复用同一令牌。
-- `GET /workspaces/{ws}/live` 为统一快照；`GET /workspaces/{ws}/stream` 为 SSE：事件 ID `<epoch>-<wsDigest8>-<wsGen>-<seq>`（进程纪元、Workspace 摘要、Workspace 生命周期代次与单调序号）；`Last-Event-ID` 仅在纪元、Workspace 与代次一致且仍在环内时按域合并重放，否则 `resync`。环按条数（1024）与负载字节（每 Workspace 32 MiB，完整 + 脱敏）双重限界，最旧事件先淘汰、最新事件始终保留。每连接有界队列（64），溢出即 resync 并以实际发送的快照序号作为 `lastSent`；每次发送前重新校验会话与权限（失败发 `revoked` 并断开）；单事件超过 `sse_max_event_bytes` 只发 `resync`（`event_too_large`）；Workspace 移出合成集合（停用或删除）或服务停止时发 `close`。拒绝任何查询参数（不接受 URL 令牌）；Kiosk 只收 `tournament`。域事件携带该域当前状态，客户端按 `version` 幂等处理；域消失以 `available=false` 事件告知。
+- `GET /workspaces/{ws}/live` 为统一快照；`GET /workspaces/{ws}/stream` 为 SSE：事件 ID `<epoch>-<wsDigest8>-<wsGen>-<seq>`（进程纪元、Workspace 摘要、Workspace 生命周期代次与单调序号）；`Last-Event-ID` 仅在纪元、Workspace 与代次一致且仍在环内时按域合并重放，否则 `resync`。环按条数（1024）与负载字节（每 Workspace 32 MiB，完整 + 脱敏）双重限界，最旧事件先淘汰、最新事件始终保留。每连接有界队列（64），溢出即 resync 并以实际发送的快照序号作为 `lastSent`；每次发送前重新校验会话与权限（失败发 `revoked` 并断开）；单事件超过 `sse_max_event_bytes` 只发 `resync`（`event_too_large`）；Workspace 移出合成集合（停用或删除）或服务停止时发 `close`。拒绝任何查询参数（不接受 URL 令牌）；Kiosk 只收 `tournament` 与 `event_wan`（V2.0-D F01：大屏 WAN 受限投影，仅计入汇总的逻辑线路名、角色、RX/TX、状态与 15 分钟趋势；不含线路键、地址、MAC、设备、端口、容量来源或诊断，正文再经地址脱敏）。域事件携带该域当前状态，客户端按 `version` 幂等处理；域消失以 `available=false` 事件告知。
 - 生命周期线性化边界（C-R02）：生命周期事务提交（DB）后、下一次变更提交前，`withdrawLifecycle` 依次对 Collection、Infra、Ping/Players/Topology 重新 Apply（运行时锁），Live 移除并重建 Workspace（新代次）。各运行时的任务在提交点检查自身配置代次：Collection/Infra/Topology 在运行时锁内比对代次；Ping 与 Custom DNS 在 `CommitWithFence` 的 DB 事务内比对代次与策略摘要；Players 在 `commit` 段内比对代次后才写窗口（DB）、提供目标、写文件（文件系统，先窗口后文件）；Live 在读取域状态前记录代次，提交时不一致即丢弃。故停用后旧任务完成、停用后重新启用、停用后他方复用地址时，旧任务不提供目标、不写文件、不重开窗口，也不把旧域恢复进新代次。Players 窗口写入失败时不提供任何新目标（静态目标同样先经占用校验和窗口写入），只保留仍被验证的旧目标，`player_window_sync_pending` 置位并每次刷新重试；撤销失败计入 `player_pending_revokes` 并重试；重启后由首次 Apply 重新推导（撤销孤儿文件、关闭遗留窗口）。
 - 拓扑：变更日志单条 ≤ 4 KiB、检查点 ≤ 8 MiB 且带 sha256；每 500 条变更或 1 h 一个检查点；保留 7 d（保留最新检查点及其覆盖的变更）；回放校验摘要与序号缺口。
 - System Health 每 10 s 在后台重算（`RefreshHealth`），读取只编码内存结果；四个时延分开：`source_lag_ms`、`compute_ms`、`publication_age_ms`、SSE 投递。能力项只报告实际具备的：B1 采集运行时开启时 `player_discovery=arp_fdb`、`arp_source=true`、`fdb_evidence=true`，否则 `static_only` / `false`；`player_target_publication` 仅在配置选手目标目录时为 true；`ap_target_publication_v2` 恒为 false。指标见下文“System Health 指标”。

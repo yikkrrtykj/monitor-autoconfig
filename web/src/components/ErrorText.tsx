@@ -8,7 +8,12 @@ export function useErrorText() {
   return (e: unknown): string => {
     if (e instanceof ApiError) {
       const rk = `errors.reason.${e.reason ?? ""}`;
-      if (e.reason && i18n.exists(rk)) return t(rk as "errors.reason.config_schema_invalid");
+      if (e.reason && i18n.exists(rk)) {
+        return t(rk as "errors.reason.config_schema_invalid", {
+          ...(e.params ?? {}),
+          interpolation: { escapeValue: false },
+        });
+      }
       const ck = `errors.code.${e.code}`;
       if (i18n.exists(ck)) return t(ck as "errors.code.internal");
     }

@@ -1,8 +1,9 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { FAKE_PROM_PORT } from "./fakeprom";
 
 export const PORT = 18191;
 export const BASE = `http://127.0.0.1:${PORT}`;
@@ -23,7 +24,31 @@ export function startServer(): { proc: ChildProcess; dir: string } {
   const bin = join(dir, "monitor");
   execFileSync("go", ["build", "-o", bin, "./cmd/monitor"], { cwd: repo, stdio: "inherit" });
   const cfg = join(dir, "config.json");
-  writeFileSync(cfg, JSON.stringify({ data_dir: join(dir, "data"), listen: `127.0.0.1:${PORT}`, log_level: "warn" }));
+  // V2.0-D: the monitor runtimes (Ping, players, topology, history) read a
+  // deterministic fake Prometheus (fakeprom.ts); player and custom targets
+  // are published to temporary directories.
+  const targets = join(dir, "targets");
+  mkdirSync(join(targets, "players"), { recursive: true });
+  mkdirSync(join(targets, "custom"), { recursive: true });
+  // Infra and monitor plans come from the Workspace configuration (Apply);
+  // the static files are empty.
+  writeFileSync(join(dir, "infra.json"), JSON.stringify({ workspaces: [] }));
+  writeFileSync(join(dir, "monitor.json"), JSON.stringify({ workspaces: {} }));
+  writeFileSync(
+    cfg,
+    JSON.stringify({
+      data_dir: join(dir, "data"),
+      listen: `127.0.0.1:${PORT}`,
+      log_level: "warn",
+      prometheus_url: `http://127.0.0.1:${FAKE_PROM_PORT}`,
+      infra_enabled: true,
+      infra_file: join(dir, "infra.json"),
+      monitor_enabled: true,
+      monitor_file: join(dir, "monitor.json"),
+      monitor_player_target_dir: join(targets, "players"),
+      monitor_custom_target_dir: join(targets, "custom"),
+    }),
+  );
   run(bin, ["migrate"], cfg);
   run(bin, ["load-fixture", "-file", "fixtures/v2/demo/workspace.json"], cfg);
   for (const [name, role] of Object.entries(USERS)) {

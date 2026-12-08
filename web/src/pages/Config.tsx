@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { FilePlus2, Play, RefreshCw, ShieldCheck, Undo2 } from "lucide-react";
+import { FilePlus2, KeyRound, Play, RefreshCw, ShieldCheck, Undo2 } from "lucide-react";
 import { api, ApiError, loadJSON, requestKey, storeJSON } from "@/lib/api";
 import { Card, CardBody, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Textarea } from "@/components/ui/input";
+import { Input, Textarea } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
 import { Badge, type Tone } from "@/components/ui/badge";
 import { ErrorText } from "@/components/ErrorText";
+import { useDHCPActions } from "@/live/diagnostics";
 
 interface Revision { revision: number; source: string; actor: string; created_at: string }
 interface Runtime { module: string; applied_revision: number; verified_at?: string }
@@ -21,6 +23,18 @@ interface Check { id: string; status: "pass" | "warn" | "fail" | "not_applicable
 interface Preflight { id: string; ok: boolean; checks: Check[]; impact: { modules: string[]; reasons: string[]; risk: "low" | "medium" | "high" } }
 interface Step { persisted: boolean; runtime_loaded: string; published: string; sampled: string; verified: boolean; error?: string }
 interface Operation { id: string; kind: string; state: string; from_revision: number; to_revision: number; steps: Record<string, Step>; error_reason?: string; created_at: string }
+interface DraftDHCP {
+  kind?: string;
+  address?: string;
+  port?: number;
+  url?: string;
+  username?: string;
+  password?: { $secret?: { set?: boolean; value?: string } };
+  enable_password?: { $secret?: { set?: boolean; value?: string } };
+  ssh_host_key?: string;
+  ssh_legacy_algorithms?: boolean;
+  refresh_seconds?: number;
+}
 
 const TERMINAL = new Set(["applied", "failed", "recovered", "recovery_failed"]);
 const opTone = (s: string): Tone => (s === "applied" || s === "recovered" ? "normal" : s === "failed" || s === "recovery_failed" ? "critical" : s === "recovering" ? "degraded" : "unknown");
@@ -32,13 +46,23 @@ function show(v: unknown, secret: boolean | undefined, set: boolean | undefined,
   return v === undefined ? "" : JSON.stringify(v);
 }
 
+function parseDraftDHCP(text: string): DraftDHCP | null {
+  try {
+    const parsed = JSON.parse(text) as { diagnostics?: { dhcp?: DraftDHCP } } | null;
+    if (!parsed || typeof parsed !== "object") return null;
+    return parsed.diagnostics?.dhcp ?? {};
+  } catch {
+    return null;
+  }
+}
+
 // A pre-flight result is bound to the exact saved draft version it checked.
 interface BoundPreflight { draftId: string; version: number; result: Preflight }
 // A pending Apply keeps its request key so any retry (button or after a
 // refresh) is the same idempotent request (C-R05).
 interface PendingApply { draft_id: string; preflight_id: string; expected_revision: number; request_key: string }
 
-export function ConfigPage({ ws, onDirty }: { ws: string; onDirty?: (dirty: boolean) => void }) {
+export function ConfigPage({ ws, onDirty, initialDraft }: { ws: string; onDirty?: (dirty: boolean) => void; initialDraft?: string }) {
   const { t, i18n } = useTranslation();
   const qc = useQueryClient();
   const base = `/api/v2/workspaces/${encodeURIComponent(ws)}/config`;
@@ -52,11 +76,16 @@ export function ConfigPage({ ws, onDirty }: { ws: string; onDirty?: (dirty: bool
     refetchInterval: (q) => (q.state.data?.some((o) => !TERMINAL.has(o.state)) ? 1000 : false),
   });
   const revisions = useQuery({ queryKey: ["revisions", ws], queryFn: ({ signal }) => api<Revision[]>("GET", `${base}/revisions?limit=20`, undefined, signal) });
-  const [draftId, setDraftId] = useState<string>();
+  const dhcpAct = useDHCPActions(ws);
+  // initialDraft: a draft created elsewhere (e.g. the event team order) opens here for diff, pre-flight and apply.
+  const [draftId, setDraftId] = useState<string | undefined>(initialDraft);
   const [text, setText] = useState("");
   // loaded: the draft id/version the editor text was loaded from.
   const [loaded, setLoaded] = useState("");
   const [jsonError, setJsonError] = useState(false);
+  // Write-only credentials: cleared immediately on draft change or save so plaintext secrets never stay in textarea/diff/state.
+  const [dhcpPassword, setDhcpPassword] = useState("");
+  const [dhcpEnablePassword, setDhcpEnablePassword] = useState("");
   const [bound, setBound] = useState<BoundPreflight>();
   const [pending, setPending] = useState<PendingApply | null>(() => loadJSON<PendingApply>(pendingKey));
   const [trackedId, setTrackedId] = useState<string | null>(() => loadJSON<string>(trackedKey));
@@ -64,13 +93,16 @@ export function ConfigPage({ ws, onDirty }: { ws: string; onDirty?: (dirty: bool
   const draftKey = draft ? `${draft.id}@${draft.version}` : "";
 
   useEffect(() => {
+    setDhcpPassword("");
+    setDhcpEnablePassword("");
     if (!draft) return;
     setText(JSON.stringify(draft.body, null, 2));
     setLoaded(`${draft.id}@${draft.version}`);
-  }, [draft?.id, draft?.version]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [draft?.id, draft?.version, ws]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Unsaved: the editor differs from the saved draft version it shows.
-  const dirty = !!draft && loaded === draftKey && text !== JSON.stringify(draft.body, null, 2);
+  // Unsaved: the editor differs from the saved draft version it shows, or a write-only password was entered.
+  const hasSecretEdit = dhcpPassword !== "" || dhcpEnablePassword !== "";
+  const dirty = !!draft && loaded === draftKey && (text !== JSON.stringify(draft.body, null, 2) || hasSecretEdit);
   useEffect(() => onDirty?.(dirty), [dirty, onDirty]);
   useEffect(() => {
     if (!dirty) return;
@@ -96,6 +128,8 @@ export function ConfigPage({ ws, onDirty }: { ws: string; onDirty?: (dirty: bool
   const selectDraft = (id: string | undefined) => {
     if (id === draftId) return;
     if (dirty && !window.confirm(t("config.leaveUnsaved"))) return;
+    setDhcpPassword("");
+    setDhcpEnablePassword("");
     setDraftId(id);
     setBound(undefined);
   };
@@ -110,6 +144,8 @@ export function ConfigPage({ ws, onDirty }: { ws: string; onDirty?: (dirty: bool
   const save = useMutation({
     mutationFn: (body: unknown) => api<Draft>("PUT", `${base}/drafts/${draftId}`, { expected_version: draft?.version, base_revision: draft?.base_revision, body }),
     onSuccess: (d) => {
+      setDhcpPassword("");
+      setDhcpEnablePassword("");
       // Load the saved version immediately (no dirty flash while refetching).
       qc.setQueryData<Draft[]>(["drafts", ws], (list) => list?.map((x) => (x.id === d.id ? d : x)));
       setBound(undefined);
@@ -172,10 +208,59 @@ export function ConfigPage({ ws, onDirty }: { ws: string; onDirty?: (dirty: bool
   });
   const recheck = useMutation({ mutationFn: (id: string) => api<Operation>("POST", `${base}/operations/${id}/recheck`), onSuccess: refreshAll });
 
+  const dhcpDraft = parseDraftDHCP(text);
+  const dhcpKind = dhcpDraft?.kind ?? "";
+  const updateDhcpDraft = (patch: Partial<DraftDHCP>, resetForKind?: string) => {
+    try {
+      const obj = JSON.parse(text) as Record<string, unknown>;
+      if (!obj || typeof obj !== "object") return;
+      const diag = (obj.diagnostics && typeof obj.diagnostics === "object" ? { ...(obj.diagnostics as Record<string, unknown>) } : { dhcp: {}, iperf: { enabled: false } }) as Record<string, unknown>;
+      const prev = (diag.dhcp && typeof diag.dhcp === "object" ? { ...(diag.dhcp as DraftDHCP) } : {}) as DraftDHCP;
+      let next: DraftDHCP = resetForKind !== undefined ? { kind: resetForKind, ...(prev.password ? { password: prev.password } : {}), ...(prev.enable_password ? { enable_password: prev.enable_password } : {}), ...(prev.refresh_seconds ? { refresh_seconds: prev.refresh_seconds } : {}) } : { ...prev, ...patch };
+      if (resetForKind === "") {
+        next = { kind: "" };
+      } else if (resetForKind === "cisco_ssh" || resetForKind === "cisco_telnet") {
+        next.address = prev.address ?? "";
+        next.username = prev.username ?? "";
+        if (resetForKind === "cisco_ssh") {
+          next.ssh_host_key = prev.ssh_host_key ?? "";
+          if (prev.ssh_legacy_algorithms) next.ssh_legacy_algorithms = prev.ssh_legacy_algorithms;
+        }
+      } else if (resetForKind === "kea") {
+        next.url = prev.url ?? "";
+        next.username = prev.username ?? "";
+      }
+      if (!next.address) delete next.address;
+      if (!next.port || Number.isNaN(next.port)) delete next.port;
+      if (!next.url) delete next.url;
+      if (!next.username) delete next.username;
+      if (!next.ssh_host_key) delete next.ssh_host_key;
+      if (!next.ssh_legacy_algorithms) delete next.ssh_legacy_algorithms;
+      if (!next.refresh_seconds || Number.isNaN(next.refresh_seconds)) delete next.refresh_seconds;
+      diag.dhcp = next;
+      obj.diagnostics = diag;
+      setText(JSON.stringify(obj, null, 2));
+      setJsonError(false);
+    } catch {
+      setJsonError(true);
+    }
+  };
+
   const onSave = () => {
     try {
-      const body: unknown = JSON.parse(text);
+      const body = JSON.parse(text) as Record<string, unknown>;
+      if (hasSecretEdit && body && typeof body === "object") {
+        const diag = (body.diagnostics && typeof body.diagnostics === "object" ? { ...(body.diagnostics as Record<string, unknown>) } : { dhcp: {}, iperf: { enabled: false } }) as Record<string, unknown>;
+        const cur = (diag.dhcp && typeof diag.dhcp === "object" ? { ...(diag.dhcp as DraftDHCP) } : {}) as DraftDHCP;
+        if (dhcpPassword !== "") cur.password = { $secret: { value: dhcpPassword } };
+        if (dhcpEnablePassword !== "") cur.enable_password = { $secret: { value: dhcpEnablePassword } };
+        diag.dhcp = cur;
+        body.diagnostics = diag;
+      }
       setJsonError(false);
+      // Clear local write-only inputs before saving; saved draft response always contains redacted {"$secret":{"set":true}}.
+      setDhcpPassword("");
+      setDhcpEnablePassword("");
       save.mutate(body);
     } catch {
       setJsonError(true);
@@ -183,7 +268,7 @@ export function ConfigPage({ ws, onDirty }: { ws: string; onDirty?: (dirty: bool
   };
 
   return (
-    <div className="grid gap-3 lg:grid-cols-2" data-testid="config-page">
+    <div className="grid grid-cols-1 gap-3 lg:grid-cols-2" data-testid="config-page">
       <Card className="lg:col-span-2">
         <CardHeader>
           <CardTitle>{t("config.title")}</CardTitle>
@@ -203,22 +288,24 @@ export function ConfigPage({ ws, onDirty }: { ws: string; onDirty?: (dirty: bool
           <ErrorText error={active.error ?? create.error} />
           {active.data && active.data.runtime.length === 0 ? <p className="text-xs text-slate-500">{t("common.empty")}</p> : null}
           {active.data && active.data.runtime.length > 0 ? (
-            <table className="w-full text-left text-xs">
-              <thead className="text-slate-400">
-                <tr>
-                  <th className="py-1 font-normal">{t("config.module")}</th>
-                  <th className="py-1 font-normal">{t("config.appliedRevision")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {active.data.runtime.map((r) => (
-                  <tr key={r.module} className="border-t border-bg-3">
-                    <td className="py-1 font-mono">{r.module}</td>
-                    <td className="py-1 font-mono">r{r.applied_revision}</td>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="text-slate-400">
+                  <tr>
+                    <th className="py-1 font-normal">{t("config.module")}</th>
+                    <th className="py-1 font-normal">{t("config.appliedRevision")}</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {active.data.runtime.map((r) => (
+                    <tr key={r.module} className="border-t border-bg-3">
+                      <td className="py-1 font-mono">{r.module}</td>
+                      <td className="py-1 font-mono">r{r.applied_revision}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           ) : null}
         </CardBody>
       </Card>
@@ -243,6 +330,200 @@ export function ConfigPage({ ws, onDirty }: { ws: string; onDirty?: (dirty: bool
           </div>
           {draft ? (
             <>
+              {dhcpDraft ? (
+                <div className="space-y-2 rounded border border-bg-3 bg-bg-0/40 p-2.5 text-xs" data-testid="config-dhcp-section">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-200">{t("config.dhcp.title")}</span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-slate-400">{t("config.dhcp.kindLabel")}</span>
+                      <Select
+                        value={dhcpKind === "" ? "disabled" : dhcpKind}
+                        onValueChange={(v) => updateDhcpDraft({}, v === "disabled" ? "" : v)}
+                        label={t("config.dhcp.kindLabel")}
+                        testId="dhcp-kind"
+                        options={[
+                          { value: "disabled", label: t("config.dhcp.kinds.disabled") },
+                          { value: "cisco_ssh", label: t("config.dhcp.kinds.cisco_ssh") },
+                          { value: "cisco_telnet", label: t("config.dhcp.kinds.cisco_telnet") },
+                          { value: "kea", label: t("config.dhcp.kinds.kea") },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                  {dhcpKind === "cisco_ssh" || dhcpKind === "cisco_telnet" ? (
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <label className="space-y-0.5 text-slate-400">
+                        <span>{t("config.dhcp.address")}</span>
+                        <Input data-testid="dhcp-address" value={dhcpDraft.address ?? ""} onChange={(e) => updateDhcpDraft({ address: e.target.value })} />
+                      </label>
+                      <label className="space-y-0.5 text-slate-400">
+                        <span>{t("config.dhcp.port")}</span>
+                        <Input
+                          type="number"
+                          data-testid="dhcp-port"
+                          placeholder={String(dhcpKind === "cisco_ssh" ? 22 : 23)}
+                          value={dhcpDraft.port ? String(dhcpDraft.port) : ""}
+                          onChange={(e) => updateDhcpDraft({ port: e.target.value ? Number(e.target.value) : 0 })}
+                        />
+                      </label>
+                      <label className="space-y-0.5 text-slate-400">
+                        <span>{t("config.dhcp.username")}</span>
+                        <Input data-testid="dhcp-username" value={dhcpDraft.username ?? ""} onChange={(e) => updateDhcpDraft({ username: e.target.value })} />
+                      </label>
+                      <label className="space-y-0.5 text-slate-400">
+                        <span>{t("config.dhcp.refreshSeconds")}</span>
+                        <Input
+                          type="number"
+                          data-testid="dhcp-refresh-seconds"
+                          placeholder={String(60)}
+                          value={dhcpDraft.refresh_seconds ? String(dhcpDraft.refresh_seconds) : ""}
+                          onChange={(e) => updateDhcpDraft({ refresh_seconds: e.target.value ? Number(e.target.value) : 0 })}
+                        />
+                      </label>
+                      <label className="space-y-0.5 text-slate-400">
+                        <span>{t("config.dhcp.password")}</span>
+                        <Input
+                          type="password"
+                          autoComplete="new-password"
+                          data-testid="dhcp-password"
+                          value={dhcpPassword}
+                          onChange={(e) => setDhcpPassword(e.target.value)}
+                        />
+                        <span className="block text-[11px] text-slate-500">
+                          {dhcpDraft.password?.$secret?.set ? t("config.dhcp.passwordKeep") : t("config.dhcp.passwordEmpty")}
+                        </span>
+                      </label>
+                      <label className="space-y-0.5 text-slate-400">
+                        <span>{t("config.dhcp.enablePassword")}</span>
+                        <Input
+                          type="password"
+                          autoComplete="new-password"
+                          data-testid="dhcp-enable-password"
+                          value={dhcpEnablePassword}
+                          onChange={(e) => setDhcpEnablePassword(e.target.value)}
+                        />
+                        <span className="block text-[11px] text-slate-500">
+                          {dhcpDraft.enable_password?.$secret?.set ? t("config.dhcp.passwordKeep") : t("config.dhcp.passwordEmpty")}
+                        </span>
+                      </label>
+                      {dhcpKind === "cisco_ssh" ? (
+                        <div className="space-y-1.5 sm:col-span-2">
+                          <label className="block space-y-0.5 text-slate-400">
+                            <span>{t("config.dhcp.sshHostKey")}</span>
+                            <Input
+                              data-testid="dhcp-ssh-host-key"
+                              placeholder={t("config.dhcp.sshHostKeyPlaceholder")}
+                              value={dhcpDraft.ssh_host_key ?? ""}
+                              onChange={(e) => updateDhcpDraft({ ssh_host_key: e.target.value })}
+                            />
+                          </label>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              data-testid="dhcp-config-probe-hostkey"
+                              disabled={!dhcpDraft.address || dhcpAct.probeHostKey.isPending}
+                              onClick={() =>
+                                dhcpAct.probeHostKey.mutate({
+                                  address: dhcpDraft.address ?? "",
+                                  port: dhcpDraft.port || 22,
+                                  ssh_legacy_algorithms: Boolean(dhcpDraft.ssh_legacy_algorithms),
+                                })
+                              }
+                            >
+                              <KeyRound className="h-3.5 w-3.5" aria-hidden />
+                              {t("config.dhcp.probeHostKey")}
+                            </Button>
+                            {dhcpAct.probeHostKey.data ? (() => {
+                              const probed = dhcpAct.probeHostKey.data;
+                              return (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  data-testid="dhcp-config-trust-hostkey"
+                                  onClick={() => updateDhcpDraft({ ssh_host_key: probed.public_key })}
+                                >
+                                  {t("config.dhcp.trustHostKey")}
+                                </Button>
+                              );
+                            })() : null}
+                          </div>
+                          <ErrorText error={dhcpAct.probeHostKey.error} />
+                          {dhcpAct.probeHostKey.data ? (
+                            <p className="font-mono text-[11px] text-sky-300" data-testid="dhcp-config-probe-result">
+                              {t("live.dhcp.probeResult", {
+                                keyType: dhcpAct.probeHostKey.data.key_type,
+                                fingerprint: dhcpAct.probeHostKey.data.fingerprint_sha256,
+                                status: t(`live.dhcp.probeStatus.${dhcpAct.probeHostKey.data.status}` as "live.dhcp.probeStatus.untrusted"),
+                              })}
+                            </p>
+                          ) : null}
+                          <label className="flex items-start gap-2 pt-1 text-slate-300">
+                            <input
+                              type="checkbox"
+                              data-testid="dhcp-ssh-legacy"
+                              checked={Boolean(dhcpDraft.ssh_legacy_algorithms)}
+                              onChange={(e) => updateDhcpDraft({ ssh_legacy_algorithms: e.target.checked })}
+                            />
+                            <span>{t("config.dhcp.sshLegacy")}</span>
+                          </label>
+                          <p className="text-[11px] text-state-degraded">{t("config.dhcp.sshLegacyWarn")}</p>
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  {dhcpKind === "kea" ? (
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <label className="space-y-0.5 text-slate-400 sm:col-span-2">
+                        <span>{t("config.dhcp.url")}</span>
+                        <Input data-testid="dhcp-url" value={dhcpDraft.url ?? ""} onChange={(e) => updateDhcpDraft({ url: e.target.value })} />
+                      </label>
+                      <label className="space-y-0.5 text-slate-400">
+                        <span>{t("config.dhcp.username")}</span>
+                        <Input data-testid="dhcp-username" value={dhcpDraft.username ?? ""} onChange={(e) => updateDhcpDraft({ username: e.target.value })} />
+                      </label>
+                      <label className="space-y-0.5 text-slate-400">
+                        <span>{t("config.dhcp.refreshSeconds")}</span>
+                        <Input
+                          type="number"
+                          data-testid="dhcp-refresh-seconds"
+                          placeholder={String(60)}
+                          value={dhcpDraft.refresh_seconds ? String(dhcpDraft.refresh_seconds) : ""}
+                          onChange={(e) => updateDhcpDraft({ refresh_seconds: e.target.value ? Number(e.target.value) : 0 })}
+                        />
+                      </label>
+                      <label className="space-y-0.5 text-slate-400 sm:col-span-2">
+                        <span>{t("config.dhcp.password")}</span>
+                        <Input
+                          type="password"
+                          autoComplete="new-password"
+                          data-testid="dhcp-password"
+                          value={dhcpPassword}
+                          onChange={(e) => setDhcpPassword(e.target.value)}
+                        />
+                        <span className="block text-[11px] text-slate-500">
+                          {dhcpDraft.password?.$secret?.set ? t("config.dhcp.passwordKeep") : t("config.dhcp.passwordEmpty")}
+                        </span>
+                      </label>
+                    </div>
+                  ) : null}
+                  <div className="flex flex-wrap items-center gap-2 border-t border-bg-3 pt-1.5">
+                    <Button type="button" size="sm" variant="outline" data-testid="dhcp-config-test-login" disabled={dhcpAct.test.isPending} onClick={() => dhcpAct.test.mutate()}>
+                      {t("config.dhcp.testActiveLogin")}
+                    </Button>
+                    <span className="text-[11px] text-slate-500">{t("config.dhcp.testActiveHint")}</span>
+                  </div>
+                  <ErrorText error={dhcpAct.test.error} />
+                  {dhcpAct.test.data ? (
+                    <p className="text-state-normal" data-testid="dhcp-config-test-result">
+                      {dhcpAct.test.data.host_key_fingerprint
+                        ? t("live.dhcp.testOkSsh", { level: dhcpAct.test.data.privilege_level ?? "—", ms: dhcpAct.test.data.latency_ms, fingerprint: dhcpAct.test.data.host_key_fingerprint })
+                        : t("live.dhcp.testOk", { level: dhcpAct.test.data.privilege_level ?? "—", ms: dhcpAct.test.data.latency_ms })}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
               <label className="block space-y-1 text-xs text-slate-400">
                 <span>{t("config.draftBody")}</span>
                 <Textarea data-testid="draft-body" rows={16} value={text} onChange={(e) => setText(e.target.value)} spellCheck={false} />

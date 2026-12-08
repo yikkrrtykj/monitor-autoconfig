@@ -354,3 +354,64 @@ func TestRealPrometheusPortMetrics(t *testing.T) {
 		t.Fatalf("no boot evidence: %s %q", fmtRate(v.InBPS), v.Continuity)
 	}
 }
+
+// TestRealPrometheusWANHistory runs the WAN history read (D-F01) against
+// the same isolated Prometheus: the strict rate query must drop the reset
+// window that V1 rate() repairs into a value, keep the constant line, and
+// never serve an address held by two Workspaces.
+func TestRealPrometheusWANHistory(t *testing.T) {
+	url := os.Getenv("MONITOR_V2_PROMETHEUS_URL")
+	if url == "" {
+		t.Skip("MONITOR_V2_PROMETHEUS_URL not set")
+	}
+	client, err := prom.NewClient(url, ClientLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 11, 20, 11, 0, 0, 0, time.UTC)
+	from := stamp(at.Add(-24 * time.Hour))
+	line := func(ifIndex int, target, dev, port string) Line {
+		return Line{ID: fmt.Sprintf("wan:%s#%d", target, ifIndex), Generation: 1, Name: fmt.Sprint(ifIndex), MetricTarget: target, MetricIfIndex: ifIndex,
+			DeviceID: dev, PortID: port, Observation: ObservationLogical, State: LineCurrent, ValidFrom: from}
+	}
+	inv := Inventory{Lines: []Line{line(1, "192.0.2.1", "fw", "fw-p1"), line(2, "192.0.2.1", "fw", "fw-p2"), line(1, "192.0.2.8", "", "")}}
+	rt := NewRuntime(Options{Store: memInventory{inv}, Attributor: seedRealB0(t), History: client})
+	req := WANHistoryRequest{LineIDs: []string{"wan:192.0.2.1#1", "wan:192.0.2.1#2", "wan:192.0.2.8#1"}, Start: at.Add(-15 * time.Minute), End: at}
+	raw, err := rt.WANHistory(context.Background(), "ws-a", req, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := decodeHistory(t, raw)
+	byID := map[string]WANHistoryLine{}
+	for _, l := range res.Lines {
+		byID[l.ID] = l
+	}
+	l1, l2, shared := byID["wan:192.0.2.1#1"], byID["wan:192.0.2.1#2"], byID["wan:192.0.2.8#1"]
+	if res.Partial || l1.InPoints < 50 {
+		t.Fatalf("constant line: partial=%v in=%d gaps=%v err=%s", res.Partial, l1.InPoints, l1.Gaps, l1.Error)
+	}
+	for _, p := range l1.Points {
+		if p.InBPS != nil && !near(p.InBPS, 50e6) || p.OutBPS != nil && !near(p.OutBPS, 10e6) {
+			t.Fatalf("constant line point %s: %s / %s", p.T, fmtRate(p.InBPS), fmtRate(p.OutBPS))
+		}
+	}
+	resetAt := time.Date(2026, 11, 20, 10, 55, 30, 0, time.UTC)
+	v1 := v1Rate(t, url, `ifHCInOctets{job="firewall-snmp",instance="192.0.2.1",ifIndex="2"}`, resetAt)
+	var atReset *float64
+	for _, p := range l2.Points {
+		if p.T == stamp(resetAt) {
+			atReset = p.InBPS
+		}
+		if p.InBPS != nil && !near(p.InBPS, 30e6) {
+			t.Fatalf("reset line point %s: %s", p.T, fmtRate(p.InBPS))
+		}
+	}
+	if v1 == nil || near(v1, 30e6) || atReset != nil || l2.InPoints == 0 || l2.Gaps["no_rate"] == 0 {
+		t.Fatalf("reset window: V1 %s, V2 %s, in=%d gaps=%v", fmtRate(v1), fmtRate(atReset), l2.InPoints, l2.Gaps)
+	}
+	if shared.InPoints != 0 || shared.OutPoints != 0 {
+		t.Fatalf("shared address served: %+v", shared)
+	}
+	t.Logf("WAN history: step %ds window %ds; constant %d/%d points; reset V1 %s vs V2 %s; shared %v",
+		res.StepSeconds, res.RateWindowSeconds, l1.InPoints, len(l1.Points), fmtRate(v1), fmtRate(atReset), shared.Gaps)
+}

@@ -147,7 +147,8 @@ type Config struct {
 	// monitor_file lists the per-Workspace Ping / player configuration.
 	MonitorEnabled bool   `json:"monitor_enabled"`
 	MonitorFile    string `json:"monitor_file"`
-	// MonitorRefreshInterval is the Ping refresh tick (V1 infra interval).
+	// MonitorRefreshInterval is the Ping and Players compute tick (V2.0-D
+	// F02: 1 s, so a 1 s ISP probe is seen within one tick).
 	MonitorRefreshInterval Duration `json:"monitor_refresh_interval"`
 	// MonitorCustomTargetDir is the controlled directory of the
 	// per-Workspace custom Ping target files (empty: never written). It
@@ -164,6 +165,16 @@ type Config struct {
 	SSEMaxEventBytes      int      `json:"sse_max_event_bytes"`
 	SSEHeartbeat          Duration `json:"sse_heartbeat"`
 	SSERevalidateInterval Duration `json:"sse_revalidate_interval"`
+
+	// V2.0-D F01 operator diagnostics (run only on request). IPerfPath is
+	// the iperf3 binary executed directly (no shell); empty disables
+	// iPerf on this instance. IPerfTimeout bounds one whole test.
+	// DHCPStepTimeout bounds each DHCP device step (connect, login, one
+	// command page); DHCPTotalTimeout one whole read.
+	IPerfPath        string   `json:"iperf_path"`
+	IPerfTimeout     Duration `json:"iperf_timeout"`
+	DHCPStepTimeout  Duration `json:"dhcp_step_timeout"`
+	DHCPTotalTimeout Duration `json:"dhcp_total_timeout"`
 }
 
 // Default returns the defaults used for any field the file omits.
@@ -217,9 +228,11 @@ func Default() Config {
 		CollectionReloadInterval: Duration(time.Minute),
 
 		InfraRefreshInterval:   Duration(5 * time.Second),
-		MonitorRefreshInterval: Duration(2 * time.Second),
+		MonitorRefreshInterval: Duration(time.Second),
 		SSEMaxConnections:      256, SSEMaxPerPrincipal: 8, SSEMaxPerWorkspace: 64, SSEMaxEventBytes: 2 << 20,
 		SSEHeartbeat: Duration(15 * time.Second), SSERevalidateInterval: Duration(5 * time.Second),
+		IPerfPath: "iperf3", IPerfTimeout: Duration(90 * time.Second),
+		DHCPStepTimeout: Duration(8 * time.Second), DHCPTotalTimeout: Duration(45 * time.Second),
 	}
 }
 
@@ -299,6 +312,15 @@ func (c Config) Validate() error {
 	}
 	if c.SessionIdleTimeout > c.SessionAbsoluteTimeout {
 		problems = append(problems, "session_idle_timeout must not exceed session_absolute_timeout")
+	}
+	if strings.ContainsAny(c.IPerfPath, " \t\n;|&$`'\"<>") {
+		problems = append(problems, "iperf_path must be a binary path or name (it is never run through a shell)")
+	}
+	if c.IPerfTimeout.D() < 10*time.Second || c.IPerfTimeout.D() > 5*time.Minute {
+		problems = append(problems, "iperf_timeout must be 10s..5m")
+	}
+	if c.DHCPStepTimeout.D() < time.Second || c.DHCPStepTimeout.D() > time.Minute || c.DHCPTotalTimeout < c.DHCPStepTimeout || c.DHCPTotalTimeout.D() > 5*time.Minute {
+		problems = append(problems, "dhcp_step_timeout must be 1s..1m and dhcp_total_timeout step..5m")
 	}
 	if c.SnapshotRefreshInterval >= c.SnapshotTTL {
 		problems = append(problems, "snapshot_refresh_interval must be shorter than snapshot_ttl")

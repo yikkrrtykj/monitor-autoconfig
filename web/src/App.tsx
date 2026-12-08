@@ -1,32 +1,121 @@
-import { useEffect, useRef, useState } from "react";
-import { useTranslation } from "react-i18next";
-import { LogOut, Settings2, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import { Suspense, lazy, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useTranslation, I18nextProvider } from "react-i18next";
+import { Activity, Gauge, LogOut, Menu, Network, Radar, Shield, Stethoscope, Trophy, Maximize, X } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type Workspace } from "@/lib/api";
 import { roleFor, useLogout, usePreferences, useSession, useSetPreferences } from "@/lib/session";
-import { LANGUAGES, type Language } from "@/i18n";
+import { LANGUAGES, isLanguage, type Language } from "@/i18n";
 import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
 import { ErrorText } from "@/components/ErrorText";
 import { LoginPage } from "@/pages/Login";
-import { ConfigPage } from "@/pages/Config";
-import { IdentityPage } from "@/pages/Identity";
-import { SettingsPage } from "@/pages/Settings";
 import { KioskPage, kioskToken } from "@/pages/Kiosk";
+import { cn } from "@/lib/utils";
+import { TimeProvider, useHashRoute } from "@/proto/time";
+import { TimePicker } from "@/proto/ui";
+import { InfraView } from "@/proto/views/Infra";
+import { PingView } from "@/proto/views/Ping";
+import { TournamentScreen } from "@/proto/views/Bigscreen";
+import { findLayout } from "@/live/layouts";
+import { useStage } from "@/live/tournament";
+import { ReadinessBoard } from "@/proto/views/Readiness";
+import { ControlView } from "@/proto/views/Control";
+import { HealthView } from "@/proto/views/Health";
+import { DiagnosticsView } from "@/proto/views/Diagnostics";
 
-type Tab = "config" | "identity" | "settings";
+// Cytoscape is only needed on the topology view: a separate chunk keeps the
+// first load small. It is still served from the embedded bundle (offline).
+const TopologyView = lazy(() => import("@/proto/views/Topology").then((m) => ({ default: m.TopologyView })));
+
+type View = "event" | "infra" | "ping" | "topology" | "diag" | "admin" | "health";
+const VIEWS: { id: View; icon: typeof Activity }[] = [
+  { id: "event", icon: Trophy },
+  { id: "infra", icon: Gauge },
+  { id: "ping", icon: Activity },
+  { id: "topology", icon: Network },
+  { id: "diag", icon: Stethoscope },
+  { id: "admin", icon: Shield },
+  { id: "health", icon: Radar },
+];
 
 export function App() {
   const { t } = useTranslation();
   const [token] = useState(kioskToken);
   const session = useSession();
+  const route = useHashRoute();
   if (token) return <KioskPage token={token} />;
   if (session.isLoading) return <p className="p-6 text-sm text-slate-400">{t("common.loading")}</p>;
-  if (session.error) return <div className="p-6"><ErrorText error={session.error} /></div>;
+  if (session.error) return (
+    <div className="p-6">
+      <ErrorText error={session.error} />
+    </div>
+  );
   if (!session.data) return <LoginPage />;
   if (session.data.kind === "kiosk") return <KioskPage />;
+  if (route.path.startsWith("/screen/")) return <Screen kind={route.path.slice(8)} params={route.params} />;
   return <Shell />;
+}
+
+// Fullscreen big screens (tournament, infra, Ping): no navigation, LIVE
+// only, their own language (the screen's, not the operator's).
+function Screen({ kind, params }: { kind: string; params: URLSearchParams }) {
+  const { i18n } = useTranslation();
+  const lang = params.get("lang");
+  const inst = useMemo(() => i18n.cloneInstance({ lng: isLanguage(lang) ? lang : i18n.language }), [i18n, lang]);
+  return (
+    <I18nextProvider i18n={inst}>
+      <TimeProvider locked>
+        <ScreenFrame kind={kind} ws={params.get("ws") ?? undefined} />
+      </TimeProvider>
+    </I18nextProvider>
+  );
+}
+
+function ScreenFrame({ kind, ws: wsParam }: { kind: string; ws?: string }) {
+  const { t } = useTranslation();
+  // Without ?ws the screen shows the operator's first Workspace.
+  const list = useQuery({ queryKey: ["workspaces"], enabled: !wsParam, queryFn: ({ signal }) => api<Workspace[]>("GET", "/api/v2/workspaces", undefined, signal) });
+  const ws = wsParam ?? list.data?.[0]?.id;
+  const [full, setFull] = useState(!!document.fullscreenElement);
+  useEffect(() => {
+    const on = () => setFull(!!document.fullscreenElement);
+    document.addEventListener("fullscreenchange", on);
+    return () => document.removeEventListener("fullscreenchange", on);
+  }, []);
+  const actions = full ? null : (
+    <span className="inline-flex gap-1 opacity-70 hover:opacity-100">
+      <button type="button" className="rounded border border-bg-3 bg-bg-1 px-1.5 py-0.5 text-xs text-slate-300" onClick={() => void document.documentElement.requestFullscreen?.().catch(() => undefined)} data-testid="screen-fullscreen">
+        <span className="inline-flex items-center gap-1">
+          <Maximize className="h-3 w-3" aria-hidden />
+          {t("proto.screen.enterFullscreen")}
+        </span>
+      </button>
+      <a className="rounded border border-bg-3 bg-bg-1 px-1.5 py-0.5 text-xs text-slate-300" href="#/event" data-testid="screen-exit">
+        {t("proto.screen.exit")}
+      </a>
+    </span>
+  );
+  // The controls sit in the flow (tournament: inside its header), never over
+  // the clock or the data.
+  return (
+    <div className={cn("flex h-screen flex-col overflow-hidden", kind !== "tournament" && "overflow-y-auto")} data-testid={`screen-${kind}`}>
+      {kind !== "tournament" && actions ? <div className="flex justify-end px-2 pt-1">{actions}</div> : null}
+      {kind === "tournament" ? <TournamentScreen ws={ws} actions={actions} /> : kind === "ping" ? <PingView ws={ws} screen /> : <InfraView ws={ws} screen />}
+    </div>
+  );
+}
+
+function useWide(): boolean {
+  const q = "(min-width: 1280px)";
+  const [wide, setWide] = useState(() => window.matchMedia(q).matches);
+  useEffect(() => {
+    const m = window.matchMedia(q);
+    const on = () => setWide(m.matches);
+    m.addEventListener("change", on);
+    return () => m.removeEventListener("change", on);
+  }, []);
+  return wide;
 }
 
 function Shell() {
@@ -36,11 +125,13 @@ function Shell() {
   const setPrefs = useSetPreferences();
   const logout = useLogout();
   const qc = useQueryClient();
+  const route = useHashRoute();
+  const wide = useWide();
+  const [menu, setMenu] = useState(false);
   const workspaces = useQuery({ queryKey: ["workspaces"], queryFn: ({ signal }) => api<Workspace[]>("GET", "/api/v2/workspaces", undefined, signal) });
   // UI state lives here: a language switch re-renders text only and never
-  // resets the Workspace, tab or any page state.
+  // resets the Workspace, view or any page state.
   const [ws, setWs] = useState<string>();
-  const [tab, setTab] = useState<Tab>("config");
   // dirty: the configuration page holds unsaved draft text.
   const [dirty, setDirty] = useState(false);
 
@@ -71,20 +162,20 @@ function Shell() {
   }
   useEffect(() => setDirty(false), [scope]);
 
-  // Leaving unsaved draft text (Workspace, tab, sign-out) asks first.
+  // Leaving unsaved draft text (Workspace, view, tab, sign-out) asks first.
   const guarded = (fn: () => void) => () => {
     if (dirty && !window.confirm(t("config.leaveUnsaved"))) return;
     setDirty(false);
     fn();
   };
-  const canConfig = role === "admin" || role === "operator";
-  const tabs: { id: Tab; icon: typeof Settings2; show: boolean }[] = [
-    { id: "config", icon: SlidersHorizontal, show: canConfig },
-    { id: "identity", icon: ShieldCheck, show: canConfig },
-    { id: "settings", icon: Settings2, show: true },
-  ];
-  const visible = tabs.filter((x) => x.show);
-  const current = visible.some((x) => x.id === tab) ? tab : "settings";
+  const view: View = (VIEWS.find((v) => `/${v.id}` === route.path)?.id ?? "infra") as View;
+  // Permissions are enforced by the server per request (roles); a page the
+  // role may not read shows its denied state, the navigation hides nothing.
+  const go = (v: View) =>
+    guarded(() => {
+      setMenu(false);
+      route.go(`/${v}`, { tab: v === "admin" ? (route.params.get("tab") ?? undefined) : undefined });
+    })();
 
   const changeLanguage = (l: string) => {
     void i18n.changeLanguage(l);
@@ -96,51 +187,155 @@ function Shell() {
       setPrefs.mutate({ current_workspace: id });
     })();
 
+  const navButtons = (
+    <nav className={cn("flex gap-0.5", wide ? "flex-nowrap" : "flex-col")} aria-label={t("proto.nav.main")}>
+      {VIEWS.map(({ id, icon: Icon }) => (
+        <button
+          key={id}
+          type="button"
+          data-testid={`top-${id}`}
+          onClick={() => go(id)}
+          aria-current={view === id ? "page" : undefined}
+          className={cn(
+            "inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded px-2 text-[13px]",
+            view === id ? "bg-bg-3 text-slate-50" : "text-slate-400 hover:bg-bg-2 hover:text-slate-200",
+          )}
+        >
+          <Icon className="h-3.5 w-3.5" aria-hidden />
+          {t(`proto.nav.${id}`)}
+        </button>
+      ))}
+    </nav>
+  );
+
+  let body: ReactNode = null;
+  if (view === "infra") body = <InfraView ws={ws} />;
+  else if (view === "ping") body = <PingView ws={ws} />;
+  else if (view === "event") body = <EventView ws={ws} />;
+  else if (view === "topology") body = (
+      <Suspense fallback={<p className="p-2 text-xs text-slate-400">{t("common.loading")}</p>}>
+        <TopologyView ws={ws} />
+      </Suspense>
+    );
+  else if (view === "diag") body = <DiagnosticsView ws={ws} />;
+  else if (view === "health") body = <HealthView ws={ws} />;
+  else body = <ControlView ws={ws} scope={scope} role={role} onDirty={setDirty} guarded={guarded} />;
+
+  const timeVisible = view !== "admin" && view !== "event" && view !== "health";
   return (
-    <div className="flex min-h-screen flex-col">
-      <header className="flex flex-wrap items-center gap-3 border-b border-bg-3 bg-bg-1 px-4 py-2">
-        <span className="text-sm font-semibold text-slate-100">{t("common.appName")}</span>
-        {workspaces.data && workspaces.data.length > 0 && ws ? (
-          <Select
-            testId="workspace-select"
-            label={t("common.selectWorkspace")}
-            value={ws}
-            onValueChange={changeWs}
-            options={workspaces.data.map((w) => ({ value: w.id, label: w.name || w.id }))}
-          />
-        ) : (
-          <span className="text-xs text-slate-400">{workspaces.isLoading ? t("common.loading") : t("common.noWorkspaces")}</span>
-        )}
-        <nav className="flex flex-wrap gap-1" aria-label={t("common.appName")}>
-          {visible.map(({ id, icon: Icon }) => (
-            <Button key={id} data-testid={`nav-${id}`} size="sm" variant={current === id ? "outline" : "ghost"} onClick={guarded(() => setTab(id))} aria-current={current === id ? "page" : undefined}>
-              <Icon className="h-3.5 w-3.5" aria-hidden />
-              {t(`common.nav.${id}`)}
-            </Button>
+    <TimeProvider>
+      <div className="flex min-h-screen flex-col">
+        <header className="sticky top-0 z-30 border-b border-bg-3 bg-bg-1/95 backdrop-blur">
+          <div className="flex items-center gap-2 px-3 py-1.5">
+            {!wide ? (
+              <button type="button" className="inline-flex h-8 w-8 items-center justify-center rounded text-slate-300 hover:bg-bg-2" onClick={() => setMenu((m) => !m)} aria-label={t("proto.nav.menu")} aria-expanded={menu} data-testid="nav-menu">
+                {menu ? <X className="h-4 w-4" aria-hidden /> : <Menu className="h-4 w-4" aria-hidden />}
+              </button>
+            ) : null}
+            <span className="hidden shrink-0 text-sm font-semibold text-slate-100 sm:inline">{t("common.appName")}</span>
+            {workspaces.data && workspaces.data.length > 0 && ws ? (
+              <Select testId="workspace-select" label={t("common.selectWorkspace")} value={ws} onValueChange={changeWs} options={workspaces.data.map((w) => ({ value: w.id, label: w.name || w.id }))} />
+            ) : (
+              <span className="text-xs text-slate-400">{workspaces.isLoading ? t("common.loading") : t("common.noWorkspaces")}</span>
+            )}
+            {wide ? navButtons : null}
+            <div className="ml-auto flex min-w-0 items-center gap-2">
+              {wide && timeVisible ? <TimePicker /> : null}
+              <Select testId="language-select" label={t("common.language")} value={i18n.language} onValueChange={changeLanguage} className="min-w-[5.5rem]" options={LANGUAGES.map((l: Language) => ({ value: l, label: t(`common.languages.${l}`) }))} />
+              {role ? (
+                <span className="hidden sm:inline-flex">
+                  <Badge testId="role-badge">{t(`common.roles.${role}` as "common.roles.viewer")}</Badge>
+                </span>
+              ) : null}
+              <span className="hidden text-xs text-slate-400 md:inline" data-testid="signed-in">
+                {t("common.signedInAs", { name: session.data?.username ?? "" })}
+              </span>
+              <Button size="sm" variant="ghost" data-testid="logout" onClick={guarded(() => logout.mutate())} aria-label={t("common.signOut")}>
+                <LogOut className="h-3.5 w-3.5" aria-hidden />
+                <span className="hidden lg:inline">{t("common.signOut")}</span>
+              </Button>
+            </div>
+          </div>
+          {!wide && timeVisible ? (
+            <div className="border-t border-bg-3 px-3 py-1">
+              <TimePicker compact />
+            </div>
+          ) : null}
+          {!wide && menu ? <div className="border-t border-bg-3 px-3 py-2">{navButtons}</div> : null}
+        </header>
+        <main className="w-full min-w-0 flex-1 p-2">{body}</main>
+      </div>
+    </TimeProvider>
+  );
+}
+
+// Event monitor: the tournament screen preview with V1 layouts and the
+// three fullscreen entries.
+// The event layout is decided on site (stage differs per event): it is the
+// Workspace's applied configuration (bigscreen.layout), shared by this
+// view, the fullscreen screen and Kiosk. Other tabs are previews only.
+// The event view is what the referees watch: the applied event layout and
+// team positions only. Choosing the layout and positions happens in
+// 管理 → 本场布局 (StageSetup), never here.
+function EventView({ ws }: { ws?: string }) {
+  const { t } = useTranslation();
+  const route = useHashRoute();
+  // D-R01: the applied stage from the big screen projection, the same
+  // source the fullscreen screen and the Kiosk read.
+  const stage = useStage(ws);
+  const configured = findLayout(stage.data?.stage_layout)?.id ?? null;
+  // 比赛中 (live screen) or 赛前检查 (is every seat on the LAN?).
+  const precheck = route.params.get("mode") === "precheck";
+  const q = (extra: Record<string, string>) => {
+    const p = new URLSearchParams(extra);
+    if (ws) p.set("ws", ws);
+    return p.toString();
+  };
+  return (
+    <div className="flex h-[calc(100vh-4.25rem)] min-h-[560px] flex-col gap-2" data-testid="view-event" data-configured={configured ?? ""}>
+      <div className="flex flex-wrap items-center gap-2 text-xs" data-testid="event-layout-status">
+        <div className="flex gap-1" role="tablist" aria-label={t("proto.precheck.modes")}>
+          {(["live", "precheck"] as const).map((m) => (
+            <button
+              key={m}
+              type="button"
+              role="tab"
+              aria-selected={precheck === (m === "precheck")}
+              className={cn("inline-flex h-7 items-center rounded px-2.5 text-xs", precheck === (m === "precheck") ? "bg-bg-3 text-slate-100" : "text-slate-400 hover:bg-bg-2")}
+              onClick={() => route.go("/event", m === "precheck" ? { mode: m } : {})}
+              data-testid={`event-mode-${m}`}
+            >
+              {t(`proto.precheck.mode.${m}`)}
+            </button>
           ))}
-        </nav>
-        <div className="ml-auto flex flex-wrap items-center gap-2">
-          <Select
-            testId="language-select"
-            label={t("common.language")}
-            value={i18n.language}
-            onValueChange={changeLanguage}
-            options={LANGUAGES.map((l: Language) => ({ value: l, label: t(`common.languages.${l}`) }))}
-          />
-          {role ? <Badge testId="role-badge">{t(`common.roles.${role}` as "common.roles.viewer")}</Badge> : null}
-          <span className="text-xs text-slate-400" data-testid="signed-in">{t("common.signedInAs", { name: session.data?.username ?? "" })}</span>
-          <Button size="sm" variant="ghost" data-testid="logout" onClick={guarded(() => logout.mutate())}>
-            <LogOut className="h-3.5 w-3.5" aria-hidden />
-            {t("common.signOut")}
-          </Button>
         </div>
-      </header>
-      <main className="mx-auto w-full max-w-6xl flex-1 space-y-3 p-4">
-        <p className="text-xs text-slate-500" data-testid="prototype-notice">{t("common.prototypeNotice")}</p>
-        {ws && current === "config" ? <ConfigPage key={scope} ws={ws} onDirty={setDirty} /> : null}
-        {ws && current === "identity" ? <IdentityPage key={scope} ws={ws} canDecide={canConfig} /> : null}
-        {current === "settings" ? <SettingsPage /> : null}
-      </main>
+        {stage.isLoading ? null : configured ? (
+          <span className="rounded border border-sky-500/50 px-1.5 py-0.5 text-sky-300" title={t("proto.event.configuredSource")} data-testid="event-configured">
+            {t("proto.event.configured", { name: t(`proto.layouts.${configured}` as "proto.layouts.match-5v5") })}
+          </span>
+        ) : (
+          <span className="text-slate-400" data-testid="event-not-configured">
+            {t("proto.event.notConfigured")}
+          </span>
+        )}
+        <div className="ml-auto flex flex-wrap gap-1">
+          <a className="inline-flex h-7 items-center gap-1 rounded border border-bg-3 px-2 text-xs text-slate-300 hover:bg-bg-2" href={`#/screen/tournament?${q({})}`} data-testid="open-screen-tournament">
+            <Maximize className="h-3.5 w-3.5" aria-hidden />
+            {t("proto.event.openTournament")}
+          </a>
+          <a className="inline-flex h-7 items-center gap-1 rounded border border-bg-3 px-2 text-xs text-slate-300 hover:bg-bg-2" href={`#/screen/infra?${q({})}`} data-testid="open-screen-infra">
+            <Maximize className="h-3.5 w-3.5" aria-hidden />
+            {t("proto.event.openInfra")}
+          </a>
+          <a className="inline-flex h-7 items-center gap-1 rounded border border-bg-3 px-2 text-xs text-slate-300 hover:bg-bg-2" href={`#/screen/ping?${q({})}`} data-testid="open-screen-ping">
+            <Maximize className="h-3.5 w-3.5" aria-hidden />
+            {t("proto.event.openPing")}
+          </a>
+        </div>
+      </div>
+      <div className="min-h-0 flex-1 overflow-hidden rounded-md border border-bg-3">
+        <TimeProvider locked>{precheck ? <ReadinessBoard ws={ws} /> : <TournamentScreen ws={ws} />}</TimeProvider>
+      </div>
     </div>
   );
 }

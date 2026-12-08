@@ -4,6 +4,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -18,10 +19,12 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect/sched"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/config"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/dhcp"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/httpapi"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ingest/prom"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/iperf"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/live"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/players"
@@ -64,13 +67,18 @@ type App struct {
 	Live *live.Composer
 	// ConfigSvc and Exec are the configuration transactions (V2.0-C
 	// C2-C4); Loaded tracks the revision each runtime module loaded.
-	ConfigSvc       *wsconfig.Service
-	Exec            *wsconfig.Executor
+	ConfigSvc *wsconfig.Service
+	Exec      *wsconfig.Executor
+	// DHCP and IPerf are the operator diagnostics (V2.0-D F01; IPerf nil
+	// when iperf_path is empty).
+	DHCP            *dhcp.Service
+	IPerf           *iperf.Runner
 	Loaded          wsconfig.Tracker
 	last            lastApplied
 	windowSync      func(context.Context, []ping.Config, time.Time) error
 	invCache        versionCache
 	infraCache      versionCache
+	eventWANCache   versionCache
 	health          healthState
 	healthWake      chan struct{}
 	collectionSched *sched.Scheduler
@@ -170,7 +178,14 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 				}
 				targetDir = &d
 			}
-			a.Infra = infra.NewRuntime(infra.Options{Reader: infraClient, Store: infra.InventoryStore{Store: store},
+			// WAN history (D-F01) has its own client: a 7 d read never
+			// takes a refresh's request slots.
+			historyClient, err := prom.NewClient(cfg.PrometheusURL, infra.ClientLimits())
+			if err != nil {
+				closeAll()
+				return nil, err
+			}
+			a.Infra = infra.NewRuntime(infra.Options{Reader: infraClient, History: historyClient, Store: infra.InventoryStore{Store: store},
 				Attributor: infra.StoreAttributor{Store: store}, TargetDir: targetDir,
 				Interval: cfg.InfraRefreshInterval.D(), Logger: logger})
 		}
@@ -197,6 +212,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 		a.Topology.FDB = a.Collection
 	}
 	a.newConfig()
+	a.newDiagnostics()
 	a.Exec.Drivers = a.configDrivers()
 	var playersView httpapi.PlayersView
 	if a.Players != nil {
@@ -208,8 +224,9 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 		topoView, topoLog = a.Topology, a.TopologyLog
 	}
 	var infraView httpapi.InfraView
+	var wanHistory func(context.Context, string, infra.WANHistoryRequest, bool) (json.RawMessage, error)
 	if a.Infra != nil {
-		infraView = a.Infra
+		infraView, wanHistory = a.Infra, a.Infra.WANHistory
 	}
 	var pingView httpapi.PingView
 	if a.Ping != nil {
@@ -225,6 +242,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 		Logger: logger, AllowedOrigins: cfg.AllowedOrigins, AllowedHosts: cfg.AllowedHosts, SecureCookies: cfg.SecureCookies,
 		Ready: a.ready, Collection: collection, Infra: infraView, Ping: pingView, Custom: a.Custom, History: a.History,
 		Players: playersView, Topology: topoView, TopologyLog: topoLog, Config: a.ConfigSvc,
+		DHCP: a.DHCP, IPerf: a.IPerf, IPerfSettings: a.iperfSettings, WANHistory: wanHistory,
 		Live: a.Live, SSE: httpapi.SSEOptions{
 			MaxConnections: cfg.SSEMaxConnections, MaxPerPrincipal: cfg.SSEMaxPerPrincipal,
 			MaxPerWorkspace: cfg.SSEMaxPerWorkspace, MaxEventBytes: cfg.SSEMaxEventBytes,
@@ -368,6 +386,9 @@ func (a *App) Serve(ctx context.Context, ready func(addr string)) error {
 	if a.Live != nil {
 		// End the event streams first: Shutdown waits for active requests.
 		a.Live.Close()
+	}
+	if a.IPerf != nil {
+		a.IPerf.Shutdown() // a running test is stopped, never left behind
 	}
 	shutdown, cancel := context.WithTimeout(context.Background(), a.Config.ShutdownTimeout.D())
 	defer cancel()

@@ -18,3 +18,59 @@ body {
     animation: none !important;
   }
 }
+
+/* V1 Ping wall columns (librenms+grafana/bigscreen/ping/ping.css). */
+.ping-wall {
+  grid-template-columns: minmax(0, 1fr);
+}
+@media (min-width: 481px) {
+  .ping-wall {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (min-width: 721px) {
+  .ping-wall {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (min-width: 1051px) {
+  .ping-wall {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@media (min-width: 1600px) {
+  .ping-wall {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+}
+/* uPlot legend in the dark theme. */
+.uplot .u-legend {
+  font-size: 11px;
+  color: #cbd5e1;
+  /* Fixed single line: hover values never change the panel height. */
+  display: block;
+  /* uPlot sizes its root to min-content: a zero width keeps the one-line
+     legend from widening the chart; min-width fills the plot width. */
+  width: 0;
+  min-width: 100%;
+  height: 18px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-align: left;
+}
+.uplot .u-legend tr {
+  display: inline-flex;
+  margin-right: 0.75rem;
+}
+.uplot .u-legend th,
+.uplot .u-legend td {
+  padding: 0 0.25rem 0 0;
+  font-variant-numeric: tabular-nums;
+}
+.uplot .u-legend .u-marker {
+  width: 0.8em;
+  height: 0.8em;
+}
+.uplot .u-select {
+  background: rgba(56, 189, 248, 0.15);
+}

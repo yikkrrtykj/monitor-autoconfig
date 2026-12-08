@@ -8,16 +8,18 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/dhcp"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/infra"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/iperf"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/players"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/topology"
-	"github.com/yikkrrtykj/monitor-autoconfig/internal/v1import"
 )
 
 // Check statuses.
@@ -221,16 +223,25 @@ func Preflight(ws string, base Aggregate, baseRevision int, generation int64, ca
 		fail("basics.event_name", "event_name_too_long", nil)
 	}
 
-	// Big screen: frozen V1 stage layouts, its own language.
+	// Big screen: the event layout (any stage layout, decided on site), the
+	// teams' order on that stage (stage_groups: the layout's rows, teams
+	// permuted) and its own language.
 	bs := cand.Bigscreen
+	bsLayout, bsKnown := players.LayoutByID(bs.Layout)
 	switch {
 	case bs.Language != "zh-CN" && bs.Language != "en-US":
 		fail("bigscreen.language", "unsupported_language", nil)
-	case bs.Layout != "" && v1import.StageLayouts[bs.Layout] == nil:
+	case bs.Layout != "" && !bsKnown:
 		add("bigscreen.layout", CheckFail, "stage_layout_unknown", map[string]any{"layout": bs.Layout})
 	default:
 		if err := checkStageGroups(bs.StageGroups); err != nil {
 			fail("bigscreen.stage_groups", "stage_groups_invalid", err)
+		} else if bsKnown && len(bs.StageGroups) > 0 {
+			if err := bsLayout.CheckRows(bs.StageGroups); err != nil {
+				fail("bigscreen.stage_groups", "stage_groups_layout_mismatch", err)
+			} else {
+				add("bigscreen", CheckPass, "", nil)
+			}
 		} else {
 			add("bigscreen", CheckPass, "", nil)
 		}
@@ -326,6 +337,23 @@ func Preflight(ws string, base Aggregate, baseRevision int, generation int64, ca
 				fail("monitor.players", "players_invalid", err)
 			} else {
 				add("monitor.players", CheckPass, "", nil)
+				// D-R03: with player monitoring on, the seat runtime and the
+				// event screen must show the same stage, or seats land in
+				// teams the screen does not draw (or draws elsewhere). An
+				// unset order on either side is the layout's physical
+				// default. A mismatch blocks Apply; the stage editor writes
+				// both sides in one draft, so they are applied atomically.
+				if pc.Enabled && bs.Layout == "" {
+					add("monitor.players.layout", CheckWarn, "players_stage_unset", map[string]any{"players": pc.Layout.ID})
+				} else if pc.Enabled && bsKnown {
+					want := bs.StageGroups
+					if len(want) == 0 {
+						want = bsLayout.Groups
+					}
+					if pc.Layout.ID != bs.Layout || !reflect.DeepEqual(pc.Rows, want) {
+						add("monitor.players.layout", CheckFail, "players_stage_mismatch", map[string]any{"bigscreen": bs.Layout, "players": pc.Layout.ID})
+					}
+				}
 				for _, e := range pc.Static {
 					playerAddrs = append(playerAddrs, e.Address)
 				}
@@ -349,6 +377,60 @@ func Preflight(ws string, base Aggregate, baseRevision int, generation int64, ca
 		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil {
 			fail("integrations."+name, "integration_url_invalid", nil)
 		}
+	}
+	// Diagnostics (V2.0-D F01/R08): read on request, validated here.
+	d := cand.Diagnostics.DHCP
+	if d.Kind != "" {
+		codes := dhcp.ValidateConfig(dhcp.Config{
+			Kind:                d.Kind,
+			Address:             d.Address,
+			Port:                d.Port,
+			URL:                 d.URL,
+			Credentials:         dhcp.Credentials{Username: d.Username},
+			SSHHostKey:          d.SSHHostKey,
+			SSHLegacyAlgorithms: d.SSHLegacyAlgorithms,
+			RefreshSeconds:      d.RefreshSeconds,
+		})
+		if len(codes) > 0 {
+			for _, c := range codes {
+				fail("diagnostics.dhcp", c, nil)
+			}
+		} else {
+			switch d.Kind {
+			case dhcp.KindCiscoTelnet:
+				if len(d.Password) == 0 {
+					add("diagnostics.dhcp", CheckWarn, "dhcp_password_not_set", nil)
+				} else {
+					add("diagnostics.dhcp", CheckPass, "", nil)
+				}
+			case dhcp.KindCiscoSSH:
+				warns := false
+				if len(d.Password) == 0 {
+					add("diagnostics.dhcp", CheckWarn, "dhcp_password_not_set", nil)
+					warns = true
+				}
+				if strings.TrimSpace(d.SSHHostKey) == "" {
+					add("diagnostics.dhcp", CheckWarn, dhcp.ErrHostKeyUntrusted, nil)
+					warns = true
+				}
+				if d.SSHLegacyAlgorithms {
+					add("diagnostics.dhcp", CheckWarn, "dhcp_ssh_legacy_algorithms_enabled", nil)
+					warns = true
+				}
+				if !warns {
+					add("diagnostics.dhcp", CheckPass, "", nil)
+				}
+			default:
+				add("diagnostics.dhcp", CheckPass, "", nil)
+			}
+		}
+	}
+	if codes := iperf.ValidateSettings(cand.Diagnostics.IPerf); len(codes) > 0 {
+		for _, c := range codes {
+			fail("diagnostics.iperf", c, nil)
+		}
+	} else if cand.Diagnostics.IPerf.Enabled && cand.Diagnostics.IPerf.AllowInternal {
+		add("diagnostics.iperf", CheckWarn, "iperf_internal_allowed", nil)
 	}
 	if cand.Notifications.Feishu.Enabled {
 		add("notifications", CheckNotApplicable, "notification_runtime_in_v2_0_e", nil)
@@ -542,6 +624,7 @@ var ModuleOf = map[string][]string{
 	"business_vlan": {"projection"},
 	"integrations":  {},
 	"notifications": {},
+	"diagnostics":   {},
 }
 
 func impactOf(base, cand Aggregate, d Diff, _ []string) Impact {

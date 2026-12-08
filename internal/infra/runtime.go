@@ -52,7 +52,10 @@ func (c ISPConfig) Manual() ManualMetadata {
 // Options configures the runtime.
 type Options struct {
 	Reader Reader
-	Store  InventoryPersistence
+	// History is the range access of WAN history reads (nil disables
+	// them; V2.0-D F01).
+	History RangeReader
+	Store   InventoryPersistence
 	// Attributor resolves the B0 bindings of device metrics; nil binds
 	// nothing (no device metric is attributed).
 	Attributor Attributor
@@ -131,6 +134,8 @@ type Runtime struct {
 
 	refreshes, failures, skipped atomic.Int64
 	redactKey                    []byte
+	// histSem bounds concurrent WAN history reads process wide.
+	histSem chan struct{}
 
 	commitHook func(stage string) // optional test hook around commit boundaries
 }
@@ -233,6 +238,7 @@ func NewRuntime(o Options) *Runtime {
 		o:              o,
 		ws:             map[string]*wsState{},
 		redactKey:      key,
+		histSem:        make(chan struct{}, WANHistoryMaxInFlight),
 		claims:         map[string]map[string]bool{},
 		addrClaims:     map[string]map[string]bool{},
 		wirelessClaims: map[string]map[string]bool{},
@@ -1297,7 +1303,11 @@ func (r *Runtime) fetchDue(ctx context.Context, st *wsState, qs map[string][]Que
 		}
 		dd := st.cache[d]
 		key := queriesKey(list)
-		if dd != nil && dd.key == key && dd.err != "budget_exceeded" && now.Sub(dd.at) < Cadence(d) && !dd.at.After(now) {
+		// A domain is due once its cadence elapsed, less half a refresh
+		// tick: tick start times jitter, and a cadence equal to the tick
+		// (gateway 5s) must not slip to every other tick, which would let
+		// its sample-age validity lapse between refreshes (V2.0-D).
+		if dd != nil && dd.key == key && dd.err != "budget_exceeded" && now.Sub(dd.at) < Cadence(d)-r.o.Interval/2 && !dd.at.After(now) {
 			continue
 		}
 		due[d] = true

@@ -65,8 +65,12 @@ export function useLogout() {
     mutationFn: () => api<void>("POST", "/api/v2/auth/logout"),
     onSettled: () => {
       setCsrf(null);
-      qc.clear();
+      // The session query is kept (set to null) so every observer of it
+      // re-renders to the sign-in page; everything else is dropped.
       qc.setQueryData(["session"], null);
+      const others = { predicate: (q: { queryKey: readonly unknown[] }) => q.queryKey[0] !== "session" };
+      void qc.cancelQueries(others);
+      qc.removeQueries(others);
     },
   });
 }
