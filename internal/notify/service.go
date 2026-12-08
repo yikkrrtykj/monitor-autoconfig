@@ -411,7 +411,14 @@ func (s *Service) Test(ctx context.Context, ws, actor string, now time.Time) (De
 		}
 	}
 	if s.Audit != nil {
-		s.Audit(ctx, actor, ws, "notification.test", id, d.State, map[string]any{"error": d.LastError})
+		// The request is audited as success when it was recorded and not
+		// failed (sent, or suppressed by shadow mode / a disabled channel);
+		// the delivery state is in the detail.
+		result := "success"
+		if d.State == DeliveryFailed || d.State == DeliveryPending {
+			result = "failure"
+		}
+		s.Audit(ctx, actor, ws, "notification.test", id, result, map[string]any{"state": d.State, "error": d.LastError})
 	}
 	return d, nil
 }

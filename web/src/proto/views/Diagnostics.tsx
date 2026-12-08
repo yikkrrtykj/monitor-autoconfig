@@ -10,6 +10,7 @@ import { flatten, outages as findOutages, useHistory, windowOf } from "@/live/hi
 import type { PlayersView } from "@/live/readiness";
 import { useStage } from "@/live/tournament";
 import { DataState } from "./Bigscreen";
+import { AlertsPanel } from "./Alerts";
 import { DHCPPanel, IPerfPanel } from "./DiagTools";
 
 // Diagnostics: the V1 latency query (team / seat → latency and
@@ -141,6 +142,7 @@ export function DiagnosticsView({ ws }: { ws?: string }) {
         {body}
       </Panel>
       <div className="grid content-start gap-2">
+        <AlertsPanel ws={ws} />
         <DHCPPanel ws={ws} />
         <IPerfPanel ws={ws} />
       </div>

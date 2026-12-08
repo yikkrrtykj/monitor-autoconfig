@@ -381,7 +381,14 @@ func TestServiceShadowNeverSends(t *testing.T) {
 	at := h.ticks(t, t0, 90)
 	h.sigs = []Signal{sig("core", CategoryInfra, StatusOK)}
 	h.ticks(t, at, 70)
+	var audited []string
+	h.svc.Audit = func(_ context.Context, actor, ws, action, object, result string, detail map[string]any) {
+		audited = append(audited, action+"|"+result+"|"+detail["state"].(string))
+	}
 	d, err := h.svc.Test(context.Background(), "ws1", "admin", at)
+	if len(audited) != 1 || audited[0] != "notification.test|success|suppressed_shadow" {
+		t.Fatalf("audit: %v", audited)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
