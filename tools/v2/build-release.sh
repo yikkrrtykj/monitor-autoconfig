@@ -76,7 +76,7 @@ if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
 fi
 export SOURCE_DATE_EPOCH TZ=UTC LC_ALL=C
 COMMIT="$(git -C "$ROOT" rev-parse HEAD)"
-TREE_SHA="$(git -C "$ROOT" rev-parse HEAD^{tree})"
+TREE_SHA="$(git -C "$ROOT" rev-parse 'HEAD^{tree}')"
 SCHEMA_VERSION="$(find "${ROOT}/internal/storage/migrations" -maxdepth 1 -type f -name '*.sql' | wc -l | tr -d '[:space:]')"
 
 expand_template() {
