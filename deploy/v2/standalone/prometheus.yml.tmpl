@@ -1,0 +1,357 @@
+# Monitor V2 Standalone Prometheus configuration (E-R01).
+# V2 sampling cadences apply immediately (ISP 1s, infra/custom/player 2s, AP 5s);
+# target lists are populated exclusively via V2 file_sd directories under @TARGETS@.
+global:
+  scrape_interval: 10s
+  evaluation_interval: 10s
+
+rule_files:
+  - "@ETC@/prometheus/monitor-v2.rules.yml"
+
+scrape_configs:
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["@PROM_LISTEN@"]
+        labels:
+          app: "prometheus"
+
+  - job_name: "blackbox-exporter"
+    static_configs:
+      - targets: ["@BLACKBOX_LISTEN@"]
+
+  - job_name: "snmp-exporter"
+    static_configs:
+      - targets: ["@SNMP_LISTEN@"]
+
+  - job_name: "infra-isp-ping"
+    scrape_interval: 1s
+    scrape_timeout: 900ms
+    metrics_path: /probe
+    params:
+      module: [icmp]
+    static_configs:
+      - targets: []
+    file_sd_configs:
+      - files:
+          - "@TARGETS@/infra/v2-infra-isp-ping-*.json"
+        refresh_interval: 10s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [display_name]
+        target_label: instance
+      - source_labels: [__param_target]
+        target_label: target_ip
+      - target_label: __address__
+        replacement: "@BLACKBOX_LISTEN@"
+
+  - job_name: "infra-core-ping"
+    scrape_interval: 2s
+    scrape_timeout: 1800ms
+    metrics_path: /probe
+    params:
+      module: [icmp]
+    static_configs:
+      - targets: []
+    file_sd_configs:
+      - files:
+          - "@TARGETS@/infra/v2-infra-core-ping-*.json"
+        refresh_interval: 10s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [display_name]
+        target_label: instance
+      - source_labels: [__param_target]
+        target_label: target_ip
+      - target_label: __address__
+        replacement: "@BLACKBOX_LISTEN@"
+
+  - job_name: "infra-dist-ping"
+    scrape_interval: 2s
+    scrape_timeout: 1800ms
+    metrics_path: /probe
+    params:
+      module: [icmp]
+    static_configs:
+      - targets: []
+    file_sd_configs:
+      - files:
+          - "@TARGETS@/infra/v2-infra-dist-ping-*.json"
+        refresh_interval: 10s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [display_name]
+        target_label: instance
+      - source_labels: [__param_target]
+        target_label: target_ip
+      - target_label: __address__
+        replacement: "@BLACKBOX_LISTEN@"
+
+  - job_name: "infra-fw-ping"
+    scrape_interval: 2s
+    scrape_timeout: 1800ms
+    metrics_path: /probe
+    params:
+      module: [icmp]
+    static_configs:
+      - targets: []
+    file_sd_configs:
+      - files:
+          - "@TARGETS@/infra/v2-infra-fw-ping-*.json"
+        refresh_interval: 10s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [display_name]
+        target_label: instance
+      - source_labels: [__param_target]
+        target_label: target_ip
+      - target_label: __address__
+        replacement: "@BLACKBOX_LISTEN@"
+
+  - job_name: "infra-fw-unit-ping"
+    scrape_interval: 2s
+    scrape_timeout: 1800ms
+    metrics_path: /probe
+    params:
+      module: [icmp]
+    static_configs:
+      - targets: []
+    file_sd_configs:
+      - files:
+          - "@TARGETS@/infra/v2-infra-fw-unit-ping-*.json"
+        refresh_interval: 10s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [display_name]
+        target_label: instance
+      - source_labels: [__param_target]
+        target_label: target_ip
+      - target_label: __address__
+        replacement: "@BLACKBOX_LISTEN@"
+
+  - job_name: "infra-srv-ping"
+    scrape_interval: 2s
+    scrape_timeout: 1800ms
+    metrics_path: /probe
+    params:
+      module: [icmp]
+    static_configs:
+      - targets: []
+    file_sd_configs:
+      - files:
+          - "@TARGETS@/infra/v2-infra-srv-ping-*.json"
+        refresh_interval: 10s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [display_name]
+        target_label: instance
+      - source_labels: [__param_target]
+        target_label: target_ip
+      - target_label: __address__
+        replacement: "@BLACKBOX_LISTEN@"
+
+  # AP ICMP stays manual/opt-in only; V2 AP auto-publication remains OFF.
+  - job_name: "infra-ap-ping"
+    scrape_interval: 5s
+    scrape_timeout: 4s
+    metrics_path: /probe
+    params:
+      module: [icmp]
+    static_configs:
+      - targets: []
+    file_sd_configs:
+      - files:
+          - "@TARGETS@/ap/*.json"
+        refresh_interval: 60s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [display_name]
+        target_label: instance
+      - source_labels: [__param_target]
+        target_label: target_ip
+      - target_label: __address__
+        replacement: "@BLACKBOX_LISTEN@"
+
+  - job_name: "player-ping"
+    scrape_interval: 2s
+    scrape_timeout: 1800ms
+    metrics_path: /probe
+    params:
+      module: [icmp]
+    static_configs:
+      - targets: []
+    file_sd_configs:
+      - files:
+          - "@TARGETS@/players/*.json"
+        refresh_interval: 10s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - source_labels: [__param_target]
+        regex: '\d+\.\d+\.\d+\.(\d+)'
+        target_label: ip_last
+        replacement: '${1}'
+      - target_label: __address__
+        replacement: "@BLACKBOX_LISTEN@"
+
+  - job_name: "custom-ping"
+    scrape_interval: 2s
+    scrape_timeout: 1800ms
+    metrics_path: /probe
+    params:
+      module: [icmp]
+    static_configs:
+      - targets: []
+    file_sd_configs:
+      - files:
+          - "@TARGETS@/custom/*.json"
+        refresh_interval: 10s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__address__]
+        target_label: target_ip
+      - source_labels: [custom_id]
+        target_label: instance
+      - action: labeldrop
+        regex: display_name|custom_group
+      - target_label: __address__
+        replacement: "@BLACKBOX_LISTEN@"
+
+  - job_name: "firewall-snmp"
+    scrape_interval: 10s
+    metrics_path: /snmp
+    params:
+      auth: [global]
+      module: [if_mib]
+    static_configs:
+      - targets: []
+    file_sd_configs:
+      - files:
+          - "@TARGETS@/snmp/v2-firewall-snmp-*.json"
+        refresh_interval: 30s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: "@SNMP_LISTEN@"
+
+  - job_name: "infra-fw-snmp"
+    scrape_interval: 600s
+    metrics_path: /snmp
+    params:
+      auth: [global]
+      module: [system_uptime]
+    static_configs:
+      - targets: []
+    file_sd_configs:
+      - files:
+          - "@TARGETS@/snmp/v2-infra-fw-snmp-*.json"
+        refresh_interval: 60s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [display_name]
+        target_label: instance
+      - source_labels: [__param_target]
+        target_label: target_ip
+      - target_label: __address__
+        replacement: "@SNMP_LISTEN@"
+
+  - job_name: "infra-fw-ha-snmp"
+    scrape_interval: 60s
+    metrics_path: /snmp
+    params:
+      auth: [global]
+      module: [hillstone_ha]
+    static_configs:
+      - targets: []
+    file_sd_configs:
+      - files:
+          - "@TARGETS@/snmp/v2-infra-fw-ha-snmp-*.json"
+        refresh_interval: 60s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [display_name]
+        target_label: instance
+      - source_labels: [__param_target]
+        target_label: target_ip
+      - target_label: __address__
+        replacement: "@SNMP_LISTEN@"
+
+  - job_name: "infra-switch-ifmib"
+    scrape_interval: 30s
+    metrics_path: /snmp
+    params:
+      auth: [global]
+      module: [if_mib, if_stack]
+    static_configs:
+      - targets: []
+    file_sd_configs:
+      - files:
+          - "@TARGETS@/snmp/v2-infra-switch-ifmib-*.json"
+        refresh_interval: 60s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [display_name]
+        target_label: instance
+      - source_labels: [__param_target]
+        target_label: target_ip
+      - target_label: __address__
+        replacement: "@SNMP_LISTEN@"
+
+  - job_name: "infra-switch-snmp"
+    scrape_interval: 600s
+    metrics_path: /snmp
+    params:
+      auth: [global]
+      module: [system_uptime]
+    static_configs:
+      - targets: []
+    file_sd_configs:
+      - files:
+          - "@TARGETS@/snmp/v2-infra-switch-snmp-*.json"
+        refresh_interval: 60s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [display_name]
+        target_label: instance
+      - source_labels: [__param_target]
+        target_label: target_ip
+      - target_label: __address__
+        replacement: "@SNMP_LISTEN@"
+
+  - job_name: "infra-switch-resources"
+    scrape_interval: 120s
+    metrics_path: /snmp
+    params:
+      auth: [global]
+      module: [cisco_resources]
+    static_configs:
+      - targets: []
+    file_sd_configs:
+      - files:
+          - "@TARGETS@/snmp/v2-infra-switch-resources-*.json"
+        refresh_interval: 60s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [display_name]
+        target_label: instance
+      - source_labels: [__param_target]
+        target_label: target_ip
+      - target_label: __address__
+        replacement: "@SNMP_LISTEN@"

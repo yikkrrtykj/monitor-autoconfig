@@ -2,214 +2,170 @@
 
 [简体中文](INSTALL.zh-CN.md)
 
-This manual covers the V2.0 offline release packages (`monitor-v2-<version>-linux-<amd64|arm64>.tar.gz`). The V1 stack (`librenms+grafana/`) and its company deployment runbook are documented elsewhere. No V2 script changes V1 files, the V1 database or the V1 Auto Delete switches, which stay `true / true / true / false`.
+This manual covers V2.0 offline release packages (`monitor-v2-<version>-linux-<amd64|arm64>.tar.gz`). The V1 stack (`librenms+grafana/`) and its company deployment runbook are separate. No V2 script mutates V1 files, the V1 database, or the V1 Auto Delete switches (which remain `true / true / true / false`).
 
-> Release status: V2.0 RC still needs Owner acceptance. The 72-hour shadow run and the field acceptance are RC/production gates. Until both pass, **PRODUCTION HOLD** applies and the production entry must not be switched.
+> Release status: **V2.0 RC OWNER ACCEPTANCE PENDING** and **PRODUCTION HOLD** remain active until the 72-hour stability qualification and Owner acceptance complete. Do not switch production entry points.
 
-## 1. Prerequisites
+## 1. Deployment Modes and Bundled Components
 
-- Linux on amd64 or arm64 with systemd, `bash`, `sha256sum`, `runuser` and `useradd`. `curl` is used for the readiness check; if it is missing, the check is skipped.
-- No Internet access is needed. The binary is static, the frontend is embedded, and installation downloads nothing.
-- V2 listens on loopback only (default `127.0.0.1:8080`). Reach it through an SSH tunnel or an approved local reverse proxy.
-- When V2 shares Prometheus with V1, `prometheus_url` must be a loopback address.
+V2 supports two explicit deployment modes:
 
-## 2. Verify and install
+- **Standalone (`--mode standalone`, recommended for fresh hosts)**: Self-contained full monitoring stack requiring zero V1 directories or Docker. Release packages bundle pinned, SHA-256-verified binaries and configs:
+  - `monitor` and `v2soak` (`CGO_ENABLED=0` static Go binaries with embedded web UI)
+  - Prometheus `2.53.1` (plus `promtool`, bound to loopback with `--web.enable-lifecycle` and `--web.enable-admin-api`)
+  - Blackbox Exporter `0.25.0` (with systemd `CAP_NET_RAW` ICMP capabilities)
+  - SNMP Exporter `0.26.0` (loads bundled `snmp/upstream.yml`, `snmp/modules.yml`, and `snmp/auth.yml`)
+- **Shadow (default / `--mode shadow`)**: Parallel read-only observation sharing V1's loopback Prometheus. Writes into V1 directories are strictly forbidden and Standalone exporter units are not installed.
+
+## 2. Prerequisites
+
+- Linux `amd64` or `arm64` with `systemd`, `bash`, `sha256sum`, `flock`, `runuser`, `useradd`, and `curl`. Optional `iperf3` enables on-demand operator diagnostics (if missing from `PATH`, install succeeds and iPerf remains cleanly disabled).
+- Zero Internet access needed at install time.
+- Monitor V2 and all Standalone exporters listen on loopback only (defaults: Monitor `127.0.0.1:8080`, Prometheus `127.0.0.1:19090`, Blackbox `127.0.0.1:19115`, SNMP Exporter `127.0.0.1:19116`). Reach the UI over an SSH tunnel or approved local reverse proxy.
+
+## 3. Verify and Install
 
 ```bash
 sha256sum -c SHA256SUMS-<version>
 tar -xzf monitor-v2-<version>-linux-amd64.tar.gz
 cd monitor-v2-<version>-linux-amd64
-sudo ./deploy/install.sh
+
+# Standalone full stack (recommended on fresh hosts):
+sudo ./deploy/install.sh --mode standalone
+
+# Shadow parallel observer mode:
+# sudo ./deploy/install.sh --mode shadow
 ```
 
 The installer:
 
-1. Verifies every file against the package `SHA256SUMS` and stops on any mismatch.
-2. Creates the system user `monitor-v2` and these directories:
-   - `/opt/monitor-v2/releases/<version>` for programs.
-   - `/etc/monitor-v2` for configuration (0750).
-   - `/var/lib/monitor-v2` for data (0700).
-3. Writes `/etc/monitor-v2/config.json` only if it does not exist. The new configuration turns **shadow mode on**, listens on loopback and sets a 1 s Ping/Players compute interval.
-4. Installs the V2 sampling profile `/etc/monitor-v2/v2-scrape.env` (player Ping every 2 s). It is **not applied yet**; see section 7.
-5. Migrates the database, installs and starts `monitor-v2.service`, and waits for `/readyz`.
+1. Verifies package `SHA256SUMS` and rejects any path traversal.
+2. Acquires an exclusive `flock` on `/var/lib/monitor-v2/.deploy.lock` to serialize lifecycle operations.
+3. In Standalone mode, enforces that `prometheus`, `blackbox_exporter`, and `snmp_exporter` binaries are present in the package.
+4. Creates user `monitor-v2` and directories `/opt/monitor-v2/releases/<version>`, `/etc/monitor-v2` (0750), and `/var/lib/monitor-v2` (0700).
+5. Writes initial configuration files only when missing:
+   - **Standalone**: `/etc/monitor-v2/config.json` (`deploy_mode: "standalone"`, `shadow_mode: false`, `notifications_enabled: false`, loopback `prometheus_url: "http://127.0.0.1:19090"`, isolated target dirs under `/var/lib/monitor-v2/targets/{custom,players,infra,snmp}`, with **AP auto-publication OFF**); installs `monitor.json`, `infra.json`, `prometheus/prometheus.yml`, `prometheus/monitor-v2.rules.yml`, `blackbox/config.yml`, and `snmp/{upstream.yml,modules.yml,auth.yml}` (`0600` on `auth.yml`); validates config statically with `promtool check rules/config`, `blackbox_exporter --config.check`, and `snmp_exporter --dry-run`.
+   - **Shadow**: `/etc/monitor-v2/config.json` (`deploy_mode: "shadow"`, `shadow_mode: true`, `notifications_enabled: false`) and `/etc/monitor-v2/v2-scrape.env`.
+6. Migrates SQLite offline, runs read-only `monitor schema-check`, installs systemd unit(s) (4 units in Standalone), waits for loopback HTTP readiness, and logs to `/var/lib/monitor-v2/deploy.log`.
 
-Running the installer again is idempotent: the existing configuration, data and release stay as they are. If another version is installed, the installer tells you to use `upgrade.sh`.
+> Note: Fresh Standalone installs ship with a placeholder SNMP community (`CHANGE_ME_SNMP_COMMUNITY` in `/etc/monitor-v2/snmp/auth.yml`) and keep `notifications_enabled: false`. Configure real SNMP credentials and explicitly opt into `notifications_enabled: true` only when authorized.
 
-Useful options:
+Common options: `--mode standalone|shadow`, `--prefix`, `--etc`, `--data`, `--listen`, `--prom-listen`, `--blackbox-listen`, `--snmp-listen`, `--dry-run`.
 
-- `--prefix`, `--etc`, `--data` and `--listen` change the locations and listener.
-- `--dry-run` prints the actions without running them.
-
-Create the first administrator. The password is read from standard input.
+Create the initial admin account (password read from stdin):
 
 ```bash
 sudo -u monitor-v2 /opt/monitor-v2/current/bin/monitor user-create -config /etc/monitor-v2/config.json -username admin
-```
-
-```bash
 sudo -u monitor-v2 /opt/monitor-v2/current/bin/monitor user-grant -config /etc/monitor-v2/config.json -username admin -role admin
 ```
 
-## 3. Configuration
+## 4. Configuration Reference
 
-`/etc/monitor-v2/config.json` is a single JSON object, and unknown fields are rejected. The main fields:
+`/etc/monitor-v2/config.json` rejects unknown fields. Key options:
 
 | Field | Meaning |
 | --- | --- |
-| `shadow_mode` | Default `true`. A hard ban with three parts: **(1)** Feishu deliveries are only recorded as `suppressed_shadow`, and the process holds no HTTP sender. **(2)** Target and data directories must not be in a V1 location (`/etc/prometheus/targets`, `/var/lib/docker/volumes` or `librenms+grafana`). **(3)** `collection_enabled` needs `shadow_collection_approved`, the Owner-approved collection scope. Shadow mode cannot be turned off from the environment. |
-| `prometheus_url` | Prometheus on a loopback address. |
-| `monitor_enabled` / `infra_enabled` / `collection_enabled` | Runtime switches, all off by default. |
-| `monitor_refresh_interval` | Ping/Players compute interval, default 1 s. |
-| `notify_interval`, `notify_send_timeout`, `alert_max_rows` | Alert evaluation and delivery tick, timeout of one send, history bound. |
+| `deploy_mode` | `"shadow"` or `"standalone"`. Must align with `shadow_mode` (`shadow` requires `shadow_mode: true`; `standalone` requires `shadow_mode: false`). |
+| `shadow_mode` | Hard shadow ban: deliveries record as `suppressed_shadow`, no external Feishu HTTP traffic leaves the process, V1 directories are rejected, and Standalone target dirs stay disabled. |
+| `notifications_enabled` | Defaults to `false`. Real Feishu sends stay disabled even in Standalone mode unless explicitly set to `true` (recorded as `suppressed_disabled`). |
+| `prometheus_url` | Loopback Prometheus base URL. |
+| `monitor_infra_target_dir` / `infra_snmp_target_dir` | Standalone `file_sd` output directories for infrastructure ICMP and SNMP jobs (must be disjoint and non-V1). |
+| `infra_ap_target_dir` | Independent AP auto-publication remains OFF (`ap_target_publication_v2: false`); keep unset. |
+| `monitor_enabled` / `infra_enabled` / `collection_enabled` | Collector/evaluator toggles. |
 
-Workspace settings, such as Feishu and the Grafana link, are changed on the web Configuration page through draft, pre-flight and apply. Grafana is a read-only external link: set only `enabled` and `url`. A username, token or password fails pre-flight.
-
-## 4. Import from V1
-
-Both imports only read the V1 files and never write back.
+## 5. Read-Only V1 Import
 
 ```bash
 sudo -u monitor-v2 /opt/monitor-v2/current/bin/monitor import-v1 -config /etc/monitor-v2/config.json -workspace <ID> -name <name> -event-config <V1 event-config.yml>
+sudo -u monitor-v2 /opt/monitor-v2/current/bin/monitor import-v1-incidents -config /etc/monitor-v2/config.json -workspace <ID> -file <V1 incident JSON>
 ```
 
-```bash
-sudo -u monitor-v2 /opt/monitor-v2/current/bin/monitor import-v1-incidents -config /etc/monitor-v2/config.json -workspace <ID> -file <V1 incident store JSON>
-```
+Both imports strictly read V1 sources and never write back. Incident import enforces all bounds (≤1000 incidents, ≤64 KiB each, ≤200 events each, ≤16 MiB file) atomically.
 
-The incident import validates the whole file first and writes nothing if any incident is invalid. The limits are:
+## 6. Alerts, Feishu Safety Fencing, and Uncertain Deliveries
 
-- at most 1000 incidents;
-- at most 64 KiB per incident;
-- at most 200 events per incident;
-- at most 16 MiB per file.
+- Alert categories remain strictly separated: infrastructure, player Ping (notifications off by default), AP ICMP, and AP controller.
+- Sustained `sustain` triggers alerts and `recover` clears them; Unknown/Stale never counts as recovery and becomes `withdrawn`.
+- **Bounded concurrency & pre-send fencing**: Deliveries use atomic database lease claiming with crash recovery, bounded workers, pre-send Workspace lifecycle state/generation re-checks (`suppressed_lifecycle`), and SHA-256 webhook target fingerprint verification (`suppressed_target_changed`).
+- **`uncertain` state**: Send timeouts, cancellations, or malformed HTTP 200 responses after writing the request are classified as `uncertain` and are **never automatically retried** to avoid duplicate Feishu messages; operator acknowledgment clears uncertainty, and post-send persistence retries cleanly across transient DB locks.
 
-Importing an unchanged incident again does nothing. A changed incident is added as a new version; earlier versions are never overwritten. Imported incidents never enter the V2 alert events.
+## 7. Backup, Complete vs Partial Archives, and Delete Eligibility
 
-## 5. Alerts and Feishu
+- **Instance backups**: Encrypted and authenticated with `/var/lib/monitor-v2/keys` (`backup-create`, `backup-verify -dir <dir>`, `backup-restore -dir <dir> -target <path>`). Off-host backups must also securely store the `keys` directory.
+- **Single-Workspace archives (non-active Workspaces only)**:
+  - **Complete Archive (Standalone)**: Pass `-prom-data-dir /var/lib/monitor-v2/prometheus` (and optionally `-require-complete`) to capture single-Workspace isolated TSDB blocks via Prometheus `/api/v1/admin/tsdb/snapshot` alongside encrypted SQLite rows (`completeness: complete`, `metrics_included: 1`, `tsdb.tar.gz.enc` + `SHA256SUMS`). Use `archive-restore-drill -id <ID> -target <path> -prom-bin /opt/monitor-v2/current/bin/prometheus` to verify restored PromQL queries against real Prometheus.
+  - **Partial Archive (Shadow / shared TSDB)**: Records `completeness: partial`, `metrics_included: 0` when shared V1/Prometheus time series cannot be isolated to one Workspace.
+- **Strict `DeleteEligibility`**: Deleting history stays blocked (`archive_partial`, `archive_missing`, `archive_unverified`, `archive_drill_missing`, `archive_stale_generation`, etc.) until a complete verified archive for the current lifecycle generation passes its restore drill. V2 never auto-deletes history.
 
-- **Separate categories.** Alerts fall into four categories: infrastructure, player Ping, AP ICMP and AP controller.
-  - Player Ping is off by default and must be enabled explicitly. It never affects infrastructure health.
-  - AP ICMP and the controller status never stand for each other.
-- **Timing and deduplication.**
-  - A problem must last `sustain` seconds before it fires.
-  - A recovery needs `recover` seconds of OK. Unknown or stale periods never count towards a recovery.
-  - A long Unknown period is recorded as withdrawn, not as recovered.
-  - One problem is notified once, including across restarts.
-- **Retries and audit.** Failed deliveries are retried with backoff, up to 5 attempts within 10 minutes. Every test notification is audited.
-- **Testing.** **Never test with a production Feishu group.** In shadow mode a test is only recorded as `suppressed_shadow`.
-- **Webhook security.** The webhook accepts only an https URL on the official Feishu/Lark hosts, or a bot token. Tokens never appear in logs or pages.
+## 8. Scrape Profiles
 
-## 6. Backup, archive and restore
+- **Standalone**: Owns `/etc/monitor-v2/prometheus/prometheus.yml` directly (ISP 1s, infra/custom/player Ping 2s, AP 5s, SNMP 10s–600s) without `--v1-dir` or Docker:
+  ```bash
+  sudo /opt/monitor-v2/current/deploy/scrape-profile.sh plan
+  sudo /opt/monitor-v2/current/deploy/scrape-profile.sh apply
+  ```
+  `apply` runs `promtool check rules/config` and triggers Prometheus `/-/reload`. `revert` applies only to V1 overrides and is rejected in Standalone mode.
+- **Shadow**: Keeps `--v1-dir <V1 dir>` `plan` / `apply --confirm-cutover` (requiring `shadow_mode: false`) / `revert`.
 
-**Instance backups** are encrypted and authenticated.
+## 9. Upgrade, Pre-Stop Validation, and Tiered Rollback
 
-- Create one with `monitor backup-create`.
-- Verify one with `monitor backup-verify -dir <dir>`.
-- Restore one to an isolated path with `monitor backup-restore -dir <dir> -target <new path>`.
-
-Backups need `/var/lib/monitor-v2/keys`. When you keep backups on another host, store the key directory securely with them.
-
-**Workspace archives** cover one Workspace that is not active.
-
-1. Create the archive with `archive-create -workspace <ID>`.
-2. Check it with `archive-verify -id <archive id>`.
-3. Run an isolated restore drill with `archive-restore-drill -id <archive id> -target <new path>`.
-
-An archive holds only that Workspace's rows. Credentials are stripped, and the archive is encrypted and signed. Prometheus time series are shared by all Workspaces, so they are not included; the manifest states why.
-
-An archive removes `archive_missing` from the delete eligibility only when all of these hold:
-
-- it was verified;
-- its isolated restore drill passed;
-- it belongs to the current lifecycle generation.
-
-V2 never deletes history automatically.
-
-## 7. Sampling profile (after cut-over)
-
-V1 keeps its default player Ping sampling of 5 s. The V2 2 s profile is applied explicitly, and only after the Owner signs the cut-over.
+Both `upgrade.sh` and `rollback.sh` hold `.deploy.lock`, execute all pre-stop validation **before** calling `systemctl stop`, and probe `/readyz` against `effective_listen` from `config.json`:
 
 ```bash
-sudo /opt/monitor-v2/current/deploy/scrape-profile.sh plan --v1-dir <V1 directory>
-```
-
-```bash
-sudo /opt/monitor-v2/current/deploy/scrape-profile.sh apply --v1-dir <V1 directory> --confirm-cutover
-```
-
-- `apply` is refused in shadow mode.
-- `apply` loads the V2 profile with `--env-file` after the V1 `.env` and recreates the Prometheus and Bigscreen services. It never edits V1 files.
-- `revert` restores the V1 values.
-
-## 8. Upgrade and tiered rollback
-
-To upgrade, run this from the extracted new version:
-
-```bash
+# Run from extracted new release directory:
 sudo ./deploy/upgrade.sh
 ```
 
-The upgrade runs these steps:
+1. **Pre-stop check & online backup**: Runs read-only `monitor schema-check` with the new binary (never creating WAL/SHM/DB files), then runs online `backup-create` + `backup-verify`. Failures leave the live service running untouched.
+2. Stops unit(s), switches `previous`/`current`, migrates SQLite, refreshes Standalone rules/modules + unit files, starts unit(s), and verifies `effective_listen/readyz`.
 
-1. Verify the package.
-2. Take an authenticated backup online with the old version.
-3. Install the new release. The old one is kept as `previous`.
-4. Stop the service, migrate, start it, and check readiness.
-
-If the new version fails before it changes the schema, the program is rolled back automatically. If it fails after a schema change, the service stays stopped and the upgrade prints the data rollback command for an Owner decision.
+Tiered rollback:
 
 ```bash
 sudo /opt/monitor-v2/current/deploy/rollback.sh --level program
-```
-
-```bash
 sudo /opt/monitor-v2/current/deploy/rollback.sh --level data --backup <backup dir> --with-program
 ```
 
-- **Program rollback** is refused when the previous release cannot open the current schema.
-- **Data rollback** takes these steps:
-  1. Verify the backup.
-  2. Restore it to an isolated path.
-  3. Move the current database to `pre-rollback-<time>/`, where it is kept and never deleted.
-  4. Promote the restored copy.
+- `--level program` runs read-only `schema-check` with the target binary **before stopping services** and refuses if active schema exceeds target binary support.
+- `--level data` verifies the backup, stages an isolated restore in a sibling temp directory outside `DATA_DIR` on the same filesystem, and runs read-only `schema-check` on the staged copy **before stopping services**. After stopping, it preserves existing `monitor.db*` files inside `/var/lib/monitor-v2/pre-rollback-<timestamp>/` (never deleting them) before promoting the restored DB.
 
-Every action is logged in `/var/lib/monitor-v2/deploy.log`.
-
-## 9. Uninstall
+## 10. Uninstall
 
 ```bash
+# Default: removes binaries and all 4 systemd units; preserves data, keys, config, archives:
 sudo /opt/monitor-v2/current/deploy/uninstall.sh
+
+# Full purge (requires verified external backup outside DATA_DIR + hostname confirmation; exports .keys first):
+sudo /opt/monitor-v2/current/deploy/uninstall.sh --purge-data --backup <external verified backup> --confirm-host "$(hostname)"
 ```
 
-By default only the service and the program are removed. The configuration, database, keys, backups, archives and logs stay.
+## 11. Stability Acceptance (`v2soak`)
 
-A full purge needs all three of these options:
-
-- `--purge-data`;
-- `--backup <dir>`, a backup kept outside the data directory that verifies;
-- `--confirm-host <hostname>`.
-
-Before anything is removed, the purge copies the keys next to the backup.
-
-## 10. 72-hour stability acceptance
+`v2soak` is **fail-closed**: missing required evidence, missing auth/Prom credentials for live modes, sampling gaps, DB read errors, or unexpected process restarts yield `incomplete_evidence` or failure with a non-zero exit status.
 
 ```bash
-/opt/monitor-v2/current/bin/v2soak -url http://127.0.0.1:8080 -pid "$(systemctl show -p MainPID --value monitor-v2)" -data-dir /var/lib/monitor-v2 -duration 72h -out <new dir>
+MONITOR_SOAK_PASS='...' /opt/monitor-v2/current/bin/v2soak \
+  -mode standalone \
+  -url http://127.0.0.1:8080 \
+  -prom-url http://127.0.0.1:19090 \
+  -config /etc/monitor-v2/config.json \
+  -data-dir /var/lib/monitor-v2 \
+  -workspace <WorkspaceID> \
+  -username admin \
+  -password-env MONITOR_SOAK_PASS \
+  -pid "$(systemctl show -p MainPID --value monitor-v2)" \
+  -duration 72h \
+  -out <new output dir>
 ```
 
-The tool only reads. It samples:
+Key checks:
 
-- `/readyz`;
-- process memory, threads and open files;
-- database and WAL size;
-- the number of sent notifications.
+- `/proc/<pid>/stat` start-time and cmdline tracking (`pid_restarts`), `max_sample_gap_seconds`, explicit `db_read_errors`;
+- Authenticated `/live`, `/stream` SSE, and Prometheus probes (plus `-v1-parity-file` verification in `-mode shadow`);
+- `passed_72h` requires full 72-hour evidence with zero threshold or shadow violations; use `-mode self-test` for synthetic smoke tests.
 
-It writes `samples.jsonl` and `report.json`.
+## 12. Troubleshooting
 
-The verdict is `passed_72h` only if at least 72 hours were actually sampled and every threshold held. A shorter run is at most `short_run_passed` and never replaces the 72-hour gate. In shadow mode, any sent notification fails the run.
-
-## 11. Troubleshooting
-
-- Service log: `journalctl -u monitor-v2`. Readiness: `curl -s http://127.0.0.1:8080/readyz`.
-- Recovery operations without a finished record: `monitor recovery-status`.
-- WAL state: `monitor wal-status`.
+- Read-only schema check (creates no WAL/SHM): `/opt/monitor-v2/current/bin/monitor schema-check -config /etc/monitor-v2/config.json`
+- Service logs: `journalctl -u monitor-v2 -u monitor-v2-prometheus -u monitor-v2-blackbox -u monitor-v2-snmp-exporter`
+- Readiness & recovery: `curl -s http://127.0.0.1:8080/readyz`, `monitor recovery-status`, `monitor wal-status`, `/var/lib/monitor-v2/deploy.log`.

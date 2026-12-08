@@ -1,7 +1,7 @@
 [Unit]
 Description=Monitor V2 (loopback service)
-Documentation=file:///opt/monitor-v2/current/docs/
-After=network-online.target
+Documentation=file://@PREFIX@/current/docs/
+After=network-online.target monitor-v2-prometheus.service
 Wants=network-online.target
 
 [Service]

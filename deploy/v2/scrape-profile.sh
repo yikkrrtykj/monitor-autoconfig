@@ -1,91 +1,221 @@
 #!/usr/bin/env bash
-# Monitor V2 Prometheus sampling profile (V2.0-E E1; V2.0-D F02).
-#
-#   ./deploy/scrape-profile.sh plan   --v1-dir DIR     # print, change nothing
-#   sudo ./deploy/scrape-profile.sh apply  --v1-dir DIR --confirm-cutover
-#   sudo ./deploy/scrape-profile.sh revert --v1-dir DIR --confirm-cutover
-#
-# The V2 profile (ETC_DIR/v2-scrape.env: player Ping 2 s, ISP 1 s, infra
-# 2 s) only takes effect when it is explicitly loaded after the V1
-# environment file for the shared Prometheus and Bigscreen services. V1's
-# own default (PLAYER_PING_SCRAPE_INTERVAL=5s) and files are never edited.
-# apply is refused while V2 runs in shadow mode (Roadmap 8.1: no extra
-# load and no change to V1 configuration before the Owner-signed cut-over);
-# revert recreates the same services with the V1 values only.
-# V2 itself computes Ping/Players every 1 s (monitor_refresh_interval) and
-# composes snapshots every 500 ms; those need no Prometheus change.
+set -euo pipefail
 
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source-path=SCRIPTDIR source=lib.sh
-. "$HERE/lib.sh"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
-parse_common "$@"
-set -- "${REST_ARGS[@]+"${REST_ARGS[@]}"}"
-ACTION="${1:-plan}"
-[ $# -eq 0 ] || shift
-V1_DIR=""
-CONFIRM=0
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --v1-dir) V1_DIR="${2:?}"; shift 2 ;;
-    --confirm-cutover) CONFIRM=1; shift ;;
-    *) die "unknown option: $1" ;;
-  esac
-done
-[ -n "$V1_DIR" ] || die "--v1-dir (the V1 librenms+grafana directory) is required"
-[ -f "$V1_DIR/docker-compose.yml" ] || die "no docker-compose.yml in $V1_DIR"
-PROFILE="$(p "$ETC_DIR/v2-scrape.env")"
-[ -f "$PROFILE" ] || die "V2 scrape profile missing: $PROFILE (run install.sh)"
-SERVICES=(prometheus bigscreen)
-
-v1_env_args=()
-if [ -f "$V1_DIR/.env" ]; then v1_env_args=(--env-file "$V1_DIR/.env"); fi
-
-value_of() { sed -n "s/^$1=//p" "$2" 2>/dev/null | tail -n 1; }
-
-show() {
-  local k v1 v2
-  printf '%-30s %-12s %-12s\n' VARIABLE V1 V2-PROFILE
-  for k in PLAYER_PING_SCRAPE_INTERVAL ISP_PING_SCRAPE_INTERVAL INFRA_PING_SCRAPE_INTERVAL PROMETHEUS_SCRAPE_INTERVAL; do
-    v1="$(value_of "$k" "$V1_DIR/.env")"
-    v2="$(value_of "$k" "$PROFILE")"
-    printf '%-30s %-12s %-12s\n' "$k" "${v1:-(default)}" "${v2:--}"
-  done
+usage() {
+  cat >&2 <<'EOF'
+usage: scrape-profile.sh [common flags] [--v1-dir DIR] [--confirm-cutover] <plan|apply|revert>
+  Shadow mode: requires --v1-dir (V1 directory with docker-compose.yml); apply/revert require --confirm-cutover and shadow_mode: false.
+  Standalone mode (--mode standalone or auto-detected): validates and reloads Standalone Prometheus.
+EOF
+  exit 2
 }
 
 shadow_on() {
-  local cfg
+  local cfg shadow
   cfg="$(config_path)"
-  [ -f "$cfg" ] || return 0
-  # shadow_mode defaults to true; only an explicit false turns it off.
-  ! grep -Eq '"shadow_mode"[[:space:]]*:[[:space:]]*false' "$cfg"
+  if [ ! -f "$cfg" ]; then
+    return 0
+  fi
+  shadow="$(json_bool_field "$cfg" "shadow_mode" || true)"
+  [ "$shadow" != "false" ]
 }
 
-compose() {
-  run docker compose --project-directory "$V1_DIR" -f "$V1_DIR/docker-compose.yml" "$@"
+env_val() {
+  local file key
+  file="$1"
+  key="$2"
+  [ -f "$file" ] || return 0
+  sed -n "s/^${key}=//p" "$file" | head -n1 | tr -d '"'
 }
 
-case "$ACTION" in
-  plan)
-    show
-    log "apply would run: docker compose ${v1_env_args[*]} --env-file $PROFILE up -d --no-deps ${SERVICES[*]}"
-    ;;
-  apply)
-    [ "$CONFIRM" = 1 ] || die "apply changes the shared Prometheus sampling; add --confirm-cutover"
-    require_root
-    if shadow_on; then
-      die "V2 runs in shadow mode; the V2 sampling profile is applied only after the Owner-signed cut-over"
+run_standalone_profile() {
+  local action etc prom_cfg rules_cfg promtool_bin prom_addr code
+  action="$1"
+  etc="$(p "$ETC_DIR")"
+  prom_cfg="${etc}/prometheus/prometheus.yml"
+  rules_cfg="${etc}/prometheus/monitor-v2.rules.yml"
+
+  if [ "$action" = "revert" ]; then
+    die "revert applies only to V1 docker-compose overrides; Standalone owns ${prom_cfg} directly"
+  fi
+  [ -f "$prom_cfg" ] || die "Standalone Prometheus config missing: ${prom_cfg}"
+
+  case "$action" in
+    plan)
+      printf 'Standalone scrape profile plan (%s):\n' "$prom_cfg"
+      printf '  - V1 Docker Compose mutation: none (isolated Standalone stack)\n'
+      printf '  - infra-isp-ping: 1s, infra/custom/player ping: 2s, infra-ap-ping: 5s\n'
+      if [ -f "$rules_cfg" ]; then
+        printf '  - rules file: %s\n' "$rules_cfg"
+      fi
+      grep -E '^[[:space:]]*-[[:space:]]*job_name:' "$prom_cfg" || true
+      ;;
+    apply)
+      promtool_bin="$(p "$PREFIX")/current/bin/promtool"
+      if [ ! -x "$promtool_bin" ]; then
+        promtool_bin="$(command -v promtool || true)"
+      fi
+      [ -n "$promtool_bin" ] && [ -x "$promtool_bin" ] || die "promtool binary is required for Standalone scrape-profile apply"
+      if [ -f "$rules_cfg" ]; then
+        "$promtool_bin" check rules "$rules_cfg" >/dev/null || die "promtool check rules failed: ${rules_cfg}"
+      fi
+      "$promtool_bin" check config "$prom_cfg" >/dev/null || die "promtool check config failed: ${prom_cfg}"
+
+      if [ "$DRY_RUN" = "1" ]; then
+        record "dry-run: reload Standalone Prometheus via http://$(effective_prom_listen)/-/reload"
+        return 0
+      fi
+      prom_addr="$(effective_prom_listen)"
+      command -v curl >/dev/null 2>&1 || die "curl is required to reload Standalone Prometheus"
+      code="$(curl -sS -X POST -o /dev/null -w '%{http_code}' --max-time 5 "http://${prom_addr}/-/reload" || true)"
+      if [ "$code" = "200" ]; then
+        record "reloaded Standalone Prometheus via http://${prom_addr}/-/reload"
+        return 0
+      fi
+      if [ "$USE_SYSTEMD" = "1" ]; then
+        systemctl_do reload monitor-v2-prometheus.service
+        wait_http_url "http://${prom_addr}/-/ready" 30
+        record "reloaded Standalone Prometheus via systemd"
+        return 0
+      fi
+      die "failed to reload Standalone Prometheus at http://${prom_addr}/-/reload (http=${code})"
+      ;;
+    *)
+      usage
+      ;;
+  esac
+}
+
+run_v1_profile() {
+  local action v1_dir confirm_cutover env_file v1_env cur want key cmd_str
+  action="$1"
+  v1_dir="$2"
+  confirm_cutover="$3"
+  [ -n "$v1_dir" ] || die "--v1-dir is required in shadow mode (or pass --mode standalone)"
+  [ -f "${v1_dir}/docker-compose.yml" ] || die "docker-compose.yml not found in ${v1_dir}"
+
+  env_file="$(p "$ETC_DIR")/v2-scrape.env"
+  [ -f "$env_file" ] || env_file="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/prometheus/v2-scrape.env.example"
+  [ -f "$env_file" ] || die "scrape env file not found: ${env_file}"
+  v1_env="${v1_dir}/.env"
+
+  case "$action" in
+    plan)
+      printf '%-31s%-13s%s\n' "VARIABLE" "CURRENT" "V2_TARGET"
+      while IFS='=' read -r key want; do
+        case "$key" in
+          ""|\#*) continue ;;
+        esac
+        want="${want%\"}"
+        want="${want#\"}"
+        cur="$(env_val "$v1_env" "$key")"
+        if [ -z "$cur" ]; then
+          cur="(default)"
+        fi
+        printf '%-31s%-13s%s\n' "$key" "$cur" "$want"
+      done <"$env_file"
+      ;;
+    apply)
+      if [ "$confirm_cutover" != "1" ]; then
+        die "--confirm-cutover is required to apply V2 scrape profile to V1 docker-compose"
+      fi
+      if shadow_on; then
+        die "refused: shadow mode is still active in $(config_path); V1 prometheus cannot be modified until shadow_mode is false"
+      fi
+      cmd_str="docker compose -f ${v1_dir}/docker-compose.yml"
+      if [ -f "$v1_env" ]; then
+        cmd_str="${cmd_str} --env-file ${v1_env}"
+      fi
+      cmd_str="${cmd_str} --env-file ${env_file} up -d --no-deps prometheus bigscreen"
+      if [ "$DRY_RUN" = "1" ]; then
+        printf '%s\n' "$cmd_str"
+        return 0
+      fi
+      if [ -f "$v1_env" ]; then
+        docker compose -f "${v1_dir}/docker-compose.yml" --env-file "$v1_env" --env-file "$env_file" up -d --no-deps prometheus bigscreen
+      else
+        docker compose -f "${v1_dir}/docker-compose.yml" --env-file "$env_file" up -d --no-deps prometheus bigscreen
+      fi
+      record "applied V2 scrape profile to ${v1_dir} via ${env_file}"
+      ;;
+    revert)
+      if [ "$confirm_cutover" != "1" ]; then
+        die "--confirm-cutover is required to revert V1 docker-compose scrape profile"
+      fi
+      cmd_str="docker compose -f ${v1_dir}/docker-compose.yml"
+      if [ -f "$v1_env" ]; then
+        cmd_str="${cmd_str} --env-file ${v1_env}"
+      fi
+      cmd_str="${cmd_str} up -d --no-deps prometheus bigscreen"
+      if [ "$DRY_RUN" = "1" ]; then
+        printf '%s\n' "$cmd_str"
+        return 0
+      fi
+      if [ -f "$v1_env" ]; then
+        docker compose -f "${v1_dir}/docker-compose.yml" --env-file "$v1_env" up -d --no-deps prometheus bigscreen
+      else
+        docker compose -f "${v1_dir}/docker-compose.yml" up -d --no-deps prometheus bigscreen
+      fi
+      record "reverted V1 scrape profile in ${v1_dir}"
+      ;;
+    *)
+      usage
+      ;;
+  esac
+}
+
+main() {
+  local v1_dir action confirm_cutover mode i
+
+  parse_common "$@"
+  v1_dir=""
+  action=""
+  confirm_cutover=0
+  i=0
+  while [ "$i" -lt "${#REST[@]}" ]; do
+    case "${REST[$i]}" in
+      --v1-dir)
+        i=$((i + 1))
+        [ "$i" -lt "${#REST[@]}" ] || die "--v1-dir requires a directory argument"
+        v1_dir="${REST[$i]}"
+        ;;
+      --confirm-cutover)
+        confirm_cutover=1
+        ;;
+      plan|apply|revert)
+        [ -z "$action" ] || die "unexpected extra action: ${REST[$i]}"
+        action="${REST[$i]}"
+        ;;
+      *)
+        die "unknown argument: ${REST[$i]}"
+        ;;
+    esac
+    i=$((i + 1))
+  done
+
+  [ -n "$action" ] || usage
+  if [ -n "$v1_dir" ] && [ "$DEPLOY_MODE" = "standalone" ]; then
+    die "cannot combine --mode standalone with --v1-dir"
+  fi
+
+  mode="$DEPLOY_MODE"
+  if [ -z "$mode" ]; then
+    if [ -n "$v1_dir" ]; then
+      mode="shadow"
+    else
+      mode="$(installed_deploy_mode)"
     fi
-    compose "${v1_env_args[@]}" --env-file "$PROFILE" up -d --no-deps "${SERVICES[@]}"
-    record "scrape-profile apply $PROFILE"
-    log "V2 sampling profile applied"
-    ;;
-  revert)
-    [ "$CONFIRM" = 1 ] || die "revert changes the shared Prometheus sampling; add --confirm-cutover"
-    require_root
-    compose "${v1_env_args[@]}" up -d --no-deps "${SERVICES[@]}"
-    record "scrape-profile revert"
-    log "V1 sampling values restored"
-    ;;
-  *) die "action must be plan, apply or revert" ;;
-esac
+  fi
+
+  if [ "$mode" = "standalone" ]; then
+    run_standalone_profile "$action"
+  else
+    run_v1_profile "$action" "$v1_dir" "$confirm_cutover"
+  fi
+}
+
+main "$@"

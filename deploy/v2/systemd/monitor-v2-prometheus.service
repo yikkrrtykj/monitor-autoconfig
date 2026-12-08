@@ -1,0 +1,24 @@
+[Unit]
+Description=Monitor V2 Standalone Prometheus (loopback)
+Documentation=file://@PREFIX@/current/docs/
+After=network-online.target monitor-v2-blackbox.service monitor-v2-snmp-exporter.service
+Wants=network-online.target monitor-v2-blackbox.service monitor-v2-snmp-exporter.service
+
+[Service]
+Type=simple
+User=@USER@
+Group=@USER@
+ExecStart=@PREFIX@/current/bin/prometheus --config.file=@ETC@/prometheus/prometheus.yml --storage.tsdb.path=@DATA@/prometheus --storage.tsdb.retention.time=30d --web.listen-address=@PROM_LISTEN@ --web.enable-lifecycle --web.enable-admin-api
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65536
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=@ETC@/prometheus @DATA@/targets
+ReadWritePaths=@DATA@/prometheus
+
+[Install]
+WantedBy=multi-user.target

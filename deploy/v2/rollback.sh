@@ -1,96 +1,246 @@
 #!/usr/bin/env bash
-# Monitor V2 tiered rollback (V2.0-E E2; MIGRATION-ROLLBACK, Roadmap 8.2).
-#
-#   Program rollback (database kept as is):
-#     sudo ./deploy/rollback.sh --level program
-#   Data rollback (restore an authenticated backup, then optionally the
-#   program that wrote it):
-#     sudo ./deploy/rollback.sh --level data --backup DIR [--with-program]
-#
-# A program rollback is refused when the previous release cannot open the
-# current schema. A data rollback verifies the backup, restores it to an
-# isolated path, moves the current database aside (kept, never deleted)
-# and promotes the restored copy. Nothing touches the V1 stack.
+set -euo pipefail
 
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source-path=SCRIPTDIR source=lib.sh
-. "$HERE/lib.sh"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
-parse_common "$@"
-LEVEL=""
-BACKUP=""
-WITH_PROGRAM=0
-set -- "${REST_ARGS[@]+"${REST_ARGS[@]}"}"
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --level) LEVEL="${2:?}"; shift 2 ;;
-    --backup) BACKUP="${2:?}"; shift 2 ;;
-    --with-program) WITH_PROGRAM=1; shift ;;
-    *) die "unknown option: $1" ;;
-  esac
-done
-require_root
-CONFIG="$(config_path)"
-CUR="$(current_version)"
-[ -n "$CUR" ] || die "Monitor V2 is not installed"
-PREV=""
-if [ -L "$(previous_link)" ]; then PREV="$(basename "$(readlink "$(previous_link)")")"; fi
-
-program_rollback() {
-  [ -n "$PREV" ] || die "no previous release recorded"
-  [ -x "$(p "$PREFIX/releases/$PREV/bin/monitor")" ] || die "previous release $PREV is missing"
-  # The previous binary refuses a schema newer than it knows.
-  if ! MONITOR_BIN="$(p "$PREFIX/releases/$PREV/bin/monitor")" monitor_cmd migrate -config "$CONFIG" >/dev/null; then
-    die "release $PREV cannot open the current database (schema is newer); use --level data --backup DIR --with-program"
-  fi
-  switch_link "releases/$CUR" "$(previous_link)"
-  switch_link "releases/$PREV" "$(current_link)"
-  record "rollback-program $CUR -> $PREV"
-  log "program rolled back $CUR -> $PREV"
+usage() {
+  cat >&2 <<'EOF'
+usage: rollback.sh [common flags] --level <program|data> [--to RELEASE] [--backup BACKUP_DIR] [--with-program]
+EOF
+  exit 2
 }
 
-data_rollback() {
-  [ -n "$BACKUP" ] || die "--backup DIR is required for a data rollback"
-  [ -d "$BACKUP" ] || die "backup directory not found: $BACKUP"
-  local bin
-  bin="$(p "$PREFIX/current/bin/monitor")"
-  if [ "$WITH_PROGRAM" = 1 ]; then
-    [ -n "$PREV" ] || die "no previous release recorded"
-    bin="$(p "$PREFIX/releases/$PREV/bin/monitor")"
+resolve_release_arg() {
+  local arg releases_dir
+  arg="$1"
+  releases_dir="$(p "$PREFIX")/releases"
+  if [ -d "$arg" ]; then
+    readlink -f "$arg"
+    return 0
   fi
-  local ts data stage aside
-  ts="$(date -u +%Y%m%dT%H%M%SZ)"
-  data="$(p "$DATA_DIR")"
-  stage="$data.restore-$ts"
-  aside="$data/pre-rollback-$ts"
-  MONITOR_BIN="$bin" monitor_cmd backup-verify -config "$CONFIG" -dir "$BACKUP" >/dev/null || die "backup verification failed; nothing changed"
-  run install -d -m 0700 "$stage"
-  if [ "$MANAGE_USER" = 1 ] && [ "$(id -u)" = 0 ]; then run chown "$SERVICE_USER:$SERVICE_USER" "$stage"; fi
-  MONITOR_BIN="$bin" monitor_cmd backup-restore -config "$CONFIG" -dir "$BACKUP" -target "$stage/monitor.db" >/dev/null || die "restore to $stage failed; nothing changed"
-  # Promote: the current database is moved aside, never deleted.
-  run install -d -m 0700 "$aside"
-  local f
-  for f in monitor.db monitor.db-wal monitor.db-shm; do
-    if [ -e "$data/$f" ]; then run mv "$data/$f" "$aside/$f"; fi
+  if [ -d "${releases_dir}/${arg}" ]; then
+    readlink -f "${releases_dir}/${arg}"
+    return 0
+  fi
+  die "release not found: ${arg}"
+}
+
+pick_previous_release() {
+  local releases_dir cur_real prev_link cand dir
+  releases_dir="$(p "$PREFIX")/releases"
+  cur_real="$1"
+  prev_link="$(p "$PREFIX")/previous"
+  if [ -e "$prev_link" ]; then
+    cand="$(readlink -f "$prev_link")"
+    if [ "$cand" != "$cur_real" ] && [ -x "${cand}/bin/monitor" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  fi
+  cand=""
+  while IFS= read -r dir; do
+    [ -n "$dir" ] || continue
+    dir="$(readlink -f "$dir")"
+    if [ "$dir" != "$cur_real" ] && [ -x "${dir}/bin/monitor" ]; then
+      cand="$dir"
+      break
+    fi
+  done < <(find "$releases_dir" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%T@ %p\n' | sort -nr | cut -d' ' -f2-)
+  [ -n "$cand" ] || die "no alternate release found under ${releases_dir}; pass --to"
+  printf '%s\n' "$cand"
+}
+
+refresh_units() {
+  local rel_dir mode unit_dir src_main src_prom src_bb src_snmp
+  rel_dir="$1"
+  mode="$2"
+  unit_dir="$(p "$UNIT_DIR")"
+  mkdir -p "$unit_dir"
+  src_main="$(pkg_asset "$rel_dir" "systemd/monitor-v2.service")"
+  render_template "$src_main" "${unit_dir}/${UNIT_NAME}"
+  chmod 0644 "${unit_dir}/${UNIT_NAME}"
+  if [ "$mode" = "standalone" ]; then
+    src_prom="$(pkg_asset "$rel_dir" "systemd/monitor-v2-prometheus.service")"
+    src_bb="$(pkg_asset "$rel_dir" "systemd/monitor-v2-blackbox.service")"
+    src_snmp="$(pkg_asset "$rel_dir" "systemd/monitor-v2-snmp-exporter.service")"
+    render_template "$src_prom" "${unit_dir}/monitor-v2-prometheus.service"
+    render_template "$src_bb" "${unit_dir}/monitor-v2-blackbox.service"
+    render_template "$src_snmp" "${unit_dir}/monitor-v2-snmp-exporter.service"
+    chmod 0644 \
+      "${unit_dir}/monitor-v2-prometheus.service" \
+      "${unit_dir}/monitor-v2-blackbox.service" \
+      "${unit_dir}/monitor-v2-snmp-exporter.service"
+  fi
+}
+
+stop_services() {
+  local mode
+  mode="$1"
+  systemctl_do stop "$UNIT_NAME" || true
+  if [ "$mode" = "standalone" ]; then
+    systemctl_do stop monitor-v2-prometheus.service monitor-v2-snmp-exporter.service monitor-v2-blackbox.service || true
+  fi
+}
+
+start_services() {
+  local mode
+  mode="$1"
+  systemctl_do daemon-reload
+  if [ "$mode" = "standalone" ]; then
+    systemctl_do start monitor-v2-blackbox.service monitor-v2-snmp-exporter.service monitor-v2-prometheus.service
+    wait_http_url "http://${BLACKBOX_LISTEN}/-/healthy" 30
+    wait_http_url "http://${SNMP_LISTEN}/-/healthy" 30
+    wait_http_url "http://${PROM_LISTEN}/-/ready" 45
+  fi
+  systemctl_do start "$UNIT_NAME"
+}
+
+main() {
+  local level to_rel backup_dir with_program i ts
+  local cfg data cur_link cur_real target_rel mode stage_dir pre_dir db_file ext
+
+  parse_common "$@"
+  level=""
+  to_rel=""
+  backup_dir=""
+  with_program=0
+
+  i=0
+  while [ "$i" -lt "${#REST[@]}" ]; do
+    case "${REST[$i]}" in
+      --level)
+        i=$((i + 1))
+        [ "$i" -lt "${#REST[@]}" ] || die "--level requires program or data"
+        level="${REST[$i]}"
+        ;;
+      --to)
+        i=$((i + 1))
+        [ "$i" -lt "${#REST[@]}" ] || die "--to requires a release path or version"
+        to_rel="${REST[$i]}"
+        ;;
+      --backup)
+        i=$((i + 1))
+        [ "$i" -lt "${#REST[@]}" ] || die "--backup requires a backup directory path"
+        backup_dir="${REST[$i]}"
+        ;;
+      --with-program)
+        with_program=1
+        ;;
+      *)
+        die "unknown argument: ${REST[$i]}"
+        ;;
+    esac
+    i=$((i + 1))
   done
-  run mv "$stage/monitor.db" "$data/monitor.db"
-  run rmdir "$stage"
-  if [ "$MANAGE_USER" = 1 ] && [ "$(id -u)" = 0 ]; then run chown "$SERVICE_USER:$SERVICE_USER" "$data/monitor.db"; fi
-  record "rollback-data backup=$BACKUP previous-database=$aside"
-  log "data restored from $BACKUP; previous database kept in $aside"
-  if [ "$WITH_PROGRAM" = 1 ]; then
-    switch_link "releases/$CUR" "$(previous_link)"
-    switch_link "releases/$PREV" "$(current_link)"
-    record "rollback-program $CUR -> $PREV"
-    log "program rolled back $CUR -> $PREV"
+
+  case "$level" in
+    program|data) ;;
+    *) usage ;;
+  esac
+
+  require_root
+  acquire_deploy_lock
+
+  cfg="$(config_path)"
+  data="$(p "$DATA_DIR")"
+  cur_link="$(p "$PREFIX")/current"
+  [ -f "$cfg" ] || die "missing configuration: ${cfg}"
+  [ -e "$cur_link" ] || die "missing current release link: ${cur_link}"
+  cur_real="$(readlink -f "$cur_link")"
+
+  mode="$(installed_deploy_mode)"
+  load_installed_listens
+
+  if [ "$level" = "program" ]; then
+    if [ -n "$to_rel" ]; then
+      target_rel="$(resolve_release_arg "$to_rel")"
+    else
+      target_rel="$(pick_previous_release "$cur_real")"
+    fi
+  else
+    [ -n "$backup_dir" ] || die "--backup is required with --level data"
+    [ -d "$backup_dir" ] || die "backup directory not found: ${backup_dir}"
+    if [ "$with_program" = "1" ]; then
+      if [ -n "$to_rel" ]; then
+        target_rel="$(resolve_release_arg "$to_rel")"
+      else
+        target_rel="$(pick_previous_release "$cur_real")"
+      fi
+    elif [ -n "$to_rel" ]; then
+      target_rel="$(resolve_release_arg "$to_rel")"
+    else
+      target_rel="$cur_real"
+    fi
+  fi
+
+  [ -x "${target_rel}/bin/monitor" ] || die "target release missing executable bin/monitor: ${target_rel}"
+  if [ "$mode" = "standalone" ]; then
+    has_standalone_binaries "$target_rel" || die "standalone rollback target missing exporters/prometheus: ${target_rel}"
+  fi
+
+  if [ "$DRY_RUN" = "1" ]; then
+    record "dry-run: pre-stop validation and rollback level=${level} target=${target_rel}"
+    return 0
+  fi
+
+  # PRE-STOP VALIDATION & ISOLATED STAGING: must pass BEFORE stopping any running service.
+  stage_dir=""
+  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  if [ "$level" = "program" ]; then
+    schema_check_ro "${target_rel}/bin/monitor" "$cfg" 0 >/dev/null || \
+      die "rollback refused before stop: active DB schema is incompatible with ${target_rel}; use --level data --backup <backup_dir> --with-program"
+  else
+    run_monitor_bin "${target_rel}/bin/monitor" "" backup-verify -config "$cfg" -dir "$backup_dir" >/dev/null || \
+      die "rollback refused before stop: backup-verify failed for ${backup_dir}"
+    stage_dir="${data}.restore-${ts}.$$"
+    install -d -m 0700 "$stage_dir"
+    if [ "$MANAGE_USER" = "1" ] && [ "$(id -u)" -eq 0 ] && id -u "$SERVICE_USER" >/dev/null 2>&1; then
+      chown "${SERVICE_USER}:${SERVICE_USER}" "$stage_dir"
+    fi
+    register_temp_path "$stage_dir"
+    run_monitor_bin "${target_rel}/bin/monitor" "" backup-restore -config "$cfg" -dir "$backup_dir" -target "${stage_dir}/monitor.db" >/dev/null || \
+      die "rollback refused before stop: isolated backup-restore staging failed"
+    schema_check_ro "${target_rel}/bin/monitor" "$cfg" 0 "$stage_dir" >/dev/null || \
+      die "rollback refused before stop: restored backup schema is incompatible with ${target_rel}"
+  fi
+
+  # All pre-stop checks succeeded; now stop services and perform atomic swap.
+  stop_services "$mode"
+
+  pre_dir=""
+  if [ "$level" = "data" ]; then
+    pre_dir="${data}/pre-rollback-${ts}"
+    install -d -m 0700 "$pre_dir"
+    for ext in "" "-wal" "-shm" "-journal"; do
+      db_file="${data}/monitor.db${ext}"
+      if [ -e "$db_file" ]; then
+        mv -- "$db_file" "${pre_dir}/"
+      fi
+    done
+    mv -- "${stage_dir}/monitor.db" "${data}/monitor.db"
+    chmod 0640 "${data}/monitor.db"
+    if [ "$MANAGE_USER" = "1" ] && [ "$(id -u)" -eq 0 ] && id -u "$SERVICE_USER" >/dev/null 2>&1; then
+      chown -R "${SERVICE_USER}:${SERVICE_USER}" "$pre_dir"
+      chown "${SERVICE_USER}:${SERVICE_USER}" "${data}/monitor.db"
+    fi
+  fi
+
+  if [ "$target_rel" != "$cur_real" ]; then
+    switch_link "releases/$(basename "$cur_real")" "$(p "$PREFIX")/previous"
+    switch_link "releases/$(basename "$target_rel")" "$cur_link"
+    refresh_units "$target_rel" "$mode"
+  fi
+
+  start_services "$mode"
+  wait_ready 90
+
+  if [ -n "$pre_dir" ]; then
+    record "rollback-done level=data backup=${backup_dir} program=$(basename "$target_rel") pre_rollback=${pre_dir}"
+  else
+    record "rollback-done level=program target=$(basename "$target_rel")"
   fi
 }
 
-systemctl_do stop "$UNIT_NAME"
-case "$LEVEL" in
-  program) program_rollback ;;
-  data) data_rollback ;;
-  *) die "--level program|data is required" ;;
-esac
-systemctl_do start "$UNIT_NAME"
-wait_ready 90 || die "service did not become ready after rollback; see journalctl -u $UNIT_NAME"
+main "$@"

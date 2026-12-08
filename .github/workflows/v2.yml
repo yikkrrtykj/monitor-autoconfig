@@ -79,8 +79,8 @@ jobs:
       - run: go mod verify
       - name: Formatting
         run: test -z "$(gofmt -l cmd internal deploy)" || { gofmt -l cmd internal deploy; exit 1; }
-      - name: ShellCheck of the V2 deployment scripts
-        run: shellcheck -x deploy/v2/*.sh
+      - name: ShellCheck of the V2 deployment and release scripts
+        run: shellcheck -x deploy/v2/*.sh tools/v2/build-release.sh
       - run: go vet ./...
       - run: go test -mod=readonly -count=1 -timeout 5m ./...
 
@@ -157,6 +157,32 @@ jobs:
             go test -mod=readonly -count=1 -v -run '^TestRealPrometheusDR06MixedCadence$' ./internal/ping | tee "$RUNNER_TEMP/ping-dr06.log"
           grep -qx -- '--- PASS: TestRealPrometheusDR06MixedCadence ([0-9.]*s)' "$RUNNER_TEMP/ping-dr06.log"
           grep -q 'D-R06 real Prometheus cadence violations: 0' "$RUNNER_TEMP/ping-dr06.log"
+      - name: E-R04 Standalone workspace archive TSDB snapshot and restore drill against real Prometheus
+        env:
+          PROM_VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          MONITOR_V2_PROM_RELEASE="$RUNNER_TEMP/prometheus-${PROM_VERSION}.linux-amd64" \
+            go test -mod=readonly -count=1 -v -run '^TestRealPrometheusArchiveTSDB$' ./internal/archive | tee "$RUNNER_TEMP/archive-tsdb.log"
+          grep -qx -- '--- PASS: TestRealPrometheusArchiveTSDB ([0-9.]*s)' "$RUNNER_TEMP/archive-tsdb.log"
+      - name: E-R01 Standalone Prometheus config and recording rules check
+        env:
+          PROM_VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/prometheus-${PROM_VERSION}.linux-amd64/promtool" check rules deploy/v2/prometheus/monitor-v2.rules.yml
+          tmp_cfg="$RUNNER_TEMP/standalone-prom-${PROM_VERSION}"
+          rm -rf "$tmp_cfg"
+          mkdir -p "$tmp_cfg/prometheus" "$tmp_cfg/targets"
+          cp deploy/v2/prometheus/monitor-v2.rules.yml "$tmp_cfg/prometheus/monitor-v2.rules.yml"
+          sed \
+            -e "s|@ETC@|$tmp_cfg|g" \
+            -e "s|@TARGETS@|$tmp_cfg/targets|g" \
+            -e "s|@PROM_LISTEN@|127.0.0.1:19090|g" \
+            -e "s|@BLACKBOX_LISTEN@|127.0.0.1:19115|g" \
+            -e "s|@SNMP_LISTEN@|127.0.0.1:19116|g" \
+            deploy/v2/standalone/prometheus.yml.tmpl >"$tmp_cfg/prometheus/prometheus.yml"
+          "$RUNNER_TEMP/prometheus-${PROM_VERSION}.linux-amd64/promtool" check config "$tmp_cfg/prometheus/prometheus.yml"
       - name: Download pinned Blackbox Exporter (checksum verified)
         if: matrix.version == '2.53.1'
         env:
@@ -466,19 +492,36 @@ jobs:
       - name: Embedded build is served by the Go binary
         working-directory: .
         run: go test -count=1 ./web ./internal/httpapi -run 'TestDist|TestC10'
-      - name: Reproducible amd64/arm64 release packages install offline (E7)
+      - name: Reproducible amd64/arm64 offline Standalone and Shadow packages install offline (E7 / E-R01 / E-R06)
         working-directory: .
         shell: bash
         run: |
           set -euo pipefail
           v="ci-${GITHUB_SHA::12}"
-          tools/v2/build-release.sh --version "$v" --skip-web --out "$RUNNER_TEMP/rel1"
-          tools/v2/build-release.sh --version "$v" --skip-web --out "$RUNNER_TEMP/rel2"
+          tools/v2/build-release.sh --version "$v" --skip-web --components-cache "$RUNNER_TEMP/components" --out "$RUNNER_TEMP/rel1"
+          tools/v2/build-release.sh --version "$v" --skip-web --components-cache "$RUNNER_TEMP/components" --out "$RUNNER_TEMP/rel2"
           diff "$RUNNER_TEMP/rel1/SHA256SUMS-$v" "$RUNNER_TEMP/rel2/SHA256SUMS-$v"
-          mkdir "$RUNNER_TEMP/x" "$RUNNER_TEMP/root"
+          mkdir -p "$RUNNER_TEMP/x" "$RUNNER_TEMP/root-shadow" "$RUNNER_TEMP/root-standalone"
           tar -xzf "$RUNNER_TEMP/rel1/monitor-v2-$v-linux-amd64.tar.gz" -C "$RUNNER_TEMP/x"
-          bash "$RUNNER_TEMP/x/monitor-v2-$v-linux-amd64/deploy/install.sh" --root "$RUNNER_TEMP/root" --no-systemd --no-user
-          test "$("$RUNNER_TEMP/root/opt/monitor-v2/current/bin/monitor" version)" = "$v"
+          pkg="$RUNNER_TEMP/x/monitor-v2-$v-linux-amd64"
+          bash "$pkg/deploy/install.sh" --mode shadow --root "$RUNNER_TEMP/root-shadow" --no-systemd --no-user
+          test "$("$RUNNER_TEMP/root-shadow/opt/monitor-v2/current/bin/monitor" version)" = "$v"
+          bash "$pkg/deploy/install.sh" --mode standalone --root "$RUNNER_TEMP/root-standalone" --no-systemd --no-user --user "$(id -un)"
+          test "$("$RUNNER_TEMP/root-standalone/opt/monitor-v2/current/bin/monitor" version)" = "$v"
+          systemd-analyze verify --man=no --generators=no --recursive-errors=no \
+            "$RUNNER_TEMP/root-standalone/etc/systemd/system/monitor-v2.service" \
+            "$RUNNER_TEMP/root-standalone/etc/systemd/system/monitor-v2-prometheus.service" \
+            "$RUNNER_TEMP/root-standalone/etc/systemd/system/monitor-v2-blackbox.service" \
+            "$RUNNER_TEMP/root-standalone/etc/systemd/system/monitor-v2-snmp-exporter.service"
+      - name: Upload reproducible offline RC release packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: monitor-v2-rc-${{ github.sha }}
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/rel1/monitor-v2-ci-*.tar.gz
+            ${{ runner.temp }}/rel1/SHA256SUMS-ci-*
       - run: npx playwright install --with-deps chromium
       - name: Real Go binary + SQLite + browser E2E (four roles, both languages)
         run: npx playwright test --trace off
