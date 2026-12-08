@@ -25,4 +25,6 @@ Template 剥离历史及凭据；Backup 包含恢复所需状态，保护所需�
 | 配置或规则错误 | 回退匹配 revision 和规则快照，复查后定向恢复受影响模块 | 操作状态明确，健康服务保持身份 |
 | 已切 V2 后回退 V1 | 停 V2 写入，封存其 DB/告警/审计增量及 TSDB；恢复 V1 投影和告警所有权 | 双向保全时间窗，无重复通知与静默数据丢失 |
 
+V2.0-E 实现（[#182](https://github.com/yikkrrtykj/monitor-autoconfig/issues/182)）：单 Workspace 归档见 `internal/archive`，命令为 `archive-create`、`archive-verify`、`archive-restore-drill`。共享 Prometheus 无法证明单一 Workspace 范围，因此时序数据不导出，在 manifest 中记录为排除，不解除任何时序清理。程序和数据的分级回滚见 `deploy/v2/{upgrade,rollback,uninstall}.sh`，操作步骤见 [安装运维手册](operations/INSTALL.zh-CN.md)。
+
 [Prometheus TSDB API](https://prometheus.io/docs/prometheus/latest/querying/api/#tsdb-admin-apis)

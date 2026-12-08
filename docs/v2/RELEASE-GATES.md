@@ -36,6 +36,15 @@ V2.0-B0（B 入口资格与底座加固，[#164](https://github.com/yikkrrtykj/m
 
 V2.0-B1 / B2 / B3 已全部合并（#171、#173、#175；B3 合并提交 `0fe406d`，[#174](https://github.com/yikkrrtykj/monitor-autoconfig/issues/174) 已以 `completed` 关闭）。ChatGPT B3-R3 最终定向复审结论为 **V2.0-B3 PASS WITH DEFERRALS / MERGE QUALIFIED**、**V2.0-B EXIT QUALIFIED WITH DEFERRALS**，Owner 授权合并并批准 B 阶段带延期退出：**V2.0-B3 MERGED / MAIN CI PASS / COMPLETE WITH DEFERRALS**、**V2.0-B EXIT APPROVED WITH DEFERRALS**、**V2.0-C READY FOR OWNER AUTHORIZATION**、**PRODUCTION HOLD**。B3 运行时生产默认关闭，V2 AP 自动目标发布保持关闭，D1–D5 保持 OPEN。
 
+V2.0-C / V2.0-D 已合并：C（[#178](https://github.com/yikkrrtykj/monitor-autoconfig/issues/178)）经 PR #179 合并（`d7f22df`），D（[#180](https://github.com/yikkrrtykj/monitor-autoconfig/issues/180)）经 PR #181 合并（`8bfebde`）。V2.0-E（发布工程，[#182](https://github.com/yikkrrtykj/monitor-autoconfig/issues/182)）在 Draft PR #183 隔离实施，未合并、未部署，见下文 [V2.0-E 终态](#v20-e-终态)。
+
+- **V2.0-C MERGED / EXIT COMPLETE**
+- **V2.0-D MERGED / EXIT COMPLETE**
+- **V2.0-E FINAL INDEPENDENT REVIEW PENDING**
+- **V2.0-E MERGE HOLD**
+- **V2.0 RC OWNER ACCEPTANCE PENDING**
+- **PRODUCTION HOLD**
+
 ## 分层 CI 门禁与触发策略
 
 仓库采用基于变更路径分类器（[ci_scope.py](../../tools/ci/ci_scope.py)）与汇总判定器（[ci_gate.py](../../tools/ci/ci_gate.py)）的三工作流分层门禁，不再要求普通 V2 修改每次重跑完整 V1 Python、Chromium 及 Phase 0 原型/历史基准测试，所有适用 CI 与对应常驻汇总门禁通过即构成有效 CI 证据：
@@ -90,3 +99,18 @@ V2.0-B1 / B2 / B3 已全部合并（#171、#173、#175；B3 合并提交 `0fe406
 - 不得使用 URL 令牌或查询参数打开 SSE；Kiosk 只消费 `tournament`；无身份值权限的读者只见脱敏令牌。
 - 保留延期与约束：#104 现场证据；真实厂商、Stack、Module、SNMPv3、CDP 能力；真实采集标签及选手终端 RTT 对比；快速重启观测延迟、ABA、Prometheus 消费延迟；SSE 单个变异测试覆盖缺口；V2 AP 自动目标发布继续关闭；全局样本预算不等于进程内存硬上限；D1–D5 OPEN；WAL、备份容量、恢复目录、swap、core dump 等既有约束。
 - C 入口前提：PR #175 已合并、B 阶段已批准带延期退出、CI 分层工程优化独立完成，**仍须 Owner 正式授权后方可启动 V2.0-C**。
+
+### V2.0-E 终态
+
+E 只做发布工程，不新增产品功能、不改 V2 界面设计。开发代理的自审不算独立审查。
+
+| 项 | 实现与隔离验证证据 | 状态 |
+| --- | --- | --- |
+| E1 安装与服务 | `deploy/v2/install.sh`、`systemd/monitor-v2.service`（加固、无特权）；V2 采样 profile `v2-scrape.env`（选手 2 s、Ping/Players 计算 1 s、Live 500 ms）只在切换签字后经 `scrape-profile.sh apply --confirm-cutover` 生效，影子模式拒绝；V1 默认 5 s 不变 | 隔离验证（`TestDeployLifecycle`） |
+| E2 升级与回滚 | `upgrade.sh` 先在线备份；schema 未变时自动程序回滚；`rollback.sh --level program\|data`（数据回滚先校验、隔离恢复，原库移入 `pre-rollback-<时间>` 保留）；`uninstall.sh` 默认保留数据，清除需校验备份与主机名确认 | 隔离验证（两个真实构建全生命周期） |
+| E3 告警与飞书 | 四类独立告警、持续 / 恢复 / 撤回、重启不重复、退避重试、审计测试；影子模式无 HTTP 发送器 | 隔离验证；未向真实飞书群发送 |
+| E4 Workspace 归档 | 迁移 0019；单 Workspace 加密签名归档、SHA256SUMS、范围校验、凭据剥离、隔离恢复演练；仅已校验且演练通过的当前代次归档解除 `archive_missing`；时序数据为共享范围，排除并在 manifest 说明；无物理删除 | 隔离验证 |
+| E5 Grafana 与兼容账本 | Grafana 只读外链；[V1 兼容矩阵终态账本与六条铁律](V1-COMPATIBILITY-MATRIX.md#v20-e-终态账本) | 隔离验证 |
+| E6 事故导入、隔离与稳定性 | 迁移 0020 不可变事故版本；影子模式硬禁令（发送、V1 目录、采集批准）；`v2soak` 只读采样，未满 72 h 最多为 `short_run_passed`；短时隔离运行 150 s 为 `short_run_passed` | 72 h 未运行：**PENDING** |
+| E7 发布包 | `tools/v2/build-release.sh`：amd64 / arm64 静态、内嵌前端、可复现 tar.gz 与 SHA256SUMS；[中英文安装运维手册](operations/INSTALL.zh-CN.md)；CI 两次构建比对并离线安装 | 隔离验证 |
+| 保留延期 | #104 现场证据；真实厂商能力；D1–D5；`ap_target_publication_v2=false`；72 h 影子运行；现场对等与人工安全签署 | OPEN |
