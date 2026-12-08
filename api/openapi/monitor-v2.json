@@ -10330,6 +10330,10 @@
           },
           "verified_backup": {
             "type": "boolean"
+          },
+          "archive": {
+            "type": "string",
+            "description": "Verified, restore-drilled archive of the current lifecycle generation (absent when none)."
           }
         },
         "additionalProperties": false,

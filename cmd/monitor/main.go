@@ -50,6 +50,10 @@ commands:
   backup-create    write an authenticated, verified SQLite backup
   backup-verify    verify a backup directory
   backup-restore   restore a backup to a new database path
+  archive-create   archive one non-active Workspace (-workspace)
+  archive-list     list the archives of a Workspace (-workspace)
+  archive-verify   verify a registered archive (-id)
+  archive-restore-drill  restore an archive into a new isolated database (-id -target)
   recovery-status  show recovery operations without a finished record
   version          print the version`
 
@@ -84,7 +88,7 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 	dir := fs.String("dir", "", "backup directory")
 	target := fs.String("target", "", "restore target database path (must not exist)")
 	verifyMode := fs.String("mode", "auto", "backup-verify: auto, stream or deep")
-	reviewID := fs.String("id", "", "review id")
+	reviewID := fs.String("id", "", "review id or archive id")
 	state := fs.String("state", "", "review state filter: pending or resolved")
 	decision := fs.String("decision", "", "confirmed_same, confirmed_replacement, kept_separate or evidence_rejected")
 	revision := fs.Int64("revision", 0, "review revision the decision is based on")
@@ -238,6 +242,8 @@ func run(ctx context.Context, command string, args []string, stdin io.Reader, st
 		}
 		fmt.Fprintln(stdout, id)
 		return nil
+	case "archive-create", "archive-verify", "archive-restore-drill", "archive-list":
+		return archiveCommand(ctx, a, command, *wsID, *reviewID, *target, stdout)
 	case "backup-create":
 		manifest, path, err := a.Store.Backup(ctx, cfg.BackupDir(), a.Keys, time.Now())
 		outcome := "success"
@@ -273,6 +279,12 @@ var commandModes = map[string]app.Mode{
 	"import-v1":        app.ModeOnline,
 	"load-fixture":     app.ModeOnline,
 	"backup-create":    app.ModeOnline,
+	// Workspace archives (E4) run alongside a server; the restore drill
+	// writes only a new isolated database.
+	"archive-create":        app.ModeOnline,
+	"archive-verify":        app.ModeOnline,
+	"archive-restore-drill": app.ModeOnline,
+	"archive-list":          app.ModeOnline,
 	// Recovery commands do not open the active database at all (R-07);
 	// they are listed only so that the command is known.
 	"backup-verify":   0,

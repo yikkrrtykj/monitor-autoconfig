@@ -409,9 +409,9 @@ func (s *Service) UpdateMeta(ctx context.Context, g Guard, ws string, req MetaUp
 }
 
 // DeleteEligibility reports whether a Workspace's data could be cleaned
-// up. V2.0-C never cleans automatically: a delete only tombstones the
+// up. V2 never cleans automatically: a delete only tombstones the
 // Workspace (its ID is never reused) and keeps every history row; physical
-// cleanup needs a verified archive and belongs to V2.0-E.
+// cleanup needs a verified, drilled archive of the current generation.
 type DeleteEligibility struct {
 	State          string   `json:"state"`
 	Eligible       bool     `json:"cleanup_eligible"`
@@ -419,6 +419,8 @@ type DeleteEligibility struct {
 	OpenWindows    int      `json:"open_windows"`
 	HistoryRows    int      `json:"history_rows"`
 	VerifiedBackup bool     `json:"verified_backup"`
+	// Archive is the verified, drilled archive that covers the history.
+	Archive string `json:"archive,omitempty"`
 }
 
 // Eligibility computes the delete/cleanup eligibility of ws.
@@ -453,9 +455,23 @@ func (s *Service) Eligibility(ctx context.Context, ws string) (DeleteEligibility
 			e.Blockers = append(e.Blockers, "open_authorization_windows")
 		}
 		if e.HistoryRows > 0 {
-			// Cleanup of real history needs a verified Workspace archive
-			// (V2.0-E); a backup is not an archive.
-			e.Blockers = append(e.Blockers, "archive_not_implemented")
+			// Cleanup of real history needs a Workspace archive of the
+			// current lifecycle generation, taken while not active, that
+			// was verified and passed an isolated restore drill (V2.0-E
+			// E4); a backup is not an archive. V2 itself never deletes
+			// history: eligibility only reports.
+			var id string
+			err := tx.QueryRowContext(ctx, `SELECT id FROM workspace_archives WHERE workspace_id=? AND lifecycle_generation=?
+				AND lifecycle_state<>'active' AND verified_at IS NOT NULL AND drill_outcome='passed' AND created_at>=?
+				ORDER BY created_at DESC LIMIT 1`, ws, lc.Generation, lc.UpdatedAt).Scan(&id)
+			switch {
+			case err == nil:
+				e.Archive = id
+			case errors.Is(err, sql.ErrNoRows):
+				e.Blockers = append(e.Blockers, "archive_missing")
+			default:
+				return err
+			}
 		}
 		e.Eligible = len(e.Blockers) == 0
 		return nil

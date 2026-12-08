@@ -67,11 +67,11 @@ func TestC8Templates(t *testing.T) {
 	// The new Workspace is configured while disabled, independent of the
 	// template.
 	root.do("POST", "/api/v2/workspaces/cup-2027/config/drafts", map[string]any{"expected_version": 0, "body": nc}, 201, csrf(root)...)
-	// Archive is contract-only in V2.0-C: deletion of a Workspace with
-	// history reports the blocker.
+	// Without a verified, drilled archive of the current generation,
+	// cleanup of a Workspace with history reports the blocker.
 	elig := data(root.do("GET", "/api/v2/workspaces/demo/lifecycle/eligibility", nil, 200))
 	eraw, _ := json.Marshal(elig)
-	if !strings.Contains(string(eraw), "archive_not_implemented") {
+	if !strings.Contains(string(eraw), "archive_missing") {
 		t.Fatalf("eligibility: %s", eraw)
 	}
 }

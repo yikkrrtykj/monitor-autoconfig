@@ -1,0 +1,276 @@
+package archive_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/archive"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/auth"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/backupkey"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/testutil"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/workspace"
+)
+
+type fixture struct {
+	st   *storage.Store
+	keys *backupkey.Keyring
+	ws   *workspace.Service
+	auth *auth.Service
+	adm  string
+	now  time.Time
+	dir  string
+}
+
+const secretBody = `{"notifications":{"feishu":{"webhook":{"$secret":{"kid":"k1","c":"Q0lQSEVSVEVYVA=="}}}},"name":"x"}`
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	ctx := context.Background()
+	f := &fixture{st: testutil.Store(t), now: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC), dir: t.TempDir()}
+	var err error
+	if f.keys, err = backupkey.Open(filepath.Join(f.dir, "keys"), "k1", nil); err != nil {
+		t.Fatal(err)
+	}
+	f.ws = workspace.New(f.st)
+	if f.auth, err = auth.NewService(f.st, auth.Options{IdleTimeout: 30 * time.Minute, AbsoluteTimeout: 12 * time.Hour,
+		KioskMaxTTL: 24 * time.Hour, KioskSessionTTL: time.Hour, MaxFailures: 3, Lockout: 15 * time.Minute,
+		PasswordIterations: 1000, Now: func() time.Time { return f.now }}); err != nil {
+		t.Fatal(err)
+	}
+	if f.adm, err = f.auth.CreateUser(ctx, "test", "admin", "correct horse battery"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.auth.Grant(ctx, "test", f.adm, auth.RoleAdmin, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, ws := range []string{"alpha", "beta"} {
+		testutil.Workspace(t, f.st, ws)
+		f.exec(t, `INSERT INTO devices (workspace_id, id, kind, role, identity_state, lifecycle, display_name, created_at, updated_at)
+			VALUES (?, 'sw1', 'switch', 'core', 'verified', 'active', ?, '2026-11-01T00:00:00.000000000Z', '2026-11-01T00:00:00.000000000Z')`, ws, "core-"+ws)
+		f.exec(t, `INSERT INTO config_drafts (workspace_id, id, owner, base_revision, body, digest, version, created_at, updated_at)
+			VALUES (?, 'draft-0001', 'admin', 1, ?, ?, 1, '2026-11-01T00:00:00.000000000Z', '2026-11-01T00:00:00.000000000Z')`, ws, secretBody, strings.Repeat("a", 64))
+	}
+	return f
+}
+
+func (f *fixture) exec(t *testing.T, q string, args ...any) {
+	t.Helper()
+	if err := f.st.Write(context.Background(), func(tx *sql.Tx) error { _, err := tx.Exec(q, args...); return err }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *fixture) disable(t *testing.T, ws string) workspace.Lifecycle {
+	t.Helper()
+	ctx := context.Background()
+	var lc workspace.Lifecycle
+	if err := f.st.Read(ctx, func(tx *sql.Tx) error { var err error; lc, err = workspace.LoadLifecycleTx(ctx, tx, ws); return err }); err != nil {
+		t.Fatal(err)
+	}
+	f.now = f.now.Add(time.Minute)
+	out, err := f.ws.Transition(ctx, f.auth.TrustedGuard(f.adm, auth.ActionWorkspaceManage), ws, workspace.TransitionRequest{To: "disabled", ExpectedGeneration: lc.Generation}, f.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func (f *fixture) create(t *testing.T, ws string) (archive.Manifest, string) {
+	t.Helper()
+	f.now = f.now.Add(time.Minute)
+	m, path, err := archive.Create(context.Background(), f.st, f.keys, ws, filepath.Join(f.dir, "archives"), archive.Options{Actor: "test", Now: f.now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m, path
+}
+
+func TestActiveWorkspaceRefused(t *testing.T) {
+	f := newFixture(t)
+	_, _, err := archive.Create(context.Background(), f.st, f.keys, "alpha", filepath.Join(f.dir, "archives"), archive.Options{Now: f.now})
+	if !errors.Is(err, archive.ErrActive) {
+		t.Fatalf("active archive: %v", err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(f.dir, "archives")); len(entries) != 0 {
+		t.Fatalf("partial archive left: %v", entries)
+	}
+}
+
+func TestScopeSecretsAndMetrics(t *testing.T) {
+	f := newFixture(t)
+	f.disable(t, "alpha")
+	m, path := f.create(t, "alpha")
+	if m.Tables["devices"].Rows != 1 || m.Tables["config_drafts"].Rows != 1 || m.Tables["workspaces"].Rows != 1 {
+		t.Fatalf("tables: %+v", m.Tables)
+	}
+	for _, banned := range []string{"principals", "sessions", "role_bindings", "kiosk_tokens", "backups", "snapshots", "workspace_archives"} {
+		if _, ok := m.Tables[banned]; ok {
+			t.Fatalf("instance table %s exported", banned)
+		}
+	}
+	if !m.Tables["audit_log"].Evidence || m.Components.Metrics.Included || m.SecretsStripped != 1 {
+		t.Fatalf("components: %+v stripped=%d", m.Components, m.SecretsStripped)
+	}
+	var seen []string
+	rep, err := archive.Verify(path, f.keys, func(table string, row map[string]any) error {
+		for k, v := range row {
+			if s, ok := v.(string); ok && (s == "beta" || strings.Contains(s, "core-beta")) && k != "" {
+				t.Fatalf("beta data in alpha archive: %s.%s=%v", table, k, v)
+			}
+			if s, ok := v.(string); ok && strings.Contains(s, "Q0lQSEVSVEVYVA") {
+				t.Fatalf("sealed secret in archive: %s", s)
+			}
+		}
+		seen = append(seen, table)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Rows["devices"] != 1 || len(seen) == 0 {
+		t.Fatalf("verify: %+v", rep)
+	}
+	raw, _ := os.ReadFile(filepath.Join(path, archive.DataFile))
+	if strings.Contains(string(raw), "core-alpha") {
+		t.Fatal("archive data is not encrypted")
+	}
+	info, _ := os.Stat(filepath.Join(path, archive.DataFile))
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v", info.Mode())
+	}
+}
+
+func TestTamperAndForeignKeyRejected(t *testing.T) {
+	f := newFixture(t)
+	f.disable(t, "alpha")
+	_, path := f.create(t, "alpha")
+	data := filepath.Join(path, archive.DataFile)
+	orig, _ := os.ReadFile(data)
+	bad := append([]byte{}, orig...)
+	bad[len(bad)-1] ^= 1
+	_ = os.WriteFile(data, bad, 0o600)
+	if _, err := archive.Verify(path, f.keys, nil); !errors.Is(err, archive.ErrIntegrity) {
+		t.Fatalf("flipped byte: %v", err)
+	}
+	_ = os.WriteFile(data, orig, 0o600)
+	// A manifest edited with recomputed sums still fails the signature.
+	mf := filepath.Join(path, archive.ManifestFile)
+	mraw, _ := os.ReadFile(mf)
+	_ = os.WriteFile(mf, []byte(strings.Replace(string(mraw), `"workspace_id": "alpha"`, `"workspace_id": "beta"`, 1)), 0o600)
+	if _, err := archive.Verify(path, f.keys, nil); err == nil {
+		t.Fatal("edited manifest accepted")
+	}
+	_ = os.WriteFile(mf, mraw, 0o600)
+	// Another keyring cannot verify it.
+	other, _ := backupkey.Open(filepath.Join(t.TempDir(), "keys"), "k1", nil)
+	if _, err := archive.Verify(path, other, nil); !errors.Is(err, archive.ErrUntrusted) {
+		t.Fatalf("foreign key: %v", err)
+	}
+	if _, err := archive.Verify(path, f.keys, nil); err != nil {
+		t.Fatalf("restored files: %v", err)
+	}
+}
+
+func TestRestoreDrillAndEligibility(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.disable(t, "alpha")
+	e, err := f.ws.Eligibility(ctx, "alpha")
+	if err != nil || !contains(e.Blockers, "archive_missing") {
+		t.Fatalf("before archive: %+v %v", e, err)
+	}
+	m, path := f.create(t, "alpha")
+	if err := archive.Register(ctx, f.st, m, path); err != nil {
+		t.Fatal(err)
+	}
+	// Registered but neither verified nor drilled: still blocked.
+	if e, _ = f.ws.Eligibility(ctx, "alpha"); !contains(e.Blockers, "archive_missing") {
+		t.Fatalf("undrilled archive unlocked: %+v", e)
+	}
+	target := filepath.Join(t.TempDir(), "drill.db")
+	res, err := archive.RestoreDrill(ctx, path, f.keys, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Restored["devices"] != 1 || res.Restored["workspaces"] != 1 || res.Restored["audit_log"] != 0 {
+		t.Fatalf("drill: %+v", res)
+	}
+	if _, err := archive.RestoreDrill(ctx, path, f.keys, target); !errors.Is(err, archive.ErrTargetExist) {
+		t.Fatalf("existing target: %v", err)
+	}
+	drill, err := storage.Open(ctx, target, storage.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	_ = drill.Reader().QueryRow(`SELECT count(*) FROM devices WHERE workspace_id='beta'`).Scan(&n)
+	var state, body string
+	_ = drill.Reader().QueryRow(`SELECT state FROM workspace_lifecycle WHERE workspace_id='alpha'`).Scan(&state)
+	_ = drill.Reader().QueryRow(`SELECT body FROM config_drafts WHERE workspace_id='alpha'`).Scan(&body)
+	drill.Close()
+	if n != 0 || state != "disabled" || !strings.Contains(body, `"stripped":true`) {
+		t.Fatalf("drill content: beta=%d state=%s body=%s", n, state, body)
+	}
+	if err := archive.MarkVerified(ctx, f.st, m.ArchiveID, f.now); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.MarkDrill(ctx, f.st, m.ArchiveID, true, f.now); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ = f.ws.Eligibility(ctx, "alpha"); contains(e.Blockers, "archive_missing") || e.Archive != m.ArchiveID {
+		t.Fatalf("drilled archive not accepted: %+v", e)
+	}
+	// The source database is untouched and beta keeps its archive gate.
+	if e, _ = f.ws.Eligibility(ctx, "beta"); !contains(e.Blockers, "archive_missing") {
+		t.Fatalf("beta unlocked by alpha archive: %+v", e)
+	}
+	// A later lifecycle change makes the archive stale.
+	f.now = f.now.Add(time.Minute)
+	var cur workspace.Lifecycle
+	_ = f.st.Read(ctx, func(tx *sql.Tx) error {
+		var err error
+		cur, err = workspace.LoadLifecycleTx(ctx, tx, "alpha")
+		return err
+	})
+	if _, err := f.ws.Transition(ctx, f.auth.TrustedGuard(f.adm, auth.ActionWorkspaceManage), "alpha", workspace.TransitionRequest{To: "archived", ExpectedGeneration: cur.Generation}, f.now); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ = f.ws.Eligibility(ctx, "alpha"); !contains(e.Blockers, "archive_missing") {
+		t.Fatalf("stale archive accepted after transition: %+v", e)
+	}
+	// A replaced manifest never inherits the register row.
+	rec, _ := archive.Lookup(ctx, f.st, m.ArchiveID)
+	_ = os.WriteFile(filepath.Join(path, archive.ManifestFile), []byte("{}"), 0o600)
+	if err := archive.CheckRegistered(rec, path); err == nil {
+		t.Fatal("replaced manifest accepted")
+	}
+}
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+func TestSealedSecretNeverPassesVerify(t *testing.T) {
+	f := newFixture(t)
+	f.disable(t, "alpha")
+	// Text that does not parse as JSON but names a secret is kept as is
+	// by the writer; the verifier must refuse it rather than ship it.
+	f.exec(t, `INSERT INTO devices (workspace_id, id, kind, role, identity_state, lifecycle, display_name, created_at, updated_at)
+		VALUES ('alpha', 'sw2', 'switch', 'core', 'verified', 'active', '{"$secret": broken', '2026-11-01T00:00:00.000000000Z', '2026-11-01T00:00:00.000000000Z')`)
+	_, path := f.create(t, "alpha")
+	if _, err := archive.Verify(path, f.keys, nil); !errors.Is(err, archive.ErrIntegrity) {
+		t.Fatalf("unstrippable secret accepted: %v", err)
+	}
+}
