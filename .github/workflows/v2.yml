@@ -466,6 +466,19 @@ jobs:
       - name: Embedded build is served by the Go binary
         working-directory: .
         run: go test -count=1 ./web ./internal/httpapi -run 'TestDist|TestC10'
+      - name: Reproducible amd64/arm64 release packages install offline (E7)
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="ci-${GITHUB_SHA::12}"
+          tools/v2/build-release.sh --version "$v" --skip-web --out "$RUNNER_TEMP/rel1"
+          tools/v2/build-release.sh --version "$v" --skip-web --out "$RUNNER_TEMP/rel2"
+          diff "$RUNNER_TEMP/rel1/SHA256SUMS-$v" "$RUNNER_TEMP/rel2/SHA256SUMS-$v"
+          mkdir "$RUNNER_TEMP/x" "$RUNNER_TEMP/root"
+          tar -xzf "$RUNNER_TEMP/rel1/monitor-v2-$v-linux-amd64.tar.gz" -C "$RUNNER_TEMP/x"
+          bash "$RUNNER_TEMP/x/monitor-v2-$v-linux-amd64/deploy/install.sh" --root "$RUNNER_TEMP/root" --no-systemd --no-user
+          test "$("$RUNNER_TEMP/root/opt/monitor-v2/current/bin/monitor" version)" = "$v"
       - run: npx playwright install --with-deps chromium
       - name: Real Go binary + SQLite + browser E2E (four roles, both languages)
         run: npx playwright test --trace off
