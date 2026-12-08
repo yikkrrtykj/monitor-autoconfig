@@ -78,7 +78,9 @@ jobs:
           cache-dependency-path: go.sum
       - run: go mod verify
       - name: Formatting
-        run: test -z "$(gofmt -l cmd internal)" || { gofmt -l cmd internal; exit 1; }
+        run: test -z "$(gofmt -l cmd internal deploy)" || { gofmt -l cmd internal deploy; exit 1; }
+      - name: ShellCheck of the V2 deployment scripts
+        run: shellcheck -x deploy/v2/*.sh
       - run: go vet ./...
       - run: go test -mod=readonly -count=1 -timeout 5m ./...
 
