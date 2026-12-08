@@ -432,8 +432,15 @@ func Preflight(ws string, base Aggregate, baseRevision int, generation int64, ca
 	} else if cand.Diagnostics.IPerf.Enabled && cand.Diagnostics.IPerf.AllowInternal {
 		add("diagnostics.iperf", CheckWarn, "iperf_internal_allowed", nil)
 	}
-	if cand.Notifications.Feishu.Enabled {
-		add("notifications", CheckNotApplicable, "notification_runtime_in_v2_0_e", nil)
+	for _, code := range ValidateNotification(cand.Notifications.Feishu) {
+		fail("notifications", code, nil)
+	}
+	if f := cand.Notifications.Feishu; f.Enabled && len(f.Webhook) == 0 {
+		fail("notifications", "notify_webhook_not_set", nil)
+	} else if f.Enabled && len(f.SignSecret) == 0 {
+		add("notifications", CheckWarn, "notify_sign_secret_not_set", nil)
+	} else if f.Enabled {
+		add("notifications", CheckPass, "", nil)
 	}
 
 	// Evidence completeness: a source that could not be read never counts

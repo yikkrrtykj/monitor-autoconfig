@@ -175,6 +175,19 @@ type Config struct {
 	IPerfTimeout     Duration `json:"iperf_timeout"`
 	DHCPStepTimeout  Duration `json:"dhcp_step_timeout"`
 	DHCPTotalTimeout Duration `json:"dhcp_total_timeout"`
+
+	// V2.0-E E3/E6. ShadowMode (default true) is the hard ban on any
+	// external notification: alerts are evaluated and recorded, every
+	// delivery is recorded as suppressed_shadow and no request ever leaves
+	// the process. Only an explicit "shadow_mode": false enables Feishu.
+	ShadowMode bool `json:"shadow_mode"`
+	// NotifyInterval is the alert evaluation and delivery tick;
+	// NotifySendTimeout bounds one Feishu request.
+	NotifyInterval    Duration `json:"notify_interval"`
+	NotifySendTimeout Duration `json:"notify_send_timeout"`
+	// AlertMaxRows bounds the resolved alert events and settled
+	// deliveries kept per Workspace (open events are never pruned).
+	AlertMaxRows int `json:"alert_max_rows"`
 }
 
 // Default returns the defaults used for any field the file omits.
@@ -233,6 +246,7 @@ func Default() Config {
 		SSEHeartbeat: Duration(15 * time.Second), SSERevalidateInterval: Duration(5 * time.Second),
 		IPerfPath: "iperf3", IPerfTimeout: Duration(90 * time.Second),
 		DHCPStepTimeout: Duration(8 * time.Second), DHCPTotalTimeout: Duration(45 * time.Second),
+		ShadowMode: true, NotifyInterval: Duration(time.Second), NotifySendTimeout: Duration(8 * time.Second), AlertMaxRows: 20000,
 	}
 }
 
@@ -315,6 +329,15 @@ func (c Config) Validate() error {
 	}
 	if strings.ContainsAny(c.IPerfPath, " \t\n;|&$`'\"<>") {
 		problems = append(problems, "iperf_path must be a binary path or name (it is never run through a shell)")
+	}
+	if c.NotifyInterval.D() < 500*time.Millisecond || c.NotifyInterval.D() > time.Minute {
+		problems = append(problems, "notify_interval must be between 500ms and 1m")
+	}
+	if c.NotifySendTimeout.D() < time.Second || c.NotifySendTimeout.D() > 30*time.Second {
+		problems = append(problems, "notify_send_timeout must be between 1s and 30s")
+	}
+	if c.AlertMaxRows < 100 || c.AlertMaxRows > 1_000_000 {
+		problems = append(problems, "alert_max_rows must be between 100 and 1000000")
 	}
 	if c.IPerfTimeout.D() < 10*time.Second || c.IPerfTimeout.D() > 5*time.Minute {
 		problems = append(problems, "iperf_timeout must be 10s..5m")

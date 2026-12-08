@@ -90,12 +90,23 @@ type Integrations struct {
 	Unpoller Integration `json:"unpoller"`
 }
 
-// Notification is a saved notification channel. V2.0-C only stores and
-// migrates it; sending belongs to V2.0-E.
+// Notification is the Workspace's Feishu channel and alert rules (V2.0-E
+// E3). Webhook (bot token or an allowed https URL) and SignSecret are
+// secrets ({"$secret": ...}). Alerts are evaluated and recorded whether or
+// not the channel is enabled; Enabled only controls delivery.
 type Notification struct {
-	Enabled  bool            `json:"enabled"`
-	Webhook  json.RawMessage `json:"webhook,omitempty"`
-	Mentions []string        `json:"mentions,omitempty"`
+	Enabled    bool            `json:"enabled"`
+	Webhook    json.RawMessage `json:"webhook,omitempty"`
+	SignSecret json.RawMessage `json:"sign_secret,omitempty"`
+	Mentions   []string        `json:"mentions,omitempty"`
+	// Language of the cards: zh-CN (default) or en-US.
+	Language string `json:"language,omitempty"`
+	// Categories evaluated (nil: infra, ap_icmp, ap_controller; player
+	// Ping is opt-in and never part of infrastructure health).
+	Categories []string `json:"categories,omitempty"`
+	// SustainSeconds / RecoverSeconds (0: 60 s each; 10-3600).
+	SustainSeconds int `json:"sustain_seconds,omitempty"`
+	RecoverSeconds int `json:"recover_seconds,omitempty"`
 }
 
 // Notifications groups the saved channels.
