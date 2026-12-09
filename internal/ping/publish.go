@@ -64,7 +64,9 @@ type PublishTarget struct {
 }
 
 // FileSD renders the targets as Prometheus file_sd (V1 labels), sorted.
-func FileSD(ts []PublishTarget) ([]byte, error) {
+// __meta_workspace_id is relabelled into workspace_id by the Standalone
+// Prometheus (archive scope evidence); V1-visible labels are unchanged.
+func FileSD(ws string, ts []PublishTarget) ([]byte, error) {
 	sort.Slice(ts, func(i, j int) bool { return ts[i].ID < ts[j].ID })
 	type group struct {
 		Targets []string          `json:"targets"`
@@ -74,6 +76,7 @@ func FileSD(ts []PublishTarget) ([]byte, error) {
 	for _, t := range ts {
 		out = append(out, group{Targets: []string{t.IP}, Labels: map[string]string{
 			"custom_id": t.ID, "display_name": t.Name, "custom_group": t.Group,
+			"__meta_workspace_id":                      ws,
 			"__meta_custom_ping_revision":              strconv.FormatInt(t.Revision, 10),
 			"__meta_custom_ping_resolution_generation": strconv.FormatInt(t.Generation, 10),
 		}})
@@ -237,7 +240,7 @@ func (d TargetDir) Publish(ws string, ts []PublishTarget) (string, error) {
 	if st, err := os.Lstat(path); err == nil && !st.Mode().IsRegular() {
 		return PublishNotWritten, errors.New("custom targets: existing path is not a regular file")
 	}
-	body, err := FileSD(ts)
+	body, err := FileSD(ws, ts)
 	if err != nil {
 		return PublishNotWritten, err
 	}

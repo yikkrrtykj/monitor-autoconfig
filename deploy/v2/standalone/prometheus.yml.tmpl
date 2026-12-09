@@ -36,6 +36,11 @@ scrape_configs:
           - "@TARGETS@/infra/v2-infra-isp-ping-*.json"
         refresh_interval: 10s
     relabel_configs:
+      # Workspace ownership written by the V2 publisher (file_sd metadata is
+      # dropped after relabelling, so it is copied into a stored label). Used
+      # for archive scope evidence only, never for identity attribution.
+      - source_labels: [__meta_workspace_id]
+        target_label: workspace_id
       - source_labels: [__address__]
         target_label: __param_target
       - source_labels: [display_name]
@@ -58,6 +63,11 @@ scrape_configs:
           - "@TARGETS@/infra/v2-infra-core-ping-*.json"
         refresh_interval: 10s
     relabel_configs:
+      # Workspace ownership written by the V2 publisher (file_sd metadata is
+      # dropped after relabelling, so it is copied into a stored label). Used
+      # for archive scope evidence only, never for identity attribution.
+      - source_labels: [__meta_workspace_id]
+        target_label: workspace_id
       - source_labels: [__address__]
         target_label: __param_target
       - source_labels: [display_name]
@@ -80,6 +90,11 @@ scrape_configs:
           - "@TARGETS@/infra/v2-infra-dist-ping-*.json"
         refresh_interval: 10s
     relabel_configs:
+      # Workspace ownership written by the V2 publisher (file_sd metadata is
+      # dropped after relabelling, so it is copied into a stored label). Used
+      # for archive scope evidence only, never for identity attribution.
+      - source_labels: [__meta_workspace_id]
+        target_label: workspace_id
       - source_labels: [__address__]
         target_label: __param_target
       - source_labels: [display_name]
@@ -102,6 +117,11 @@ scrape_configs:
           - "@TARGETS@/infra/v2-infra-fw-ping-*.json"
         refresh_interval: 10s
     relabel_configs:
+      # Workspace ownership written by the V2 publisher (file_sd metadata is
+      # dropped after relabelling, so it is copied into a stored label). Used
+      # for archive scope evidence only, never for identity attribution.
+      - source_labels: [__meta_workspace_id]
+        target_label: workspace_id
       - source_labels: [__address__]
         target_label: __param_target
       - source_labels: [display_name]
@@ -124,6 +144,11 @@ scrape_configs:
           - "@TARGETS@/infra/v2-infra-fw-unit-ping-*.json"
         refresh_interval: 10s
     relabel_configs:
+      # Workspace ownership written by the V2 publisher (file_sd metadata is
+      # dropped after relabelling, so it is copied into a stored label). Used
+      # for archive scope evidence only, never for identity attribution.
+      - source_labels: [__meta_workspace_id]
+        target_label: workspace_id
       - source_labels: [__address__]
         target_label: __param_target
       - source_labels: [display_name]
@@ -146,6 +171,11 @@ scrape_configs:
           - "@TARGETS@/infra/v2-infra-srv-ping-*.json"
         refresh_interval: 10s
     relabel_configs:
+      # Workspace ownership written by the V2 publisher (file_sd metadata is
+      # dropped after relabelling, so it is copied into a stored label). Used
+      # for archive scope evidence only, never for identity attribution.
+      - source_labels: [__meta_workspace_id]
+        target_label: workspace_id
       - source_labels: [__address__]
         target_label: __param_target
       - source_labels: [display_name]
@@ -169,6 +199,11 @@ scrape_configs:
           - "@TARGETS@/ap/*.json"
         refresh_interval: 60s
     relabel_configs:
+      # Workspace ownership written by the V2 publisher (file_sd metadata is
+      # dropped after relabelling, so it is copied into a stored label). Used
+      # for archive scope evidence only, never for identity attribution.
+      - source_labels: [__meta_workspace_id]
+        target_label: workspace_id
       - source_labels: [__address__]
         target_label: __param_target
       - source_labels: [display_name]
@@ -191,6 +226,11 @@ scrape_configs:
           - "@TARGETS@/players/*.json"
         refresh_interval: 10s
     relabel_configs:
+      # Workspace ownership written by the V2 publisher (file_sd metadata is
+      # dropped after relabelling, so it is copied into a stored label). Used
+      # for archive scope evidence only, never for identity attribution.
+      - source_labels: [__meta_workspace_id]
+        target_label: workspace_id
       - source_labels: [__address__]
         target_label: __param_target
       - source_labels: [__param_target]
@@ -215,6 +255,11 @@ scrape_configs:
           - "@TARGETS@/custom/*.json"
         refresh_interval: 10s
     relabel_configs:
+      # Workspace ownership written by the V2 publisher (file_sd metadata is
+      # dropped after relabelling, so it is copied into a stored label). Used
+      # for archive scope evidence only, never for identity attribution.
+      - source_labels: [__meta_workspace_id]
+        target_label: workspace_id
       - source_labels: [__address__]
         target_label: __param_target
       - source_labels: [__address__]
@@ -239,6 +284,11 @@ scrape_configs:
           - "@TARGETS@/snmp/v2-firewall-snmp-*.json"
         refresh_interval: 30s
     relabel_configs:
+      # Workspace ownership written by the V2 publisher (file_sd metadata is
+      # dropped after relabelling, so it is copied into a stored label). Used
+      # for archive scope evidence only, never for identity attribution.
+      - source_labels: [__meta_workspace_id]
+        target_label: workspace_id
       - source_labels: [__address__]
         target_label: __param_target
       - source_labels: [__param_target]
@@ -259,6 +309,11 @@ scrape_configs:
           - "@TARGETS@/snmp/v2-infra-fw-snmp-*.json"
         refresh_interval: 60s
     relabel_configs:
+      # Workspace ownership written by the V2 publisher (file_sd metadata is
+      # dropped after relabelling, so it is copied into a stored label). Used
+      # for archive scope evidence only, never for identity attribution.
+      - source_labels: [__meta_workspace_id]
+        target_label: workspace_id
       - source_labels: [__address__]
         target_label: __param_target
       - source_labels: [display_name]
@@ -281,6 +336,11 @@ scrape_configs:
           - "@TARGETS@/snmp/v2-infra-fw-ha-snmp-*.json"
         refresh_interval: 60s
     relabel_configs:
+      # Workspace ownership written by the V2 publisher (file_sd metadata is
+      # dropped after relabelling, so it is copied into a stored label). Used
+      # for archive scope evidence only, never for identity attribution.
+      - source_labels: [__meta_workspace_id]
+        target_label: workspace_id
       - source_labels: [__address__]
         target_label: __param_target
       - source_labels: [display_name]
@@ -303,6 +363,11 @@ scrape_configs:
           - "@TARGETS@/snmp/v2-infra-switch-ifmib-*.json"
         refresh_interval: 60s
     relabel_configs:
+      # Workspace ownership written by the V2 publisher (file_sd metadata is
+      # dropped after relabelling, so it is copied into a stored label). Used
+      # for archive scope evidence only, never for identity attribution.
+      - source_labels: [__meta_workspace_id]
+        target_label: workspace_id
       - source_labels: [__address__]
         target_label: __param_target
       - source_labels: [display_name]
@@ -325,6 +390,11 @@ scrape_configs:
           - "@TARGETS@/snmp/v2-infra-switch-snmp-*.json"
         refresh_interval: 60s
     relabel_configs:
+      # Workspace ownership written by the V2 publisher (file_sd metadata is
+      # dropped after relabelling, so it is copied into a stored label). Used
+      # for archive scope evidence only, never for identity attribution.
+      - source_labels: [__meta_workspace_id]
+        target_label: workspace_id
       - source_labels: [__address__]
         target_label: __param_target
       - source_labels: [display_name]
@@ -347,6 +417,11 @@ scrape_configs:
           - "@TARGETS@/snmp/v2-infra-switch-resources-*.json"
         refresh_interval: 60s
     relabel_configs:
+      # Workspace ownership written by the V2 publisher (file_sd metadata is
+      # dropped after relabelling, so it is copied into a stored label). Used
+      # for archive scope evidence only, never for identity attribution.
+      - source_labels: [__meta_workspace_id]
+        target_label: workspace_id
       - source_labels: [__address__]
         target_label: __param_target
       - source_labels: [display_name]

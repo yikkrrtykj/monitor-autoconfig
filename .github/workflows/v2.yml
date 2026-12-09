@@ -163,8 +163,9 @@ jobs:
         run: |
           set -euo pipefail
           MONITOR_V2_PROM_RELEASE="$RUNNER_TEMP/prometheus-${PROM_VERSION}.linux-amd64" \
-            go test -mod=readonly -count=1 -v -run '^TestRealPrometheusArchiveTSDB$' ./internal/archive | tee "$RUNNER_TEMP/archive-tsdb.log"
+            go test -mod=readonly -count=1 -v -run '^TestRealPrometheusArchive(TSDB|ScopeCounterExamples)$' ./internal/archive | tee "$RUNNER_TEMP/archive-tsdb.log"
           grep -qx -- '--- PASS: TestRealPrometheusArchiveTSDB ([0-9.]*s)' "$RUNNER_TEMP/archive-tsdb.log"
+          grep -qx -- '--- PASS: TestRealPrometheusArchiveScopeCounterExamples ([0-9.]*s)' "$RUNNER_TEMP/archive-tsdb.log"
       - name: E-R01 Standalone Prometheus config and recording rules check
         env:
           PROM_VERSION: ${{ matrix.version }}
@@ -183,6 +184,10 @@ jobs:
             -e "s|@SNMP_LISTEN@|127.0.0.1:19116|g" \
             deploy/v2/standalone/prometheus.yml.tmpl >"$tmp_cfg/prometheus/prometheus.yml"
           "$RUNNER_TEMP/prometheus-${PROM_VERSION}.linux-amd64/promtool" check config "$tmp_cfg/prometheus/prometheus.yml"
+          # Every file_sd job stores the publisher's Workspace (archive scope evidence).
+          jobs=$(grep -c 'file_sd_configs:' "$tmp_cfg/prometheus/prometheus.yml")
+          owned=$(grep -c 'source_labels: \[__meta_workspace_id\]' "$tmp_cfg/prometheus/prometheus.yml")
+          test "$jobs" -gt 0 && test "$jobs" = "$owned"
       - name: Download pinned Blackbox Exporter (checksum verified)
         if: matrix.version == '2.53.1'
         env:

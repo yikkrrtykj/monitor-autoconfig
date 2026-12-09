@@ -1709,7 +1709,7 @@ func (r *Runtime) publishOrRevokeLocked(st *wsPing, cfg Config, ws string, cview
 		}
 	}
 
-	body, err := FileSD(ts)
+	body, err := FileSD(ws, ts)
 	if err != nil {
 		r.publishFailures.Add(1)
 		r.mu.Lock()

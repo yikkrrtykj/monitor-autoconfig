@@ -149,6 +149,8 @@ type MetricsArchive struct {
 	RangeStart   string           `json:"range_start,omitempty"`
 	RangeEnd     string           `json:"range_end,omitempty"`
 	SeriesCounts map[string]int64 `json:"series_counts,omitempty"`
+	// Evidence is recomputed on the restored copy by a drill (exact match).
+	Evidence *TSDBEvidence `json:"evidence,omitempty"`
 }
 
 type line struct {
@@ -733,7 +735,19 @@ type DrillResult struct {
 type DrillOptions struct {
 	PrometheusBin    string
 	MetricsTargetDir string
+	// ExtractOnly restores the TSDB files without starting Prometheus. Such a
+	// drill never verifies time-series content, so it fails unless asked for
+	// explicitly (tests of the file path only).
+	ExtractOnly bool
 }
+
+// ErrMetricsMismatch: the restored TSDB does not reproduce the archived
+// evidence (time range, per-job series or sample counts, attribution).
+var ErrMetricsMismatch = errors.New("archive_metrics_mismatch")
+
+// ErrMetricsDrillNeedsPrometheus: a complete archive was drilled without a
+// Prometheus binary, so its time series were never queried.
+var ErrMetricsDrillNeedsPrometheus = errors.New("archive_metrics_drill_requires_prometheus")
 
 // RestoreDrill verifies the archive and restores it into a new isolated
 // database at target (which must not exist): the active database is never

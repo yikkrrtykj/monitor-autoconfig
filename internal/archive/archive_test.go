@@ -310,16 +310,30 @@ func TestCompleteStandaloneTSDBArchiveEligibilityAndGates(t *testing.T) {
 	foreignLabel := ""
 	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/api/v1/series":
+			owner := "solo"
+			if foreignLabel != "" {
+				owner = foreignLabel
+			}
+			data := []map[string]string{
+				{"__name__": "probe_success", "job": "player-ping", "workspace_id": "solo"},
+				{"__name__": "probe_success", "job": "infra-isp-ping", "workspace_id": owner},
+				{"__name__": "ifHCInOctets", "job": "firewall-snmp", "workspace_id": "solo"},
+				{"__name__": "ifHCOutOctets", "job": "firewall-snmp", "workspace_id": "solo"},
+				{"__name__": "up", "job": "prometheus"},
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": data})
 		case "/api/v1/query":
 			q := r.URL.Query().Get("query")
 			res := []map[string]any{}
-			if strings.Contains(q, "count by") && foreignLabel != "" {
-				res = append(res, map[string]any{
-					"metric": map[string]string{"workspace_id": foreignLabel},
-					"value":  []any{1765188000, "3"},
-				})
-			} else if strings.Contains(q, "player-ping") || strings.Contains(q, "infra-isp-ping") || strings.Contains(q, "firewall-snmp") {
-				res = append(res, map[string]any{"metric": map[string]string{}, "value": []any{1765188000, "5"}})
+			switch {
+			case strings.Contains(q, `"probe_success"`):
+				res = append(res, map[string]any{"metric": map[string]string{"job": "player-ping"}, "value": []any{1765188000, "5"}},
+					map[string]any{"metric": map[string]string{"job": "infra-isp-ping"}, "value": []any{1765188000, "5"}})
+			case strings.Contains(q, `"ifHC`):
+				res = append(res, map[string]any{"metric": map[string]string{"job": "firewall-snmp"}, "value": []any{1765188000, "5"}})
+			case strings.Contains(q, `"up"`):
+				res = append(res, map[string]any{"metric": map[string]string{"job": "prometheus"}, "value": []any{1765188000, "5"}})
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"resultType": "vector", "result": res}})
 		case "/api/v1/admin/tsdb/snapshot":
@@ -328,7 +342,7 @@ func TestCompleteStandaloneTSDBArchiveEligibilityAndGates(t *testing.T) {
 			if err := os.MkdirAll(filepath.Join(snapPath, "chunks"), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			_ = os.WriteFile(filepath.Join(snapPath, "meta.json"), []byte(`{"ulid":"01TESTBLOCK","version":1}`), 0o600)
+			_ = os.WriteFile(filepath.Join(snapPath, "meta.json"), []byte(`{"ulid":"01TESTBLOCK","version":1,"minTime":1765187000000,"maxTime":1765188000000}`), 0o600)
 			_ = os.WriteFile(filepath.Join(snapPath, "chunks", "000001"), []byte("tsdb-chunk-bytes"), 0o600)
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"name": snapName}})
 		default:
@@ -370,12 +384,20 @@ func TestCompleteStandaloneTSDBArchiveEligibilityAndGates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Verify complete failed: %v", err)
 	}
-	if len(rep.Manifest.Components.Metrics.SeriesCounts) != 3 {
-		t.Fatalf("series counts missing: %+v", rep.Manifest.Components.Metrics.SeriesCounts)
+	if sc := rep.Manifest.Components.Metrics.SeriesCounts; len(sc) != 4 || sc["firewall-snmp"] != 2 || sc["player-ping"] != 1 {
+		t.Fatalf("series counts missing: %+v", sc)
+	}
+	if ev := rep.Manifest.Components.Metrics.Evidence; ev == nil || ev.WANSeries != 2 || ev.SamplesByJob["firewall-snmp"] != 10 || ev.MinTimeMS != 1765187000000 || ev.MaxTimeMS != 1765188000000 {
+		t.Fatalf("evidence: %+v", ev)
+	}
+	// Without a Prometheus binary the drill cannot query the series and fails
+	// closed; extract-only is an explicit file-level check, not a drill pass.
+	if _, err := archive.RestoreDrillWithOptions(ctx, archPath, keys, filepath.Join(dir, "drill0.db"), archive.DrillOptions{}); !errors.Is(err, archive.ErrMetricsDrillNeedsPrometheus) {
+		t.Fatalf("drill without prometheus: %v", err)
 	}
 
 	extractTSDB := filepath.Join(dir, "extracted-tsdb")
-	dres, err := archive.RestoreDrillWithOptions(ctx, archPath, keys, filepath.Join(dir, "drill.db"), archive.DrillOptions{MetricsTargetDir: extractTSDB})
+	dres, err := archive.RestoreDrillWithOptions(ctx, archPath, keys, filepath.Join(dir, "drill.db"), archive.DrillOptions{MetricsTargetDir: extractTSDB, ExtractOnly: true})
 	if err != nil || !dres.MetricsRestored || dres.Completeness != archive.CompletenessComplete {
 		t.Fatalf("RestoreDrillWithOptions: %+v err=%v", dres, err)
 	}

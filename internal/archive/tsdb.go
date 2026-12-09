@@ -87,7 +87,20 @@ func queryPromVector(ctx context.Context, client *http.Client, baseURL, expr str
 	metric map[string]string
 	val    float64
 }, error) {
+	return queryPromVectorAt(ctx, client, baseURL, expr, 0)
+}
+
+// queryPromVectorAt evaluates expr at evalMS (milliseconds since the epoch;
+// 0 means now). Archive evidence is always evaluated at the snapshot's last
+// sample time so it can be recomputed exactly on a restored copy later.
+func queryPromVectorAt(ctx context.Context, client *http.Client, baseURL, expr string, evalMS int64) ([]struct {
+	metric map[string]string
+	val    float64
+}, error) {
 	u := strings.TrimRight(baseURL, "/") + "/api/v1/query?query=" + url.QueryEscape(expr)
+	if evalMS > 0 {
+		u += "&time=" + strconv.FormatFloat(float64(evalMS)/1000, 'f', 3, 64)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -208,22 +221,6 @@ func attachStandaloneTSDB(ctx context.Context, keys *backupkey.Keyring, keyID, w
 		}
 	}
 
-	seriesCounts := map[string]int64{}
-	for _, job := range []string{"player-ping", "infra-isp-ping", "firewall-snmp"} {
-		if n, ok, qerr := queryPromScalar(ctx, client, promBase, fmt.Sprintf(`count({job=%q})`, job)); qerr == nil && ok {
-			seriesCounts[job] = n
-		} else if qerr == nil {
-			seriesCounts[job] = 0
-		}
-	}
-	rangeStart, rangeEnd := "", ""
-	if rMin, err := queryPromVector(ctx, client, promBase, `min(timestamp({job=~".+"}))`); err == nil && len(rMin) > 0 && rMin[0].val > 0 {
-		rangeStart = timefmt.Format(time.Unix(int64(rMin[0].val), 0).UTC())
-	}
-	if rMax, err := queryPromVector(ctx, client, promBase, `max(timestamp({job=~".+"}))`); err == nil && len(rMax) > 0 && rMax[0].val > 0 {
-		rangeEnd = timefmt.Format(time.Unix(int64(rMax[0].val), 0).UTC())
-	}
-
 	snapName, err := triggerPromSnapshot(ctx, client, promBase)
 	if err != nil {
 		return MetricsArchive{}, &scopeFailure{reason: "tsdb_snapshot_failed", cause: err}
@@ -244,6 +241,18 @@ func attachStandaloneTSDB(ctx context.Context, keys *backupkey.Keyring, keyID, w
 		return MetricsArchive{}, &scopeFailure{reason: "tsdb_snapshot_dir_unsafe"}
 	}
 	defer func() { _ = os.RemoveAll(realSnap) }()
+
+	// The snapshot's own blocks define the archived time range exactly; the
+	// evidence is evaluated on the live Prometheus at the last archived
+	// sample, so samples that arrive after the snapshot never count.
+	minMS, maxMS, err := snapshotRange(realSnap)
+	if err != nil {
+		return MetricsArchive{}, &scopeFailure{reason: "tsdb_snapshot_empty", cause: err}
+	}
+	ev, err := collectTSDBEvidence(ctx, client, promBase, ws, minMS, maxMS)
+	if err != nil {
+		return MetricsArchive{}, err
+	}
 
 	key, err := keys.DeriveKey(keyID, salt, "workspace-archive-tsdb/"+archiveID)
 	if err != nil {
@@ -308,9 +317,10 @@ func attachStandaloneTSDB(ctx context.Context, keys *backupkey.Keyring, keyID, w
 		PlainSHA256:  hex.EncodeToString(fw.plain.Sum(nil)),
 		DataSHA256:   hex.EncodeToString(fw.data.Sum(nil)),
 		SnapshotName: snapName,
-		RangeStart:   rangeStart,
-		RangeEnd:     rangeEnd,
-		SeriesCounts: seriesCounts,
+		RangeStart:   timefmt.Format(time.UnixMilli(minMS).UTC()),
+		RangeEnd:     timefmt.Format(time.UnixMilli(maxMS).UTC()),
+		SeriesCounts: ev.SeriesByJob,
+		Evidence:     &ev,
 	}, nil
 }
 
@@ -585,18 +595,29 @@ func drillTSDB(ctx context.Context, archiveDir string, m Manifest, keys *backupk
 	}
 	checks := []string{"metrics_tsdb_extracted"}
 	if opt.PrometheusBin == "" {
-		return checks, nil, nil
+		if opt.ExtractOnly {
+			return checks, nil, nil
+		}
+		return checks, nil, ErrMetricsDrillNeedsPrometheus
 	}
-
-	queries, err := verifyTSDBWithPrometheus(ctx, opt.PrometheusBin, tsdbDir, m.WorkspaceID)
+	want := m.Components.Metrics.Evidence
+	if want == nil {
+		return checks, nil, fmt.Errorf("%w: manifest has no time-series evidence", ErrMetricsMismatch)
+	}
+	minMS, maxMS, err := snapshotRange(tsdbDir)
+	if err != nil || minMS != want.MinTimeMS || maxMS != want.MaxTimeMS {
+		return checks, nil, fmt.Errorf("%w: restored block range differs", ErrMetricsMismatch)
+	}
+	checks = append(checks, "metrics_range_matches")
+	queries, err := verifyTSDBWithPrometheus(ctx, opt.PrometheusBin, tsdbDir, *want)
 	if err != nil {
 		return checks, queries, err
 	}
-	checks = append(checks, "metrics_prom_started", "metrics_prom_queried")
+	checks = append(checks, "metrics_prom_started", "metrics_prom_queried", "metrics_counts_match")
 	return checks, queries, nil
 }
 
-func verifyTSDBWithPrometheus(ctx context.Context, promBin, tsdbDir, ws string) (map[string]int64, error) {
+func verifyTSDBWithPrometheus(ctx context.Context, promBin, tsdbDir string, want TSDBEvidence) (map[string]int64, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
@@ -667,32 +688,194 @@ func verifyTSDBWithPrometheus(ctx context.Context, promBin, tsdbDir, ws string) 
 		return nil, fmt.Errorf("restored prometheus not ready: %s", strings.TrimSpace(logBuf.String()))
 	}
 
-	// Verify restored TSDB contains no series attributed to another Workspace.
-	for _, label := range []string{"workspace_id", "__meta_workspace_id"} {
-		rows, err := queryPromVector(ctx, client, baseURL, fmt.Sprintf(`count by (%s) ({%s!=""})`, label, label))
-		if err != nil {
-			return nil, err
-		}
-		for _, r := range rows {
-			if got := r.metric[label]; got != "" && got != ws {
-				return nil, ErrScope
-			}
-		}
+	// Recompute the evidence at the archived instant and window; attribution
+	// checks run again on the restored copy.
+	got, err := collectTSDBEvidence(ctx, client, baseURL, want.Workspace, want.MinTimeMS, want.MaxTimeMS)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrMetricsMismatch, err)
 	}
-
-	queries := map[string]int64{}
-	exprs := map[string]string{
-		"player-ping":       `count({job="player-ping"})`,
-		"infra-isp-ping":    `count({job="infra-isp-ping"})`,
-		"firewall-snmp":     `count({job="firewall-snmp"})`,
-		"firewall-snmp-wan": `count({job="firewall-snmp",__name__=~"ifHCInOctets|ifHCOutOctets"})`,
+	queries := map[string]int64{"wan_rx_tx_series": got.WANSeries}
+	for job, n := range got.SeriesByJob {
+		queries[job] = n
+		queries[job+":samples"] = got.SamplesByJob[job]
 	}
-	for name, expr := range exprs {
-		n, _, err := queryPromScalar(ctx, client, baseURL, expr)
-		if err != nil {
-			return queries, err
-		}
-		queries[name] = n
+	if got.WindowSeconds != want.WindowSeconds || got.EvalTimeMS != want.EvalTimeMS ||
+		!equalCounts(got.SeriesByJob, want.SeriesByJob) || !equalCounts(got.SamplesByJob, want.SamplesByJob) || got.WANSeries != want.WANSeries {
+		return queries, fmt.Errorf("%w: restored series/sample counts differ from the manifest", ErrMetricsMismatch)
 	}
 	return queries, nil
+}
+
+// TSDBEvidence is the content proof of an archived Standalone TSDB: the
+// exact block range, the evaluation instant and window, and per-job series
+// and sample counts. A restore drill recomputes it on the restored copy and
+// requires an exact match.
+type TSDBEvidence struct {
+	MinTimeMS     int64            `json:"min_time_ms"`
+	MaxTimeMS     int64            `json:"max_time_ms"`
+	EvalTimeMS    int64            `json:"eval_time_ms"`
+	WindowSeconds int64            `json:"window_seconds"`
+	SeriesByJob   map[string]int64 `json:"series_by_job"`
+	SamplesByJob  map[string]int64 `json:"samples_by_job"`
+	WANSeries     int64            `json:"wan_rx_tx_series"`
+	Workspace     string           `json:"workspace_id"`
+}
+
+// selfScrapeJobs carry no Workspace label (component self-monitoring).
+const selfScrapeJobs = "prometheus|blackbox-exporter|snmp-exporter"
+
+// snapshotRange reads every block meta.json of a TSDB directory and returns
+// the overall [minTime, maxTime) in milliseconds.
+func snapshotRange(dir string) (int64, int64, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, 0, err
+	}
+	var minMS, maxMS int64
+	found := false
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, e.Name(), "meta.json"))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return 0, 0, err
+		}
+		var meta struct {
+			MinTime *int64 `json:"minTime"`
+			MaxTime *int64 `json:"maxTime"`
+		}
+		if err := json.Unmarshal(raw, &meta); err != nil || meta.MinTime == nil || meta.MaxTime == nil || *meta.MaxTime <= *meta.MinTime {
+			return 0, 0, fmt.Errorf("block %s: invalid meta.json", e.Name())
+		}
+		if !found || *meta.MinTime < minMS {
+			minMS = *meta.MinTime
+		}
+		if !found || *meta.MaxTime > maxMS {
+			maxMS = *meta.MaxTime
+		}
+		found = true
+	}
+	if !found {
+		return 0, 0, errors.New("snapshot has no blocks")
+	}
+	return minMS, maxMS, nil
+}
+
+// collectTSDBEvidence evaluates the content proof at the last archived
+// sample (block maxTime is exclusive). It fails closed when any series is
+// attributed to another Workspace or carries no Workspace label outside the
+// component self-scrapes.
+// maxEvidenceSeries and maxEvidenceNames bound the evidence collection: an
+// archive whose TSDB exceeds them fails closed instead of reading unbounded
+// data.
+const (
+	maxEvidenceSeries = 200000
+	maxEvidenceNames  = 500
+)
+
+// promSeries lists every series with a sample in [startMS, endMS] through the
+// series API (exact range, no lookback window).
+func promSeries(ctx context.Context, client *http.Client, base, match string, startMS, endMS int64) ([]map[string]string, error) {
+	sec := func(ms int64) string { return strconv.FormatFloat(float64(ms)/1000, 'f', 3, 64) }
+	u := strings.TrimRight(base, "/") + "/api/v1/series?match[]=" + url.QueryEscape(match) + "&start=" + sec(startMS) + "&end=" + sec(endMS)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("prom series http %d", resp.StatusCode)
+	}
+	var parsed struct {
+		Status string              `json:"status"`
+		Data   []map[string]string `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil || parsed.Status != "success" {
+		return nil, errors.New("prom series invalid response")
+	}
+	return parsed.Data, nil
+}
+
+// collectTSDBEvidence computes the scope and content evidence of a TSDB over
+// the exact block range [minMS, maxMS]. Every query is pinned to that range,
+// so the same TSDB yields the same evidence whenever it is evaluated. Series
+// come from the series API; samples are counted one metric name at a time
+// (count_over_time drops __name__, so a multi-metric selector would collide).
+func collectTSDBEvidence(ctx context.Context, client *http.Client, base, ws string, minMS, maxMS int64) (TSDBEvidence, error) {
+	ev := TSDBEvidence{MinTimeMS: minMS, MaxTimeMS: maxMS, EvalTimeMS: maxMS - 1, Workspace: ws,
+		SeriesByJob: map[string]int64{}, SamplesByJob: map[string]int64{}}
+	ev.WindowSeconds = (maxMS-minMS+999)/1000 + 1
+	fail := func(err error) error { return &scopeFailure{reason: "tsdb_evidence_query_failed", cause: err} }
+	series, err := promSeries(ctx, client, base, `{job=~".+"}`, minMS, maxMS-1)
+	if err != nil {
+		return ev, fail(err)
+	}
+	if len(series) > maxEvidenceSeries {
+		return ev, &scopeFailure{reason: "tsdb_evidence_too_large"}
+	}
+	self := map[string]bool{}
+	for _, j := range strings.Split(selfScrapeJobs, "|") {
+		self[j] = true
+	}
+	names := map[string]bool{}
+	for _, s := range series {
+		owner, job := s["workspace_id"], s["job"]
+		if owner != "" && owner != ws {
+			return ev, &scopeFailure{reason: "tsdb_foreign_workspace_series"}
+		}
+		if owner == "" && !self[job] {
+			return ev, &scopeFailure{reason: "tsdb_unattributed_series"}
+		}
+		ev.SeriesByJob[job]++
+		names[s["__name__"]] = true
+		if n := s["__name__"]; n == "ifHCInOctets" || n == "ifHCOutOctets" {
+			ev.WANSeries++
+		}
+	}
+	if len(ev.SeriesByJob) == 0 {
+		return ev, &scopeFailure{reason: "tsdb_snapshot_empty"}
+	}
+	if len(names) > maxEvidenceNames {
+		return ev, &scopeFailure{reason: "tsdb_evidence_too_large"}
+	}
+	sorted := make([]string, 0, len(names))
+	for n := range names {
+		sorted = append(sorted, n)
+	}
+	sort.Strings(sorted)
+	win := strconv.FormatInt(ev.WindowSeconds, 10) + "s"
+	for _, n := range sorted {
+		rows, err := queryPromVectorAt(ctx, client, base, `sum by (job) (count_over_time({__name__=`+strconv.Quote(n)+`,job=~".+"}[`+win+`]))`, ev.EvalTimeMS)
+		if err != nil {
+			return ev, fail(err)
+		}
+		for _, r := range rows {
+			ev.SamplesByJob[r.metric["job"]] += int64(r.val)
+		}
+	}
+	return ev, nil
+}
+
+func equalCounts(a, b map[string]int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
 }
