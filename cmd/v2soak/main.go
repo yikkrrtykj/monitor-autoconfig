@@ -21,6 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -70,18 +71,46 @@ type Sample struct {
 	PromUpTargets      int64     `json:"prom_up_targets,omitempty"`
 	PromProbeSeries    int64     `json:"prom_probe_series,omitempty"`
 	PromError          string    `json:"prom_error,omitempty"`
+
+	// Process CPU from /proc/<pid>/stat (utime+stime, seconds).
+	CPUSeconds float64 `json:"cpu_seconds,omitempty"`
+	// Runtime evidence read from the System Health domain of /live.
+	HealthSeen       bool     `json:"health_seen,omitempty"`
+	HeapAllocBytes   uint64   `json:"heap_alloc_bytes,omitempty"`
+	Goroutines       int      `json:"goroutines,omitempty"`
+	PingFresh        bool     `json:"ping_fresh,omitempty"`
+	InfraFresh       bool     `json:"infra_fresh,omitempty"`
+	PlayersFresh     bool     `json:"players_fresh,omitempty"`
+	DegradedComps    []string `json:"degraded_components,omitempty"`
+	SSERejected      int64    `json:"sse_rejected,omitempty"`
+	SSESlowClosed    int64    `json:"sse_slow_closed,omitempty"`
+	SSEMaxDeliveryMs float64  `json:"sse_max_delivery_ms,omitempty"`
+	LiveMillis       float64  `json:"live_ms,omitempty"`
+	// Prometheus: scrape freshness and down targets, query latency.
+	PromStaleSeconds float64 `json:"prom_stale_seconds,omitempty"`
+	PromDownTargets  int64   `json:"prom_down_targets,omitempty"`
+	PromQueryMillis  float64 `json:"prom_query_ms,omitempty"`
+	// Shadow zero-send: every delivery with a send attempt counts, whatever
+	// its final state (sent, failed, uncertain): the request may have left.
+	SendAttempts int64 `json:"deliveries_with_attempts"`
 }
 
 // Thresholds of the verdict.
 type Thresholds struct {
-	MinAvailability float64       `json:"min_availability"`
-	MaxReadyMillis  float64       `json:"max_ready_p99_ms"`
-	MaxRSSGrowth    float64       `json:"max_rss_growth_ratio"`
-	MaxFDGrowth     int           `json:"max_open_files_growth"`
-	MaxWALBytes     int64         `json:"max_wal_bytes"`
-	MaxSampleGap    time.Duration `json:"max_sample_gap"`
-	Warmup          time.Duration `json:"warmup"`
-	ShadowNoSend    bool          `json:"shadow_no_send"`
+	MinAvailability    float64       `json:"min_availability"`
+	MaxReadyMillis     float64       `json:"max_ready_p99_ms"`
+	MaxRSSGrowth       float64       `json:"max_rss_growth_ratio"`
+	MaxFDGrowth        int           `json:"max_open_files_growth"`
+	MaxWALBytes        int64         `json:"max_wal_bytes"`
+	MaxSampleGap       time.Duration `json:"max_sample_gap"`
+	Warmup             time.Duration `json:"warmup"`
+	ShadowNoSend       bool          `json:"shadow_no_send"`
+	MaxCPUPercent      float64       `json:"max_cpu_avg_percent"`
+	MaxGoroutineGrowth int           `json:"max_goroutine_growth"`
+	MaxHeapGrowth      float64       `json:"max_heap_growth_ratio"`
+	MaxPromStale       time.Duration `json:"max_prom_stale"`
+	MaxLiveMillis      float64       `json:"max_live_p99_ms"`
+	MaxPromQueryMs     float64       `json:"max_prom_query_p99_ms"`
 }
 
 // EvalOptions carries operational evidence metadata evaluated alongside samples.
@@ -93,11 +122,17 @@ type EvalOptions struct {
 	V1ParityChecked bool
 	V1ParityPassed  bool
 	V1ParityError   string
+	V1ParitySHA256  string
+	V1ParitySummary string
+	BinarySHA256    string
+	BinaryPath      string
 }
 
 // Report is the final result.
 type Report struct {
-	Verdict             string     `json:"verdict"` // passed_72h, short_run_passed, incomplete_evidence, failed, no_samples
+	// passed_72h (standalone/shadow only, >= 72 h), short_run_passed,
+	// self_test_passed, incomplete_evidence, failed, no_samples.
+	Verdict             string     `json:"verdict"`
 	Mode                string     `json:"mode"`
 	ToolVersion         string     `json:"tool_version"`
 	BinaryVersion       string     `json:"binary_version,omitempty"`
@@ -121,6 +156,29 @@ type Report struct {
 	SSEChecksPassed     int        `json:"sse_checks_passed"`
 	PromAvailability    float64    `json:"prom_availability"`
 	V1ParityPassed      bool       `json:"v1_parity_passed"`
+	V1ParitySHA256      string     `json:"v1_parity_sha256,omitempty"`
+	V1ParitySummary     string     `json:"v1_parity_summary,omitempty"`
+	BinarySHA256        string     `json:"binary_sha256,omitempty"`
+	BinaryPath          string     `json:"binary_path,omitempty"`
+	SamplesSHA256       string     `json:"samples_sha256,omitempty"`
+	SendAttempts        int64      `json:"deliveries_with_attempts"`
+	CPUAvgPercent       float64    `json:"cpu_avg_percent"`
+	HeapBaseline        uint64     `json:"heap_baseline_bytes"`
+	HeapMax             uint64     `json:"heap_max_bytes"`
+	HeapEnd             uint64     `json:"heap_end_bytes"`
+	GoroutinesBaseline  int        `json:"goroutines_baseline"`
+	GoroutinesMax       int        `json:"goroutines_max"`
+	GoroutinesEnd       int        `json:"goroutines_end"`
+	PingFreshness       float64    `json:"ping_freshness"`
+	InfraFreshness      float64    `json:"infra_freshness"`
+	PlayersFreshness    float64    `json:"players_freshness"`
+	PromStaleMaxSeconds float64    `json:"prom_stale_max_seconds"`
+	PromDownMax         int64      `json:"prom_down_targets_max"`
+	PromQueryP99        float64    `json:"prom_query_p99_ms"`
+	LiveP99             float64    `json:"live_p99_ms"`
+	SSERejectedDelta    int64      `json:"sse_rejected_during_run"`
+	SSESlowClosedDelta  int64      `json:"sse_slow_closed_during_run"`
+	DegradedComponents  []string   `json:"degraded_components"`
 	MissingEvidence     []string   `json:"missing_evidence"`
 	Failures            []string   `json:"failures"`
 	Thresholds          Thresholds `json:"thresholds"`
@@ -177,6 +235,13 @@ func run(args []string, stdout io.Writer) error {
 	fs.Int64Var(&th.MaxWALBytes, "max-wal-bytes", th.MaxWALBytes, "maximum WAL size")
 	fs.DurationVar(&th.MaxSampleGap, "max-sample-gap", 0, "maximum gap between consecutive samples (default max(3*interval, 60s))")
 	fs.DurationVar(&th.Warmup, "warmup", th.Warmup, "baseline is taken after this time")
+	fs.Float64Var(&th.MaxCPUPercent, "max-cpu-percent", 200, "maximum average process CPU over the run (one core = 100)")
+	fs.IntVar(&th.MaxGoroutineGrowth, "max-goroutine-growth", 500, "maximum goroutine growth after warm-up")
+	fs.Float64Var(&th.MaxHeapGrowth, "max-heap-growth", 1.0, "maximum heap growth after warm-up (ratio)")
+	fs.DurationVar(&th.MaxPromStale, "max-prom-stale", 60*time.Second, "maximum age of the newest scrape of any target")
+	fs.Float64Var(&th.MaxLiveMillis, "max-live-ms", 1000, "maximum p99 /live latency")
+	fs.Float64Var(&th.MaxPromQueryMs, "max-prom-query-ms", 1000, "maximum p99 Prometheus probe query latency")
+	expectExe := fs.String("expect-exe", "monitor", "basename the -pid executable must have")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -251,12 +316,31 @@ func run(args []string, stdout io.Writer) error {
 	}
 	if *parityFile != "" {
 		evalOpts.V1ParityChecked = true
-		ok, perr := inspectParityFile(*parityFile)
+		ok, sum, summary, perr := inspectParityFile(*parityFile)
+		evalOpts.V1ParitySHA256, evalOpts.V1ParitySummary = sum, summary
 		if perr != nil {
 			evalOpts.V1ParityError = perr.Error()
 		} else {
 			evalOpts.V1ParityPassed = ok
 		}
+	}
+	if *pid > 0 {
+		// The PID must be the monitor process now; its executable is hashed
+		// and bound into the report, so evidence cannot come from another
+		// process that happens to answer on the same port.
+		exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", *pid))
+		if err != nil {
+			return fmt.Errorf("-pid %d: executable not readable: %w", *pid, err)
+		}
+		exe = strings.TrimSuffix(exe, " (deleted)")
+		if *expectExe != "" && filepath.Base(exe) != *expectExe {
+			return fmt.Errorf("-pid %d runs %s, not %s", *pid, filepath.Base(exe), *expectExe)
+		}
+		sum, err := fileSHA256(fmt.Sprintf("/proc/%d/exe", *pid))
+		if err != nil {
+			return fmt.Errorf("-pid %d: hash executable: %w", *pid, err)
+		}
+		evalOpts.BinaryPath, evalOpts.BinarySHA256 = exe, sum
 	}
 
 	if err := os.Mkdir(*out, 0o700); err != nil {
@@ -324,7 +408,18 @@ func run(args []string, stdout io.Writer) error {
 		break
 	}
 
+	if err := f.Sync(); err != nil {
+		return err
+	}
 	rep := EvaluateWithOptions(samples, *require, th, evalOpts)
+	if sum, err := fileSHA256(filepath.Join(*out, "samples.jsonl")); err == nil {
+		rep.SamplesSHA256 = sum
+	} else {
+		rep.MissingEvidence = append(rep.MissingEvidence, "samples_sha256")
+		if rep.Verdict != "failed" {
+			rep.Verdict = "incomplete_evidence"
+		}
+	}
 	raw, _ := json.MarshalIndent(rep, "", "  ")
 	if err := os.WriteFile(filepath.Join(*out, "report.json"), append(raw, '\n'), 0o600); err != nil {
 		return err
@@ -390,6 +485,9 @@ func sample(ctx context.Context, c *http.Client, base string, pid int, dataDir s
 
 	if pid > 0 {
 		s.RSSBytes, s.Threads, s.OpenFiles, s.ProcessStartTicks, s.ProcessCmdline, s.ProcessAlive = procIdentity(pid)
+		if raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil {
+			s.CPUSeconds, _ = parseProcStatCPU(string(raw))
+		}
 	}
 
 	if dataDir != "" {
@@ -400,7 +498,7 @@ func sample(ctx context.Context, c *http.Client, base string, pid int, dataDir s
 			s.DBReadError = dbOpenErr
 		} else if db != nil {
 			qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			if qerr := db.QueryRowContext(qctx, `SELECT count(*) FILTER (WHERE state='sent'), count(*) FILTER (WHERE state LIKE 'suppressed%') FROM notification_deliveries`).Scan(&s.Sent, &s.Suppressed); qerr != nil {
+			if qerr := db.QueryRowContext(qctx, `SELECT count(*) FILTER (WHERE state='sent'), count(*) FILTER (WHERE state LIKE 'suppressed%'), count(*) FILTER (WHERE attempts > 0) FROM notification_deliveries`).Scan(&s.Sent, &s.Suppressed, &s.SendAttempts); qerr != nil {
 				s.DBReadError = classifyDB(qerr)
 			}
 			cancel()
@@ -434,18 +532,21 @@ func probeLiveAndSSE(ctx context.Context, c *http.Client, base, wsID, username, 
 	}
 
 	s.LiveAttempted = true
+	liveStart := time.Now()
 	code, raw, err := doLive()
 	if err == nil && code == http.StatusUnauthorized {
 		if lerr := loginLoopback(ctx, c, base, username, password); lerr == nil {
 			code, raw, err = doLive()
 		}
 	}
+	s.LiveMillis = float64(time.Since(liveStart).Microseconds()) / 1000
 	if err != nil {
 		s.LiveError = classify(err)
 	} else {
 		s.LiveStatus = code
 		if code == http.StatusOK {
 			s.LiveOK = true
+			readHealth(raw, s)
 			s.LiveSystemHealthOK = checkLiveEnvelopeOK(raw)
 			if !s.LiveSystemHealthOK {
 				s.LiveOK = false
@@ -522,6 +623,65 @@ func checkLiveEnvelopeOK(raw []byte) bool {
 	return true
 }
 
+// readHealth records the runtime evidence of the System Health domain: Go
+// heap and goroutines, Ping/Infra/Players freshness, degraded components and
+// SSE delivery counters. A missing domain leaves HealthSeen false, so the
+// evaluation reports the evidence as missing instead of healthy.
+func readHealth(raw []byte, s *Sample) {
+	var env struct {
+		Data struct {
+			Domains map[string]struct {
+				Expired bool            `json:"expired"`
+				Body    json.RawMessage `json:"body"`
+			} `json:"domains"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &env) != nil {
+		return
+	}
+	sh, ok := env.Data.Domains["system_health"]
+	if !ok || sh.Expired || len(sh.Body) == 0 {
+		return
+	}
+	var hb struct {
+		Domains map[string]struct {
+			Available bool `json:"available"`
+			Expired   bool `json:"expired"`
+		} `json:"domains"`
+		ComponentStates map[string]struct {
+			State string `json:"state"`
+		} `json:"component_states"`
+		Process *struct {
+			HeapAllocBytes uint64 `json:"heap_alloc_bytes"`
+			Goroutines     int    `json:"goroutines"`
+		} `json:"process"`
+		Delivery *struct {
+			Rejected      int64    `json:"rejected"`
+			SlowClosed    int64    `json:"slow_closed"`
+			MaxDeliveryMs *float64 `json:"max_delivery_ms"`
+		} `json:"delivery"`
+	}
+	if json.Unmarshal(sh.Body, &hb) != nil || hb.Process == nil || hb.Process.Goroutines <= 0 {
+		return
+	}
+	s.HealthSeen = true
+	s.HeapAllocBytes, s.Goroutines = hb.Process.HeapAllocBytes, hb.Process.Goroutines
+	fresh := func(name string) bool { d, ok := hb.Domains[name]; return ok && d.Available && !d.Expired }
+	s.PingFresh, s.InfraFresh, s.PlayersFresh = fresh("ping"), fresh("infra"), fresh("players")
+	for name, st := range hb.ComponentStates {
+		if st.State != "ok" && st.State != "disabled" {
+			s.DegradedComps = append(s.DegradedComps, name+":"+st.State)
+		}
+	}
+	sort.Strings(s.DegradedComps)
+	if hb.Delivery != nil {
+		s.SSERejected, s.SSESlowClosed = hb.Delivery.Rejected, hb.Delivery.SlowClosed
+		if hb.Delivery.MaxDeliveryMs != nil {
+			s.SSEMaxDeliveryMs = *hb.Delivery.MaxDeliveryMs
+		}
+	}
+}
+
 func probeProm(ctx context.Context, c *http.Client, promBase string, s *Sample) {
 	s.PromAttempted = true
 	q := func(expr string) (int64, error) {
@@ -558,11 +718,13 @@ func probeProm(ctx context.Context, c *http.Client, promBase string, s *Sample) 
 			return 0, nil
 		}
 		vstr, _ := out.Data.Result[0].Value[1].(string)
-		v, _ := strconv.ParseInt(vstr, 10, 64)
-		return v, nil
+		v, _ := strconv.ParseFloat(vstr, 64)
+		return int64(math.Ceil(v)), nil
 	}
 
+	start := time.Now()
 	up, err := q(`count(up==1)`)
+	s.PromQueryMillis = float64(time.Since(start).Microseconds()) / 1000
 	if err != nil {
 		s.PromError = err.Error()
 		return
@@ -572,30 +734,80 @@ func probeProm(ctx context.Context, c *http.Client, promBase string, s *Sample) 
 		s.PromError = err.Error()
 		return
 	}
-	s.PromUpTargets = up
-	s.PromProbeSeries = probes
-	s.PromOK = true
+	down, err := q(`count(up==0)`)
+	if err != nil {
+		s.PromError = err.Error()
+		return
+	}
+	stale, err := q(`max(time() - timestamp(up))`)
+	if err != nil {
+		s.PromError = err.Error()
+		return
+	}
+	s.PromUpTargets, s.PromProbeSeries, s.PromDownTargets, s.PromStaleSeconds = up, probes, down, float64(stale)
+	s.PromOK = up > 0
 }
 
-func inspectParityFile(path string) (bool, error) {
+// inspectParityFile checks the V1/V2 semantic parity report and returns its
+// SHA-256 and a summary, both bound into the soak report.
+func inspectParityFile(path string) (bool, string, string, error) {
 	raw, err := readBounded(path, 4<<20)
 	if err != nil {
-		return false, err
+		return false, "", "", err
 	}
+	h := sha256.Sum256(raw)
+	sum := hex.EncodeToString(h[:])
 	var p v1ParityReport
 	if err := json.Unmarshal(raw, &p); err != nil {
-		return false, fmt.Errorf("invalid parity json: %w", err)
+		return false, sum, "", fmt.Errorf("invalid parity json: %w", err)
+	}
+	summary := fmt.Sprintf("targets=%d devices=%d total=%d", p.ComparedTargets, p.ComparedDevices, p.TotalCompared)
+	if p.Summary != "" {
+		summary += " " + p.Summary
 	}
 	if p.Passed == nil || !*p.Passed {
-		return false, errors.New("v1 parity report did not pass")
+		return false, sum, summary, errors.New("v1 parity report did not pass")
 	}
 	if p.V1Mutated == nil || *p.V1Mutated {
-		return false, errors.New("v1 parity report indicates v1 mutation or missing v1_mutated=false")
+		return false, sum, summary, errors.New("v1 parity report indicates v1 mutation or missing v1_mutated=false")
 	}
 	if p.ComparedTargets <= 0 && p.ComparedDevices <= 0 && p.TotalCompared <= 0 {
-		return false, errors.New("v1 parity report has zero compared entities")
+		return false, sum, summary, errors.New("v1 parity report has zero compared entities")
 	}
-	return true, nil
+	return true, sum, summary, nil
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, io.LimitReader(f, 1<<30)); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// parseProcStatCPU returns utime+stime of /proc/<pid>/stat in seconds
+// (USER_HZ is 100 on Linux).
+func parseProcStatCPU(raw string) (float64, bool) {
+	idx := strings.LastIndexByte(raw, ')')
+	if idx < 0 {
+		return 0, false
+	}
+	f := strings.Fields(raw[idx+1:])
+	// fields[0] is field 3; utime (14) and stime (15) are indexes 11 and 12.
+	if len(f) <= 12 {
+		return 0, false
+	}
+	u, err1 := strconv.ParseUint(f[11], 10, 64)
+	st, err2 := strconv.ParseUint(f[12], 10, 64)
+	if err1 != nil || err2 != nil {
+		return 0, false
+	}
+	return float64(u+st) / 100, true
 }
 
 func readBounded(path string, max int64) ([]byte, error) {
@@ -721,17 +933,22 @@ func EvaluateWithOptions(samples []Sample, require time.Duration, th Thresholds,
 		mode = "self-test"
 	}
 	rep := Report{
-		Mode:            mode,
-		ToolVersion:     opts.ToolVersion,
-		BinaryVersion:   opts.BinaryVersion,
-		ConfigSHA256:    opts.ConfigSHA256,
-		Required:        require.String(),
-		Samples:         len(samples),
-		Thresholds:      th,
-		MissingEvidence: []string{},
-		Failures:        []string{},
-		V1ParityPassed:  opts.V1ParityPassed,
-		Note:            "short runs validate the tool and isolated instance only; the 72 h shadow run, parity check, and field acceptance remain RC/production gates",
+		Mode:               mode,
+		ToolVersion:        opts.ToolVersion,
+		BinaryVersion:      opts.BinaryVersion,
+		ConfigSHA256:       opts.ConfigSHA256,
+		Required:           require.String(),
+		Samples:            len(samples),
+		Thresholds:         th,
+		MissingEvidence:    []string{},
+		Failures:           []string{},
+		V1ParityPassed:     opts.V1ParityPassed,
+		V1ParitySHA256:     opts.V1ParitySHA256,
+		V1ParitySummary:    opts.V1ParitySummary,
+		BinarySHA256:       opts.BinarySHA256,
+		BinaryPath:         opts.BinaryPath,
+		DegradedComponents: []string{},
+		Note:               "short runs validate the tool and isolated instance only; the 72 h shadow run, parity check, and field acceptance remain RC/production gates",
 	}
 	if len(samples) == 0 {
 		rep.Verdict = "no_samples"
@@ -759,6 +976,16 @@ func EvaluateWithOptions(samples []Sample, require time.Duration, th Thresholds,
 		sseOK             int
 		promAttempted     int
 		promOK            int
+		healthSeen        int
+		pingFresh         int
+		infraFresh        int
+		playersFresh      int
+		promStaleBad      int
+		promDownSamples   int
+		cpuSeen           bool
+		liveLat           []float64
+		promLat           []float64
+		degraded          = map[string]bool{}
 	)
 
 	for i, s := range samples {
@@ -824,8 +1051,90 @@ func EvaluateWithOptions(samples []Sample, require time.Duration, th Thresholds,
 			promAttempted++
 			if s.PromOK {
 				promOK++
+				promLat = append(promLat, s.PromQueryMillis)
+				if s.PromStaleSeconds > rep.PromStaleMaxSeconds {
+					rep.PromStaleMaxSeconds = s.PromStaleSeconds
+				}
+				if th.MaxPromStale > 0 && s.PromStaleSeconds > th.MaxPromStale.Seconds() {
+					promStaleBad++
+				}
+				if s.PromDownTargets > rep.PromDownMax {
+					rep.PromDownMax = s.PromDownTargets
+				}
+				if s.PromDownTargets > 0 {
+					promDownSamples++
+				}
 			}
 		}
+		if s.LiveOK {
+			liveLat = append(liveLat, s.LiveMillis)
+		}
+		if s.CPUSeconds > 0 {
+			cpuSeen = true
+		}
+		if s.SendAttempts > rep.SendAttempts {
+			rep.SendAttempts = s.SendAttempts
+		}
+		if s.HealthSeen {
+			healthSeen++
+			if s.HeapAllocBytes > rep.HeapMax {
+				rep.HeapMax = s.HeapAllocBytes
+			}
+			if s.Goroutines > rep.GoroutinesMax {
+				rep.GoroutinesMax = s.Goroutines
+			}
+			if s.PingFresh {
+				pingFresh++
+			}
+			if s.InfraFresh {
+				infraFresh++
+			}
+			if s.PlayersFresh {
+				playersFresh++
+			}
+			for _, c := range s.DegradedComps {
+				degraded[c] = true
+			}
+		}
+	}
+	for c := range degraded {
+		rep.DegradedComponents = append(rep.DegradedComponents, c)
+	}
+	sort.Strings(rep.DegradedComponents)
+	// Heap/goroutine baseline and end come from the health samples.
+	var hBase, hEnd *Sample
+	for i := range samples {
+		if !samples[i].HealthSeen {
+			continue
+		}
+		if hBase == nil && (samples[i].At.Sub(first.At) >= th.Warmup || i == len(samples)-1) {
+			hBase = &samples[i]
+		}
+		hEnd = &samples[i]
+	}
+	if hBase == nil {
+		hBase = hEnd
+	}
+	if hBase != nil {
+		rep.HeapBaseline, rep.GoroutinesBaseline = hBase.HeapAllocBytes, hBase.Goroutines
+		rep.HeapEnd, rep.GoroutinesEnd = hEnd.HeapAllocBytes, hEnd.Goroutines
+	}
+	if healthSeen > 0 {
+		rep.PingFreshness = float64(pingFresh) / float64(healthSeen)
+		rep.InfraFreshness = float64(infraFresh) / float64(healthSeen)
+		rep.PlayersFreshness = float64(playersFresh) / float64(healthSeen)
+	}
+	rep.LiveP99 = percentile(liveLat, 0.99)
+	rep.PromQueryP99 = percentile(promLat, 0.99)
+	if cpuSeen && observed > 0 {
+		c0 := samples[baseIdxCPU(samples)]
+		if span := last.At.Sub(c0.At).Seconds(); span > 0 {
+			rep.CPUAvgPercent = (last.CPUSeconds - c0.CPUSeconds) / span * 100
+		}
+	}
+	if first.HealthSeen || last.HealthSeen {
+		rep.SSERejectedDelta = last.SSERejected - firstHealth(samples).SSERejected
+		rep.SSESlowClosedDelta = last.SSESlowClosed - firstHealth(samples).SSESlowClosed
 	}
 
 	if baseIdx < 0 {
@@ -868,8 +1177,45 @@ func EvaluateWithOptions(samples []Sample, require time.Duration, th Thresholds,
 	if rep.DBReadErrors > 0 {
 		rep.Failures = append(rep.Failures, fmt.Sprintf("sqlite read errors: %d", rep.DBReadErrors))
 	}
-	if th.ShadowNoSend && (rep.Sent != 0 || first.Sent != 0) {
-		rep.Failures = append(rep.Failures, fmt.Sprintf("shadow mode: %d deliveries were sent", last.Sent))
+	if th.ShadowNoSend && (rep.Sent != 0 || first.Sent != 0 || rep.SendAttempts != 0) {
+		rep.Failures = append(rep.Failures, fmt.Sprintf("shadow mode: %d deliveries sent, %d with send attempts", last.Sent, rep.SendAttempts))
+	}
+	if cpuSeen && th.MaxCPUPercent > 0 && rep.CPUAvgPercent > th.MaxCPUPercent {
+		rep.Failures = append(rep.Failures, fmt.Sprintf("average cpu %.1f%% > %.1f%%", rep.CPUAvgPercent, th.MaxCPUPercent))
+	}
+	if healthSeen > 0 && th.MaxGoroutineGrowth > 0 && rep.GoroutinesEnd-rep.GoroutinesBaseline > th.MaxGoroutineGrowth {
+		rep.Failures = append(rep.Failures, fmt.Sprintf("goroutines grew from %d to %d", rep.GoroutinesBaseline, rep.GoroutinesEnd))
+	}
+	if healthSeen > 0 && th.MaxHeapGrowth > 0 && rep.HeapBaseline > 0 && float64(rep.HeapEnd) > float64(rep.HeapBaseline)*(1+th.MaxHeapGrowth) {
+		rep.Failures = append(rep.Failures, fmt.Sprintf("heap grew from %d to %d", rep.HeapBaseline, rep.HeapEnd))
+	}
+	if promStaleBad > 0 {
+		rep.Failures = append(rep.Failures, fmt.Sprintf("prometheus scrapes stale in %d sample(s), max %.1fs > %.1fs", promStaleBad, rep.PromStaleMaxSeconds, th.MaxPromStale.Seconds()))
+	}
+	if promOK > 0 && float64(promOK-promDownSamples)/float64(promOK) < th.MinAvailability {
+		rep.Failures = append(rep.Failures, fmt.Sprintf("prometheus reported down targets in %d of %d sample(s)", promDownSamples, promOK))
+	}
+	if th.MaxLiveMillis > 0 && rep.LiveP99 > th.MaxLiveMillis {
+		rep.Failures = append(rep.Failures, fmt.Sprintf("live p99 %.1fms > %.1fms", rep.LiveP99, th.MaxLiveMillis))
+	}
+	if th.MaxPromQueryMs > 0 && rep.PromQueryP99 > th.MaxPromQueryMs {
+		rep.Failures = append(rep.Failures, fmt.Sprintf("prometheus query p99 %.1fms > %.1fms", rep.PromQueryP99, th.MaxPromQueryMs))
+	}
+	if rep.SSERejectedDelta > 0 || rep.SSESlowClosedDelta > 0 {
+		rep.Failures = append(rep.Failures, fmt.Sprintf("sse rejected %d / slow-closed %d during run", rep.SSERejectedDelta, rep.SSESlowClosedDelta))
+	}
+	if healthSeen > 0 {
+		for _, f := range []struct {
+			name string
+			v    float64
+		}{{"ping", rep.PingFreshness}, {"infra", rep.InfraFreshness}, {"players", rep.PlayersFreshness}} {
+			if f.v > 0 && f.v < th.MinAvailability {
+				rep.Failures = append(rep.Failures, fmt.Sprintf("%s domain fresh in %.5f of samples < %.5f", f.name, f.v, th.MinAvailability))
+			}
+		}
+	}
+	if len(rep.DegradedComponents) > 0 {
+		rep.Failures = append(rep.Failures, "degraded components: "+strings.Join(rep.DegradedComponents, ","))
 	}
 	if liveAttempted > 0 && rep.LiveAvailability < th.MinAvailability {
 		rep.Failures = append(rep.Failures, fmt.Sprintf("live api availability %.5f < %.5f", rep.LiveAvailability, th.MinAvailability))
@@ -905,6 +1251,37 @@ func EvaluateWithOptions(samples []Sample, require time.Duration, th Thresholds,
 		if mode == "shadow" && !opts.V1ParityChecked {
 			rep.MissingEvidence = append(rep.MissingEvidence, "v1_parity")
 		}
+		if opts.BinarySHA256 == "" {
+			rep.MissingEvidence = append(rep.MissingEvidence, "binary_identity")
+		}
+		if opts.BinaryVersion == "" {
+			rep.MissingEvidence = append(rep.MissingEvidence, "binary_version")
+		}
+		if opts.ConfigSHA256 == "" {
+			rep.MissingEvidence = append(rep.MissingEvidence, "config_sha256")
+		}
+		if !cpuSeen {
+			rep.MissingEvidence = append(rep.MissingEvidence, "cpu")
+		}
+		if healthSeen == 0 {
+			rep.MissingEvidence = append(rep.MissingEvidence, "runtime_health")
+		} else {
+			if pingFresh == 0 {
+				rep.MissingEvidence = append(rep.MissingEvidence, "ping_runtime")
+			}
+			if infraFresh == 0 {
+				rep.MissingEvidence = append(rep.MissingEvidence, "infra_runtime")
+			}
+			if playersFresh == 0 {
+				rep.MissingEvidence = append(rep.MissingEvidence, "players_runtime")
+			}
+		}
+		if promOK == 0 {
+			rep.MissingEvidence = append(rep.MissingEvidence, "prometheus_targets")
+		}
+		if sseOK == 0 {
+			rep.MissingEvidence = append(rep.MissingEvidence, "live_sse_event")
+		}
 	}
 
 	switch {
@@ -912,15 +1289,34 @@ func EvaluateWithOptions(samples []Sample, require time.Duration, th Thresholds,
 		rep.Verdict = "failed"
 	case len(rep.MissingEvidence) > 0:
 		rep.Verdict = "incomplete_evidence"
-	case observed >= require:
+	case mode == "self-test":
+		// The self-test only proves the tool; it never yields an acceptance
+		// verdict, however long it ran.
+		rep.Verdict = "self_test_passed"
+	case require >= 72*time.Hour && observed >= require:
 		rep.Verdict = "passed_72h"
-		if require != 72*time.Hour {
-			rep.Verdict = "passed_" + require.String()
-		}
 	default:
 		rep.Verdict = "short_run_passed"
 	}
 	return rep
+}
+
+func baseIdxCPU(samples []Sample) int {
+	for i, s := range samples {
+		if s.CPUSeconds > 0 {
+			return i
+		}
+	}
+	return 0
+}
+
+func firstHealth(samples []Sample) Sample {
+	for _, s := range samples {
+		if s.HealthSeen {
+			return s
+		}
+	}
+	return Sample{}
 }
 
 func percentile(v []float64, p float64) float64 {
