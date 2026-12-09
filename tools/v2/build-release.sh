@@ -11,6 +11,7 @@
 #   bin/promtool            pinned Standalone promtool (unless --no-components)
 #   bin/blackbox_exporter   pinned Standalone Blackbox Exporter (unless --no-components)
 #   bin/snmp_exporter       pinned Standalone SNMP Exporter (unless --no-components)
+#   bin/iperf3              static iperf3 built from pinned source (unless --no-components)
 #   deploy/                 install, upgrade, rollback, uninstall, scrape profile, systemd units,
 #                           Standalone configs + bundled upstream snmp-upstream.yml
 #   docs/                   bilingual install and operations manuals, release notes (docs/RELEASE)
@@ -167,6 +168,7 @@ bundle_components() {
     "${work}/snmp_exporter-${SNMP_EXPORTER_VERSION}.linux-${arch}/snmp.yml" \
     "${pkg}/deploy/standalone/snmp-upstream.yml"
   rm -rf -- "$work"
+  "${ROOT}/tools/v2/build-iperf3.sh" --arch "$arch" --out "${pkg}/bin/iperf3" --cache "$COMPONENTS_CACHE"
 }
 
 write_release_metadata() {
@@ -214,6 +216,11 @@ write_release_metadata() {
       printf 'snmp_exporter_version=%s\n' "$SNMP_EXPORTER_VERSION"
       printf 'snmp_exporter_url=%s\n' "$snmp_url"
       printf 'snmp_exporter_sha256=%s\n' "$snmp_sha"
+      printf 'iperf3_version=%s\n' "$IPERF3_VERSION"
+      printf 'iperf3_source_url=%s\n' "$IPERF3_URL"
+      printf 'iperf3_source_sha256=%s\n' "$IPERF3_SHA256"
+      printf 'iperf3_toolchain=zig-%s (%s)\n' "$ZIG_VERSION" "$ZIG_SHA256"
+      printf 'iperf3_binary_sha256=%s\n' "$(sha256sum "${pkg}/bin/iperf3" | cut -d' ' -f1)"
     else
       printf 'bundled_components=false\n'
     fi

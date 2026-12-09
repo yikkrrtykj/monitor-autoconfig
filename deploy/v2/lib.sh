@@ -723,7 +723,7 @@ release_max_schema() {
   out="$(MONITOR_DATA_DIR="$(state_dir)/.probe-absent-$$" "${rel}/bin/monitor" schema-check -allow-missing 2>/dev/null || true)"
   v="$(json_int_from_text "$out" "binary_schema" || true)"
   if [ -z "$v" ] && [ -f "${rel}/docs/RELEASE" ]; then
-    v="$(sed -n 's/^schema=\([0-9][0-9]*\)$/\1/p' "${rel}/docs/RELEASE" | head -n1)"
+    v="$(sed -n 's/^schema\(_version\)\{0,1\}=\([0-9][0-9]*\)$/\2/p' "${rel}/docs/RELEASE" | head -n1)"
   fi
   if [ -z "$v" ]; then
     v="$(registry_get "$(basename "$rel")" || true)"

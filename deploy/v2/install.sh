@@ -271,8 +271,10 @@ main() {
 
   install_units "$mode"
 
-  if ! command -v iperf3 >/dev/null 2>&1; then
-    log "INFO: iperf3 binary not found in PATH; on-demand iPerf diagnostics will stay unavailable until iperf3 is installed"
+  if [ -x "$(p "$PREFIX")/current/bin/iperf3" ]; then
+    log "iperf3: bundled $(p "$PREFIX")/current/bin/iperf3 (first on the service PATH)"
+  elif ! command -v iperf3 >/dev/null 2>&1; then
+    log "INFO: this package has no bundled iperf3 and none is in PATH; on-demand iPerf diagnostics stay unavailable"
   fi
 
   systemctl_do daemon-reload

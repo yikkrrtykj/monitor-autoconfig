@@ -155,7 +155,7 @@ func TestRealSchema17ProgramUpgradeAndRollback(t *testing.T) {
 	must(t, err)
 	must(t, os.WriteFile(filepath.Join(oldPkg, "bin", "monitor"), raw, 0o755))
 	must(t, os.MkdirAll(filepath.Join(oldPkg, "docs"), 0o755))
-	must(t, os.WriteFile(filepath.Join(oldPkg, "docs", "RELEASE"), []byte("version=2.0.0-main17\nschema=17\ncommit="+schema17Commit+"\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(oldPkg, "docs", "RELEASE"), []byte("version=2.0.0-main17\nschema_version=17\ncommit="+schema17Commit+"\n"), 0o644))
 	writeSums(t, oldPkg)
 
 	root := t.TempDir()

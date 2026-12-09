@@ -8,6 +8,8 @@ Wants=network-online.target
 Type=simple
 User=@USER@
 Group=@USER@
+# The release's own tools (bundled iperf3) come first.
+Environment=PATH=@PREFIX@/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=@PREFIX@/current/bin/monitor serve -config @ETC@/config.json
 Restart=on-failure
 RestartSec=5s

@@ -80,7 +80,7 @@ jobs:
       - name: Formatting
         run: test -z "$(gofmt -l cmd internal deploy)" || { gofmt -l cmd internal deploy; exit 1; }
       - name: ShellCheck of the V2 deployment and release scripts
-        run: shellcheck -x deploy/v2/*.sh tools/v2/build-release.sh
+        run: shellcheck -x deploy/v2/*.sh tools/v2/build-release.sh tools/v2/build-iperf3.sh
       - run: go vet ./...
       - name: Fetch the Schema 17 program (main 8bfebde) for the real 17 -> 20 upgrade test
         run: git fetch --no-tags --depth=1 origin 8bfebde20fa4bd74d62542a2694a2752887c82a0
@@ -511,7 +511,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          v="ci-${GITHUB_SHA::12}"
+          # RC candidate: rc.1 content was already delivered, so CI candidates are
+          # rc.2 plus the exact commit; the same version never names different content.
+          v="2.0.0-rc.2+g${GITHUB_SHA::12}"
           tools/v2/build-release.sh --version "$v" --skip-web --components-cache "$RUNNER_TEMP/components" --out "$RUNNER_TEMP/rel1"
           tools/v2/build-release.sh --version "$v" --skip-web --components-cache "$RUNNER_TEMP/components" --out "$RUNNER_TEMP/rel2"
           diff "$RUNNER_TEMP/rel1/SHA256SUMS-$v" "$RUNNER_TEMP/rel2/SHA256SUMS-$v"
@@ -534,8 +536,8 @@ jobs:
           retention-days: 30
           if-no-files-found: error
           path: |
-            ${{ runner.temp }}/rel1/monitor-v2-ci-*.tar.gz
-            ${{ runner.temp }}/rel1/SHA256SUMS-ci-*
+            ${{ runner.temp }}/rel1/monitor-v2-2.0.0-rc.2+g*.tar.gz
+            ${{ runner.temp }}/rel1/SHA256SUMS-2.0.0-rc.2+g*
       - run: npx playwright install --with-deps chromium
       - name: Real Go binary + SQLite + browser E2E (four roles, both languages)
         run: npx playwright test --trace off
