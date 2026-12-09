@@ -10,6 +10,7 @@ import { Select } from "@/components/ui/select";
 import { Badge, type Tone } from "@/components/ui/badge";
 import { ErrorText } from "@/components/ErrorText";
 import { useDHCPActions } from "@/live/diagnostics";
+import { NotifyForm, parseDraftFeishu, patchFeishu } from "./NotifyForm";
 
 interface Revision { revision: number; source: string; actor: string; created_at: string }
 interface Runtime { module: string; applied_revision: number; verified_at?: string }
@@ -86,6 +87,8 @@ export function ConfigPage({ ws, onDirty, initialDraft }: { ws: string; onDirty?
   // Write-only credentials: cleared immediately on draft change or save so plaintext secrets never stay in textarea/diff/state.
   const [dhcpPassword, setDhcpPassword] = useState("");
   const [dhcpEnablePassword, setDhcpEnablePassword] = useState("");
+  const [notifyWebhook, setNotifyWebhook] = useState("");
+  const [notifySign, setNotifySign] = useState("");
   const [bound, setBound] = useState<BoundPreflight>();
   const [pending, setPending] = useState<PendingApply | null>(() => loadJSON<PendingApply>(pendingKey));
   const [trackedId, setTrackedId] = useState<string | null>(() => loadJSON<string>(trackedKey));
@@ -95,13 +98,15 @@ export function ConfigPage({ ws, onDirty, initialDraft }: { ws: string; onDirty?
   useEffect(() => {
     setDhcpPassword("");
     setDhcpEnablePassword("");
+    setNotifyWebhook("");
+    setNotifySign("");
     if (!draft) return;
     setText(JSON.stringify(draft.body, null, 2));
     setLoaded(`${draft.id}@${draft.version}`);
   }, [draft?.id, draft?.version, ws]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Unsaved: the editor differs from the saved draft version it shows, or a write-only password was entered.
-  const hasSecretEdit = dhcpPassword !== "" || dhcpEnablePassword !== "";
+  const hasSecretEdit = dhcpPassword !== "" || dhcpEnablePassword !== "" || notifyWebhook !== "" || notifySign !== "";
   const dirty = !!draft && loaded === draftKey && (text !== JSON.stringify(draft.body, null, 2) || hasSecretEdit);
   useEffect(() => onDirty?.(dirty), [dirty, onDirty]);
   useEffect(() => {
@@ -209,6 +214,15 @@ export function ConfigPage({ ws, onDirty, initialDraft }: { ws: string; onDirty?
   const recheck = useMutation({ mutationFn: (id: string) => api<Operation>("POST", `${base}/operations/${id}/recheck`), onSuccess: refreshAll });
 
   const dhcpDraft = parseDraftDHCP(text);
+  const feishuDraft = parseDraftFeishu(text);
+  const updateFeishu = (patch: Parameters<typeof patchFeishu>[1]) => {
+    try {
+      setText(patchFeishu(text, patch));
+      setJsonError(false);
+    } catch {
+      setJsonError(true);
+    }
+  };
   const dhcpKind = dhcpDraft?.kind ?? "";
   const updateDhcpDraft = (patch: Partial<DraftDHCP>, resetForKind?: string) => {
     try {
@@ -248,8 +262,11 @@ export function ConfigPage({ ws, onDirty, initialDraft }: { ws: string; onDirty?
 
   const onSave = () => {
     try {
-      const body = JSON.parse(text) as Record<string, unknown>;
-      if (hasSecretEdit && body && typeof body === "object") {
+      let body = JSON.parse(text) as Record<string, unknown>;
+      if ((notifyWebhook !== "" || notifySign !== "") && body && typeof body === "object") {
+        body = JSON.parse(patchFeishu(text, {}, { webhook: notifyWebhook, sign: notifySign })) as Record<string, unknown>;
+      }
+      if ((dhcpPassword !== "" || dhcpEnablePassword !== "") && body && typeof body === "object") {
         const diag = (body.diagnostics && typeof body.diagnostics === "object" ? { ...(body.diagnostics as Record<string, unknown>) } : { dhcp: {}, iperf: { enabled: false } }) as Record<string, unknown>;
         const cur = (diag.dhcp && typeof diag.dhcp === "object" ? { ...(diag.dhcp as DraftDHCP) } : {}) as DraftDHCP;
         if (dhcpPassword !== "") cur.password = { $secret: { value: dhcpPassword } };
@@ -261,6 +278,8 @@ export function ConfigPage({ ws, onDirty, initialDraft }: { ws: string; onDirty?
       // Clear local write-only inputs before saving; saved draft response always contains redacted {"$secret":{"set":true}}.
       setDhcpPassword("");
       setDhcpEnablePassword("");
+      setNotifyWebhook("");
+      setNotifySign("");
       save.mutate(body);
     } catch {
       setJsonError(true);
@@ -330,6 +349,9 @@ export function ConfigPage({ ws, onDirty, initialDraft }: { ws: string; onDirty?
           </div>
           {draft ? (
             <>
+              {feishuDraft ? (
+                <NotifyForm draft={feishuDraft} onPatch={updateFeishu} webhook={notifyWebhook} setWebhook={setNotifyWebhook} sign={notifySign} setSign={setNotifySign} />
+              ) : null}
               {dhcpDraft ? (
                 <div className="space-y-2 rounded border border-bg-3 bg-bg-0/40 p-2.5 text-xs" data-testid="config-dhcp-section">
                   <div className="flex flex-wrap items-center justify-between gap-2">

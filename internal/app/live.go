@@ -481,6 +481,9 @@ func (a *App) computeHealth(ws string, now time.Time, sh sharedHealth) healthBod
 	hb.Capabilities["fdb_evidence"] = a.Collection != nil
 	hb.Capabilities["topology"] = a.Topology != nil
 	hb.Capabilities["infra"] = a.Infra != nil
+	hb.Capabilities["deploy_mode"] = a.Config.EffectiveDeployMode()
+	hb.Capabilities["notifications_enabled"] = a.Config.NotificationsEnabled
+	hb.Capabilities["standalone_target_publication"] = (a.infraPingDir != nil || a.snmpTargetDir != nil)
 	hb.Capabilities["ap_target_publication_v2"] = false
 	hb.Capabilities["sse"] = a.Live != nil
 	return hb

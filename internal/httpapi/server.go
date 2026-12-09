@@ -28,6 +28,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/iperf"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/live"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/notify"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/storage"
@@ -111,6 +112,8 @@ type Deps struct {
 	DHCP          *dhcp.Service
 	IPerf         *iperf.Runner
 	IPerfSettings func(ctx context.Context, ws string) (iperf.Settings, error)
+	// Notify is the alert / notification service (V2.0-E E3).
+	Notify *notify.Service
 	// WANHistory reads WAN line history (V2.0-D F01; nil disables it).
 	WANHistory func(ctx context.Context, ws string, req infra.WANHistoryRequest, identityValues bool) (json.RawMessage, error)
 	// HistoryAfterReadHook is an optional test hook invoked after

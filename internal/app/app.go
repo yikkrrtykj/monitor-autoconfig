@@ -26,6 +26,7 @@ import (
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/inventory"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/iperf"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/live"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/notify"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/ping"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/players"
 	"github.com/yikkrrtykj/monitor-autoconfig/internal/snapshot"
@@ -71,10 +72,14 @@ type App struct {
 	Exec      *wsconfig.Executor
 	// DHCP and IPerf are the operator diagnostics (V2.0-D F01; IPerf nil
 	// when iperf_path is empty).
-	DHCP            *dhcp.Service
-	IPerf           *iperf.Runner
+	DHCP  *dhcp.Service
+	IPerf *iperf.Runner
+	// Notify evaluates alerts and delivers Feishu notifications (V2.0-E).
+	Notify          *notify.Service
 	Loaded          wsconfig.Tracker
 	last            lastApplied
+	infraPingDir    *ping.InfraTargetDir
+	snmpTargetDir   *infra.SNMPTargetDir
 	windowSync      func(context.Context, []ping.Config, time.Time) error
 	invCache        versionCache
 	infraCache      versionCache
@@ -178,6 +183,15 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 				}
 				targetDir = &d
 			}
+			var snmpDir *infra.SNMPTargetDir
+			if cfg.InfraSNMPTargetDir != "" {
+				sd, err := infra.OpenSNMPTargetDir(cfg.InfraSNMPTargetDir)
+				if err != nil {
+					closeAll()
+					return nil, err
+				}
+				snmpDir = &sd
+			}
 			// WAN history (D-F01) has its own client: a 7 d read never
 			// takes a refresh's request slots.
 			historyClient, err := prom.NewClient(cfg.PrometheusURL, infra.ClientLimits())
@@ -185,6 +199,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 				closeAll()
 				return nil, err
 			}
+			a.snmpTargetDir = snmpDir
 			a.Infra = infra.NewRuntime(infra.Options{Reader: infraClient, History: historyClient, Store: infra.InventoryStore{Store: store},
 				Attributor: infra.StoreAttributor{Store: store}, TargetDir: targetDir,
 				Interval: cfg.InfraRefreshInterval.D(), Logger: logger})
@@ -213,6 +228,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 	}
 	a.newConfig()
 	a.newDiagnostics()
+	a.newNotify()
 	a.Exec.Drivers = a.configDrivers()
 	var playersView httpapi.PlayersView
 	if a.Players != nil {
@@ -242,7 +258,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger, mode Mode
 		Logger: logger, AllowedOrigins: cfg.AllowedOrigins, AllowedHosts: cfg.AllowedHosts, SecureCookies: cfg.SecureCookies,
 		Ready: a.ready, Collection: collection, Infra: infraView, Ping: pingView, Custom: a.Custom, History: a.History,
 		Players: playersView, Topology: topoView, TopologyLog: topoLog, Config: a.ConfigSvc,
-		DHCP: a.DHCP, IPerf: a.IPerf, IPerfSettings: a.iperfSettings, WANHistory: wanHistory,
+		DHCP: a.DHCP, IPerf: a.IPerf, IPerfSettings: a.iperfSettings, WANHistory: wanHistory, Notify: a.Notify,
 		Live: a.Live, SSE: httpapi.SSEOptions{
 			MaxConnections: cfg.SSEMaxConnections, MaxPerPrincipal: cfg.SSEMaxPerPrincipal,
 			MaxPerWorkspace: cfg.SSEMaxPerWorkspace, MaxEventBytes: cfg.SSEMaxEventBytes,
@@ -326,6 +342,11 @@ func (a *App) Serve(ctx context.Context, ready func(addr string)) error {
 			a.runMonitor(background)
 		}()
 	}
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		a.runNotify(background)
+	}()
 	go func() {
 		defer workers.Done()
 		// B0-2: the only checkpointer; commits never checkpoint.
@@ -436,6 +457,9 @@ func (a *App) prune(ctx context.Context) {
 	for _, ws := range list {
 		if _, err := a.Inventory.PruneObservations(ctx, ws.ID); err != nil {
 			a.Logger.Warn("observation retention failed", "workspace", ws.ID, "error", err.Error())
+		}
+		if _, err := a.Notify.Prune(ctx, ws.ID, a.Config.AlertMaxRows); err != nil {
+			a.Logger.Warn("alert retention failed", "workspace", ws.ID, "error", err.Error())
 		}
 	}
 }

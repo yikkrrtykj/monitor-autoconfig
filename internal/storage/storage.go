@@ -280,6 +280,54 @@ func probeSchemaVersion(ctx context.Context, path string) (int, error) {
 	return version, err
 }
 
+// SchemaStatus describes the read-only SQLite schema compatibility state
+// inspected without creating files or opening a writer/WAL connection.
+type SchemaStatus struct {
+	Path           string `json:"path"`
+	Exists         bool   `json:"exists"`
+	SchemaVersion  int    `json:"schema_version"`
+	BinarySchema   int    `json:"binary_schema"`
+	Compatible     bool   `json:"compatible"`
+	NeedsMigration bool   `json:"needs_migration"`
+	SchemaTooNew   bool   `json:"schema_too_new"`
+}
+
+// InspectSchema checks the database file schema version read-only. When the
+// database file does not exist it returns Exists=false without creating files.
+func InspectSchema(ctx context.Context, path string) (SchemaStatus, error) {
+	if strings.ContainsAny(path, "?#") || !filepath.IsAbs(path) {
+		return SchemaStatus{}, errors.New("database path must be absolute and must not contain ? or #")
+	}
+	latest := LatestSchemaVersion()
+	st := SchemaStatus{
+		Path:           path,
+		Exists:         false,
+		BinarySchema:   latest,
+		Compatible:     true,
+		NeedsMigration: true,
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return st, nil
+		}
+		return SchemaStatus{}, err
+	}
+	if info.IsDir() {
+		return SchemaStatus{}, errors.New("database path points to a directory")
+	}
+	v, err := probeSchemaVersion(ctx, path)
+	if err != nil {
+		return SchemaStatus{}, fmt.Errorf("inspect database schema: %w", err)
+	}
+	st.Exists = true
+	st.SchemaVersion = v
+	st.SchemaTooNew = v > latest
+	st.NeedsMigration = v < latest
+	st.Compatible = v <= latest
+	return st, nil
+}
+
 // Open opens (creating if needed) the database, applies pending migrations and
 // verifies policy. A database whose schema is newer than this binary opens
 // read-only and reports CodeSchemaTooNew from every write.

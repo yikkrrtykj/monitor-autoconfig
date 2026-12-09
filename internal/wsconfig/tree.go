@@ -149,6 +149,11 @@ func ResolveSecrets(candidate Aggregate, prior Aggregate, ws string, s Sealer) (
 			if *in.Value == "" || len(*in.Value) > 4096 {
 				return nil, apperr.Reasoned(apperr.CodeBadRequest, ReasonSecretInvalid, "secret value must be 1-4096 bytes", map[string]any{"path": path})
 			}
+			if v, ok := secretValidators[path]; ok {
+				if err := v(*in.Value); err != nil {
+					return nil, apperr.Reasoned(apperr.CodeBadRequest, ReasonSecretInvalid, "secret value is not valid for this field", map[string]any{"path": path, "code": err.Error()})
+				}
+			}
 			sealed, err := seal(s, ws, path, *in.Value)
 			if err != nil {
 				return nil, err

@@ -1,0 +1,4 @@
+auths:
+  global:
+    version: 2
+    community: CHANGE_ME_SNMP_COMMUNITY

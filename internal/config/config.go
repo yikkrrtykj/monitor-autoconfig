@@ -175,6 +175,34 @@ type Config struct {
 	IPerfTimeout     Duration `json:"iperf_timeout"`
 	DHCPStepTimeout  Duration `json:"dhcp_step_timeout"`
 	DHCPTotalTimeout Duration `json:"dhcp_total_timeout"`
+
+	// V2.0-E E3/E6. ShadowMode (default true) is the hard ban on any
+	// external notification: alerts are evaluated and recorded, every
+	// delivery is recorded as suppressed_shadow and no request ever leaves
+	// the process. Only an explicit "shadow_mode": false enables Feishu.
+	ShadowMode bool `json:"shadow_mode"`
+	// ShadowCollectionApproved records the Owner approval of the V2 SNMP
+	// collector scope (collection_file) during shadow running (Roadmap
+	// 8.1 #1: no second full SNMP walk of the venue switches). Without it
+	// shadow mode refuses collection_enabled.
+	ShadowCollectionApproved bool `json:"shadow_collection_approved"`
+	// NotifyInterval is the alert evaluation and delivery tick;
+	// NotifySendTimeout bounds one Feishu request.
+	NotifyInterval    Duration `json:"notify_interval"`
+	NotifySendTimeout Duration `json:"notify_send_timeout"`
+	// AlertMaxRows bounds the resolved alert events and settled
+	// deliveries kept per Workspace (open events are never pruned).
+	AlertMaxRows int `json:"alert_max_rows"`
+
+	// E-R01: DeployMode is "" (inferred from shadow_mode), "shadow", or
+	// "standalone". NotificationsEnabled defaults to false so real Feishu
+	// outbound traffic remains off even in Standalone mode unless opted in.
+	// MonitorInfraTargetDir and InfraSNMPTargetDir write Standalone Prometheus
+	// file_sd target lists and are refused in shadow mode.
+	DeployMode            string `json:"deploy_mode"`
+	NotificationsEnabled  bool   `json:"notifications_enabled"`
+	MonitorInfraTargetDir string `json:"monitor_infra_target_dir"`
+	InfraSNMPTargetDir    string `json:"infra_snmp_target_dir"`
 }
 
 // Default returns the defaults used for any field the file omits.
@@ -233,6 +261,7 @@ func Default() Config {
 		SSEHeartbeat: Duration(15 * time.Second), SSERevalidateInterval: Duration(5 * time.Second),
 		IPerfPath: "iperf3", IPerfTimeout: Duration(90 * time.Second),
 		DHCPStepTimeout: Duration(8 * time.Second), DHCPTotalTimeout: Duration(45 * time.Second),
+		ShadowMode: true, NotifyInterval: Duration(time.Second), NotifySendTimeout: Duration(8 * time.Second), AlertMaxRows: 20000,
 	}
 }
 
@@ -315,6 +344,15 @@ func (c Config) Validate() error {
 	}
 	if strings.ContainsAny(c.IPerfPath, " \t\n;|&$`'\"<>") {
 		problems = append(problems, "iperf_path must be a binary path or name (it is never run through a shell)")
+	}
+	if c.NotifyInterval.D() < 500*time.Millisecond || c.NotifyInterval.D() > time.Minute {
+		problems = append(problems, "notify_interval must be between 500ms and 1m")
+	}
+	if c.NotifySendTimeout.D() < time.Second || c.NotifySendTimeout.D() > 30*time.Second {
+		problems = append(problems, "notify_send_timeout must be between 1s and 30s")
+	}
+	if c.AlertMaxRows < 100 || c.AlertMaxRows > 1_000_000 {
+		problems = append(problems, "alert_max_rows must be between 100 and 1000000")
 	}
 	if c.IPerfTimeout.D() < 10*time.Second || c.IPerfTimeout.D() > 5*time.Minute {
 		problems = append(problems, "iperf_timeout must be 10s..5m")
@@ -404,6 +442,9 @@ func (c Config) Validate() error {
 	if c.InfraAPTargetDir != "" && !filepath.IsAbs(c.InfraAPTargetDir) {
 		problems = append(problems, "infra_ap_target_dir must be an absolute path")
 	}
+	if c.InfraSNMPTargetDir != "" && !filepath.IsAbs(c.InfraSNMPTargetDir) {
+		problems = append(problems, "infra_snmp_target_dir must be an absolute path")
+	}
 	if c.MonitorEnabled && (c.MonitorFile == "" || !filepath.IsAbs(c.MonitorFile) || c.PrometheusURL == "") {
 		problems = append(problems, "monitor_file must be an absolute path and prometheus_url set when monitor_enabled is true")
 	}
@@ -416,11 +457,36 @@ func (c Config) Validate() error {
 	if c.MonitorPlayerTargetDir != "" && !filepath.IsAbs(c.MonitorPlayerTargetDir) {
 		problems = append(problems, "monitor_player_target_dir must be an absolute path")
 	}
-	if targetDirsOverlap(c.MonitorPlayerTargetDir, c.MonitorCustomTargetDir) ||
-		targetDirsOverlap(c.MonitorPlayerTargetDir, c.InfraAPTargetDir) ||
-		targetDirsOverlap(c.MonitorCustomTargetDir, c.InfraAPTargetDir) {
+	if c.MonitorInfraTargetDir != "" && !filepath.IsAbs(c.MonitorInfraTargetDir) {
+		problems = append(problems, "monitor_infra_target_dir must be an absolute path")
+	}
+	targetDirs := []string{c.MonitorPlayerTargetDir, c.MonitorCustomTargetDir, c.MonitorInfraTargetDir, c.InfraAPTargetDir, c.InfraSNMPTargetDir}
+	dirOverlap := false
+	for i := 0; i < len(targetDirs) && !dirOverlap; i++ {
+		for j := i + 1; j < len(targetDirs); j++ {
+			if targetDirsOverlap(targetDirs[i], targetDirs[j]) {
+				dirOverlap = true
+				break
+			}
+		}
+	}
+	if dirOverlap {
 		problems = append(problems, "target directories must not overlap")
 	}
+	switch c.DeployMode {
+	case "":
+	case "shadow":
+		if !c.ShadowMode {
+			problems = append(problems, "deploy_mode shadow requires shadow_mode: true")
+		}
+	case "standalone":
+		if c.ShadowMode {
+			problems = append(problems, "deploy_mode standalone requires shadow_mode: false (real alerts stay off unless notifications_enabled is also true)")
+		}
+	default:
+		problems = append(problems, "deploy_mode must be empty, shadow or standalone")
+	}
+	problems = append(problems, c.shadowProblems()...)
 	if c.SSEMaxConnections < 1 || c.SSEMaxConnections > 10000 || c.SSEMaxPerPrincipal < 1 || c.SSEMaxPerPrincipal > c.SSEMaxConnections ||
 		c.SSEMaxPerWorkspace < 1 || c.SSEMaxPerWorkspace > 4096 ||
 		c.SSEMaxEventBytes < 4096 || c.SSEMaxEventBytes > 16<<20 ||
@@ -432,6 +498,55 @@ func (c Config) Validate() error {
 		return errors.New("invalid config: " + strings.Join(problems, "; "))
 	}
 	return nil
+}
+
+// EffectiveDeployMode returns "shadow" or "standalone".
+func (c Config) EffectiveDeployMode() string {
+	if c.DeployMode != "" {
+		return c.DeployMode
+	}
+	if c.ShadowMode {
+		return "shadow"
+	}
+	return "standalone"
+}
+
+// V1TargetDirs are the V1 Prometheus target locations (container path and
+// Docker volume root). V2 never writes there in shadow mode.
+var V1TargetDirs = []string{"/etc/prometheus/targets", "/var/lib/docker/volumes"}
+
+// shadowProblems enforces the shadow-mode hard ban (Roadmap 8.1): no
+// external notification (enforced by the runtime), no write into V1
+// target locations or the V1 deployment, and no V2 SNMP collection without
+// the approved scope.
+func (c Config) shadowProblems() []string {
+	if !c.ShadowMode {
+		return nil
+	}
+	var out []string
+	if c.MonitorInfraTargetDir != "" {
+		out = append(out, "shadow_mode: monitor_infra_target_dir is disallowed in shadow mode (Standalone only)")
+	}
+	if c.InfraSNMPTargetDir != "" {
+		out = append(out, "shadow_mode: infra_snmp_target_dir is disallowed in shadow mode (Standalone only)")
+	}
+	for _, d := range []string{c.InfraAPTargetDir, c.MonitorCustomTargetDir, c.MonitorPlayerTargetDir, c.DataDir} {
+		if d == "" {
+			continue
+		}
+		for _, v1 := range V1TargetDirs {
+			if targetDirsOverlap(d, v1) {
+				out = append(out, fmt.Sprintf("shadow_mode: %s overlaps the V1 location %s", d, v1))
+			}
+		}
+		if strings.Contains(d, "librenms+grafana") {
+			out = append(out, fmt.Sprintf("shadow_mode: %s is inside the V1 deployment", d))
+		}
+	}
+	if c.CollectionEnabled && !c.ShadowCollectionApproved {
+		out = append(out, "shadow_mode: collection_enabled needs shadow_collection_approved (Owner-approved collection_file scope)")
+	}
+	return out
 }
 
 func targetDirsOverlap(a, b string) bool {

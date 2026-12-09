@@ -1,0 +1,21 @@
+[Unit]
+Description=Monitor V2 Standalone SNMP Exporter (loopback)
+Documentation=file://@PREFIX@/current/docs/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+Group=@USER@
+ExecStart=@PREFIX@/current/bin/snmp_exporter --config.file=@ETC@/snmp/upstream.yml --config.file=@ETC@/snmp/modules.yml --config.file=@ETC@/snmp/auth.yml --web.listen-address=@SNMP_LISTEN@
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=@ETC@/snmp
+
+[Install]
+WantedBy=multi-user.target

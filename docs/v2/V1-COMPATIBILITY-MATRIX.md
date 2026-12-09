@@ -106,3 +106,36 @@ B3 只新增 V2 代码，不修改 V1 运行时与双语补丁；V1 继续是生
 | 骨干拓扑 | Collector `generate-topology-edges.py` 每次全量生成 | 来自 B0/B1 已确认的链路与证据；排除 AP 与 retired 设备；变更日志 + 检查点（摘要校验）可回放任意时刻；Inspector 按节点 | **更严格**；AP 拓扑退役 | `topology_test.go`、`TestB3TopologyRoutes` |
 | 实时更新 | 页面轮询 | 统一不可变快照 + SSE（单调 ID、`Last-Event-ID` 有界重放，超出则 resync；URL 不带令牌） | 新能力 | `live_test.go`、`sse_test.go` |
 | AP 自动目标发布 | Collector 写 `ap-ping-targets.json` | 继续关闭；统一快照与选手模块不发布 AP 目标（`ap_target_publication_v2=false`） | 维持关闭 | System Health 能力项 |
+
+## V2.0-E 终态账本
+
+本节是 V2.0-E（[#182](https://github.com/yikkrrtykj/monitor-autoconfig/issues/182)）结束时的对照状态。“隔离验证”指本地与 CI 的合成 / 真实组件测试，不是现场证据；现场对等、72 小时影子运行与 Owner 验收均为 **PENDING**，生产保持 **PRODUCTION HOLD**。
+
+| 功能 | V2.0 终态 | 隔离验证证据 | 现场 |
+| --- | --- | --- | --- |
+| 01 网络总览 | 已迁移：WAN/HA/Tunnel/SVI/Gateway 与 Infra 视图 | `internal/infra` 全部测试（真实 Prometheus 2.53.1 / 3.5.0）、E2E `d-views.spec.ts` | PENDING（#104、D1–D5） |
+| 02 Ping | 已迁移：固定点、历史、对比 / CSV、DNS 代次 | `internal/ping`（含真实 Prometheus）、E2E `d-views.spec.ts` | PENDING |
+| 03 延迟与选手 | 已迁移；V2 采样 profile（选手 2 s、计算 1 s、Live 500 ms）切换后显式应用，V1 默认 5 s 不变 | `internal/players`、`TestDeployLifecycle`（`scrape-profile.sh`） | PENDING |
+| 04 赛事大屏 | 已迁移（Kiosk 双语、物理舞台顺序） | `TestPreflightStageLayoutAndTeamOrder`、E2E `readiness-stages.spec.ts` | PENDING |
+| 05 无线 | 保留采集、AP ICMP、告警、无线选手；独立页面 / AP 拓扑节点 / FDB 定位退役；AP 自动目标发布保持关闭 | `TestVerdictAPsOutsideInfraDenominator`、`internal/infra/wireless_test.go` | PENDING |
+| 06 飞书 | 已迁移（E3）：四类告警、持续 / 恢复、去重、退避重试、审计测试；影子模式只记录 | `internal/notify`、E2E `alerts.spec.ts` | PENDING；未向任何真实飞书群发送 |
+| 07 配置控制台 | 已迁移（C）：草稿、Diff、预检、Apply、恢复 | `internal/wsconfig`、E2E `cr05.spec.ts` | PENDING |
+| 08 部署 | 已迁移（E1/E2/E7）：离线包、安装、升级、分级回滚、安全卸载 | `deploy/v2/deploy_test.go`、CI 双架构离线包步骤 | PENDING（未部署） |
+| 09 安全 | 已迁移：RBAC、服务端只读大屏、凭据剥离、审计 | `internal/auth`、`internal/httpapi` | PENDING（人工安全签署） |
+| 10 骨干拓扑 / Inspector | 已迁移（骨干）；深度下钻与三层拓扑为 V2.1 | `internal/topology`（含 `inspector.go`） | PENDING |
+| 11 发现和生命周期 | 已迁移：稳定 Device/Port、自动纳管、Workspace 生命周期与归档（E4），从不自动删除历史 | `internal/workspace`、`internal/archive` | PENDING |
+| 12 事故库 | 已迁移（E6）：只读导入、整体校验、版本化幂等，不混入 V2 告警；新事件系统为 V2.1 | `TestImportIncidentsIdempotentVersioned`、`TestImportIncidentsRejectsInvalidStore` | PENDING |
+| 13 DHCP | 已迁移（D-F01） | `internal/dhcp`、E2E `dhcp-ssh.spec.ts` | PENDING |
+| 14 iPerf3 | 已迁移（D-F01） | `internal/iperf` | PENDING |
+| Grafana | 只读外链（E5）：只接受 `enabled` 与 `url`，带凭据预检失败；不替代 V2 界面，不嵌入 | `TestE5ExternalLinks` | PENDING |
+
+### 六条业务铁律（[路线图 5.2](MASTER-ROADMAP.md)）
+
+| 铁律 | 代码位置 | 测试证据 | 状态 |
+| --- | --- | --- | --- |
+| 1 选手 Ping 不计入基础设施健康 | `internal/snapshot`、`internal/notify`（分类独立） | `TestStepCategoryIsolation`、`TestB3R2PlayersFromExpiredPingNotHealthy` | 隔离验证通过 |
+| 2 AP 控制器在线与 ICMP 独立，AP 不改基础设施分母 | `internal/infra/projection.go`、`internal/notify` | `TestVerdictAPsOutsideInfraDenominator`、`TestAllUpIsNormalAndAPsArentInfra`、`TestStepCategoryIsolation` | 隔离验证通过 |
+| 3 按批准退役，共享 FDB 与无线采集保留 | `internal/v1import/convert.go`（`retired`）、`internal/infra` | `TestImportKeepsConfiguredModulesAndReportsEverything`、`TestCloseout2WirelessLifecycleAndLabelGate` | 隔离验证通过 |
+| 4 WAN / HA 成员流量不重复汇总；Tunnel 流量不证明 SA | `internal/infra` | `TestWANNoDoubleCountAndUtilization`、`TestInventoryHADedupAndCounting`、`TestBCNormalAndFiveFactsStayApart` | 隔离验证通过 |
+| 5 Unknown / Stale 不计为正常 | `internal/snapshot`、`internal/notify` | `TestNoDataIsUnknownNotNormal`、`TestStaleAndFailedSourcesDegradeToUnknown`、`TestStepUnknownNeverRecoversOrFires`、`TestStepWithdrawIsNotRecovery` | 隔离验证通过 |
+| 6 历史安全、DNS 代次、定向恢复、物理舞台顺序 | `internal/ping`、`internal/wsconfig`、`internal/archive` | `TestDNSGenerationsFenceAndHistory`、`TestDefiniteFailureRecoversAffectedModulesAsNewRevision`、`TestPreflightStageLayoutAndTeamOrder`、`TestRestoreDrillAndEligibility` | 隔离验证通过 |
