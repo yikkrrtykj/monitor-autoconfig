@@ -82,7 +82,16 @@ jobs:
       - name: ShellCheck of the V2 deployment and release scripts
         run: shellcheck -x deploy/v2/*.sh tools/v2/build-release.sh
       - run: go vet ./...
-      - run: go test -mod=readonly -count=1 -timeout 5m ./...
+      - name: Fetch the Schema 17 program (main 8bfebde) for the real 17 -> 20 upgrade test
+        run: git fetch --no-tags --depth=1 origin 8bfebde20fa4bd74d62542a2694a2752887c82a0
+      - name: Go tests (the Schema 17 upgrade test must run, not skip)
+        env:
+          MONITOR_V2_REQUIRE_OLD: "1"
+        run: |
+          set -euo pipefail
+          go test -mod=readonly -count=1 -timeout 8m ./... 2>&1 | tee "$RUNNER_TEMP/go-test.log"
+          go test -mod=readonly -count=1 -v -run '^TestRealSchema17ProgramUpgradeAndRollback$' ./deploy/v2 | tee "$RUNNER_TEMP/schema17.log"
+          grep -qx -- '--- PASS: TestRealSchema17ProgramUpgradeAndRollback ([0-9.]*s)' "$RUNNER_TEMP/schema17.log"
 
   prometheus:
     name: V2 isolated Prometheus ${{ matrix.version }}

@@ -100,6 +100,7 @@ start_services() {
 main() {
   local level to_rel backup_dir with_program i ts
   local cfg data cur_link cur_real target_rel mode stage_dir pre_dir db_file ext
+  local target_ver cur_ver target_max db_schema restore_cfg target_cfg
 
   parse_common "$@"
   level=""
@@ -142,6 +143,7 @@ main() {
 
   require_root
   acquire_deploy_lock
+  check_journal rollback
 
   cfg="$(config_path)"
   data="$(p "$DATA_DIR")"
@@ -179,20 +181,40 @@ main() {
   if [ "$mode" = "standalone" ]; then
     has_standalone_binaries "$target_rel" || die "standalone rollback target missing exporters/prometheus: ${target_rel}"
   fi
+  target_ver="$(basename "$target_rel")"
+  cur_ver="$(basename "$cur_real")"
 
   if [ "$DRY_RUN" = "1" ]; then
     record "dry-run: pre-stop validation and rollback level=${level} target=${target_rel}"
     return 0
   fi
 
-  # PRE-STOP VALIDATION & ISOLATED STAGING: must pass BEFORE stopping any running service.
+  # PRE-STOP VALIDATION & ISOLATED STAGING: everything up to stop_services
+  # only reads or adds files, so an invalid argument, an unusable backup or an
+  # incompatible schema never stops the running service.
+  # The target program is run with the configuration it was released with
+  # (an older program may reject newer fields); that snapshot is restored.
+  restore_cfg=0
+  target_cfg="$cfg"
+  if [ "$target_ver" != "$cur_ver" ]; then
+    if has_etc_snapshot "$target_ver"; then
+      restore_cfg=1
+      target_cfg="$(state_dir)/etc-${target_ver}/config.json"
+    else
+      log "WARNING: no configuration snapshot of ${target_ver}; the current configuration is kept"
+    fi
+  fi
+  target_max="$(release_max_schema "$target_rel")" || \
+    die "rollback refused before stop: cannot determine which schema ${target_ver} supports (no schema-check, release metadata or registry entry)"
   stage_dir=""
   ts="$(date -u +%Y%m%dT%H%M%SZ)"
   if [ "$level" = "program" ]; then
-    schema_check_ro "${target_rel}/bin/monitor" "$cfg" 0 >/dev/null || \
-      die "rollback refused before stop: active DB schema is incompatible with ${target_rel}; use --level data --backup <backup_dir> --with-program"
+    db_schema="$(db_schema_version "$cfg" "" "${cur_real}/bin/monitor" "${target_rel}/bin/monitor")" || \
+      die "rollback refused before stop: cannot read the database schema read-only"
+    [ "$db_schema" -le "$target_max" ] || \
+      die "rollback refused before stop: active DB schema ${db_schema} is newer than ${target_ver} supports (${target_max}); use --level data --backup <backup_dir> --with-program --to ${target_ver}"
   else
-    run_monitor_bin "${target_rel}/bin/monitor" "" backup-verify -config "$cfg" -dir "$backup_dir" >/dev/null || \
+    run_monitor_bin "${target_rel}/bin/monitor" "" backup-verify -config "$target_cfg" -dir "$backup_dir" >/dev/null || \
       die "rollback refused before stop: backup-verify failed for ${backup_dir}"
     stage_dir="${data}.restore-${ts}.$$"
     install -d -m 0700 "$stage_dir"
@@ -200,17 +222,23 @@ main() {
       chown "${SERVICE_USER}:${SERVICE_USER}" "$stage_dir"
     fi
     register_temp_path "$stage_dir"
-    run_monitor_bin "${target_rel}/bin/monitor" "" backup-restore -config "$cfg" -dir "$backup_dir" -target "${stage_dir}/monitor.db" >/dev/null || \
+    run_monitor_bin "${target_rel}/bin/monitor" "" backup-restore -config "$target_cfg" -dir "$backup_dir" -target "${stage_dir}/monitor.db" >/dev/null || \
       die "rollback refused before stop: isolated backup-restore staging failed"
-    schema_check_ro "${target_rel}/bin/monitor" "$cfg" 0 "$stage_dir" >/dev/null || \
-      die "rollback refused before stop: restored backup schema is incompatible with ${target_rel}"
+    db_schema="$(db_schema_version "$cfg" "$stage_dir" "${cur_real}/bin/monitor" "${target_rel}/bin/monitor")" || \
+      die "rollback refused before stop: cannot read the restored backup schema"
+    [ "$db_schema" -le "$target_max" ] || \
+      die "rollback refused before stop: restored backup schema ${db_schema} is newer than ${target_ver} supports (${target_max})"
   fi
 
-  # All pre-stop checks succeeded; now stop services and perform atomic swap.
+  # All pre-stop checks succeeded; now stop services and perform the swap.
+  journal_begin rollback "level=${level}" "from=${cur_ver}" "to=${target_ver}" "backup=${backup_dir}"
   stop_services "$mode"
+  journal_phase stopped
 
   pre_dir=""
   if [ "$level" = "data" ]; then
+    # The replaced database (with everything written while the newer release
+    # ran) is kept, never deleted.
     pre_dir="${data}/pre-rollback-${ts}"
     install -d -m 0700 "$pre_dir"
     for ext in "" "-wal" "-shm" "-journal"; do
@@ -219,27 +247,37 @@ main() {
         mv -- "$db_file" "${pre_dir}/"
       fi
     done
+    journal_phase "db_preserved:${pre_dir}"
     mv -- "${stage_dir}/monitor.db" "${data}/monitor.db"
     chmod 0640 "${data}/monitor.db"
     if [ "$MANAGE_USER" = "1" ] && [ "$(id -u)" -eq 0 ] && id -u "$SERVICE_USER" >/dev/null 2>&1; then
       chown -R "${SERVICE_USER}:${SERVICE_USER}" "$pre_dir"
       chown "${SERVICE_USER}:${SERVICE_USER}" "${data}/monitor.db"
     fi
+    journal_phase db_restored
   fi
 
   if [ "$target_rel" != "$cur_real" ]; then
-    switch_link "releases/$(basename "$cur_real")" "$(p "$PREFIX")/previous"
-    switch_link "releases/$(basename "$target_rel")" "$cur_link"
+    snapshot_etc "$cur_ver"
+    if [ "$restore_cfg" = "1" ]; then
+      restore_etc "$target_ver"
+      journal_phase config_restored
+    fi
+    switch_link "releases/${cur_ver}" "$(p "$PREFIX")/previous"
+    switch_link "releases/${target_ver}" "$cur_link"
     refresh_units "$target_rel" "$mode"
+    journal_phase switched
   fi
 
+  # The Prometheus TSDB (standalone) is never touched by a rollback.
   start_services "$mode"
   wait_ready 90
+  journal_end
 
   if [ -n "$pre_dir" ]; then
-    record "rollback-done level=data backup=${backup_dir} program=$(basename "$target_rel") pre_rollback=${pre_dir}"
+    record "rollback-done level=data backup=${backup_dir} program=${target_ver} schema=${db_schema} pre_rollback=${pre_dir} readiness=${READINESS}"
   else
-    record "rollback-done level=program target=$(basename "$target_rel")"
+    record "rollback-done level=program target=${target_ver} schema=${db_schema} readiness=${READINESS}"
   fi
 }
 

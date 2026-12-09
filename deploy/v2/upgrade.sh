@@ -59,35 +59,60 @@ refresh_units() {
   fi
 }
 
-validate_standalone_upgrade() {
-  local rel_dir etc rules_cfg prom_cfg bb_cfg snmp_up snmp_mod snmp_auth promtool_bin bb_bin snmp_bin
+# stage_standalone_etc REL DIR renders the configuration the new release
+# would install (rules, SNMP modules, Prometheus config) into DIR and checks
+# it with the release's own tools, before anything is stopped.
+stage_standalone_etc() {
+  local rel_dir stage etc promtool_bin bb_bin snmp_bin snmp_up_src
   rel_dir="$1"
+  stage="$2"
   etc="$(p "$ETC_DIR")"
-  rules_cfg="${etc}/prometheus/monitor-v2.rules.yml"
-  prom_cfg="${etc}/prometheus/prometheus.yml"
-  bb_cfg="${etc}/blackbox/config.yml"
-  snmp_up="${etc}/snmp/upstream.yml"
-  snmp_mod="${etc}/snmp/modules.yml"
-  snmp_auth="${etc}/snmp/auth.yml"
+  install -d -m 0700 "${stage}/prometheus" "${stage}/blackbox" "${stage}/snmp"
+  cp "$(pkg_asset "$rel_dir" "prometheus/monitor-v2.rules.yml")" "${stage}/prometheus/monitor-v2.rules.yml"
+  # Rendered with the real paths (it is installed as is); checked with
+  # --syntax-only because the referenced rule file is the staged copy.
+  render_template "$(pkg_asset "$rel_dir" "standalone/prometheus.yml.tmpl")" "${stage}/prometheus/prometheus.yml"
+  if [ -f "${etc}/blackbox/config.yml" ]; then
+    cp -p "${etc}/blackbox/config.yml" "${stage}/blackbox/config.yml"
+  else
+    cp "$(pkg_asset "$rel_dir" "standalone/blackbox.yml")" "${stage}/blackbox/config.yml"
+  fi
+  snmp_up_src="$(pkg_has_asset "$rel_dir" "standalone/snmp-upstream.yml" || true)"
+  if [ -n "$snmp_up_src" ]; then
+    cp "$snmp_up_src" "${stage}/snmp/upstream.yml"
+  elif [ -f "${etc}/snmp/upstream.yml" ]; then
+    cp -p "${etc}/snmp/upstream.yml" "${stage}/snmp/upstream.yml"
+  fi
+  cp "$(pkg_asset "$rel_dir" "standalone/snmp-modules.yml")" "${stage}/snmp/modules.yml"
 
   promtool_bin="${rel_dir}/bin/promtool"
-  if [ ! -x "$promtool_bin" ]; then
-    promtool_bin="$(command -v promtool || true)"
-  fi
-  if [ -n "$promtool_bin" ] && [ -x "$promtool_bin" ] && [ -f "$prom_cfg" ]; then
-    "$promtool_bin" check rules "$rules_cfg" >/dev/null || die "promtool check rules failed after upgrade"
-    "$promtool_bin" check config "$prom_cfg" >/dev/null || die "promtool check config failed after upgrade"
-  fi
-
+  [ -x "$promtool_bin" ] || promtool_bin="$(command -v promtool || true)"
+  [ -n "$promtool_bin" ] && [ -x "$promtool_bin" ] || die "promtool missing: cannot validate the new Prometheus configuration; service left running"
+  "$promtool_bin" check rules "${stage}/prometheus/monitor-v2.rules.yml" >/dev/null || die "new rules fail promtool check; service left running"
+  "$promtool_bin" check config --syntax-only "${stage}/prometheus/prometheus.yml" >/dev/null || die "new prometheus.yml fails promtool check; service left running"
   bb_bin="${rel_dir}/bin/blackbox_exporter"
-  if [ -x "$bb_bin" ] && [ -f "$bb_cfg" ]; then
-    "$bb_bin" --config.file="$bb_cfg" --config.check >/dev/null || die "blackbox_exporter config check failed after upgrade"
-  fi
-
+  "$bb_bin" --config.file="${stage}/blackbox/config.yml" --config.check >/dev/null 2>&1 || die "blackbox configuration rejected by the new exporter; service left running"
   snmp_bin="${rel_dir}/bin/snmp_exporter"
-  if [ -x "$snmp_bin" ] && [ -f "$snmp_up" ] && [ -f "$snmp_mod" ] && [ -f "$snmp_auth" ]; then
-    "$snmp_bin" --config.file="$snmp_up" --config.file="$snmp_mod" --config.file="$snmp_auth" --dry-run >/dev/null || \
-      die "snmp_exporter config dry-run failed after upgrade"
+  if [ -f "${stage}/snmp/upstream.yml" ] && [ -f "${etc}/snmp/auth.yml" ]; then
+    "$snmp_bin" --config.file="${stage}/snmp/upstream.yml" --config.file="${stage}/snmp/modules.yml" --config.file="${etc}/snmp/auth.yml" --dry-run >/dev/null 2>&1 || \
+      die "SNMP configuration rejected by the new exporter; service left running"
+  fi
+}
+
+# apply_standalone_etc DIR installs the staged files (the old ones are in the
+# etc snapshot). blackbox/config.yml and snmp/auth.yml stay as they are.
+apply_standalone_etc() {
+  local stage etc f
+  stage="$1"
+  etc="$(p "$ETC_DIR")"
+  for f in prometheus/monitor-v2.rules.yml prometheus/prometheus.yml snmp/modules.yml snmp/upstream.yml; do
+    [ -f "${stage}/${f}" ] || continue
+    cp "${stage}/${f}" "${etc}/${f}.new.$$"
+    chmod 0644 "${etc}/${f}.new.$$"
+    mv -f -- "${etc}/${f}.new.$$" "${etc}/${f}"
+  done
+  if [ "$MANAGE_USER" = "1" ] && [ "$(id -u)" -eq 0 ] && id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    chown -R "root:${SERVICE_USER}" "${etc}/prometheus" "${etc}/snmp/modules.yml"
   fi
 }
 
@@ -113,9 +138,33 @@ start_services() {
   systemctl_do start "$UNIT_NAME"
 }
 
+# restore_old ... returns the previous program, configuration and units and
+# starts them when the database is still within what the old program opens.
+restore_old() {
+  local mode old_rel old_ver old_max cur_link cfg db_now
+  mode="$1"
+  old_rel="$2"
+  old_ver="$3"
+  old_max="$4"
+  cfg="$(config_path)"
+  cur_link="$(p "$PREFIX")/current"
+  stop_services "$mode"
+  switch_link "releases/${old_ver}" "$cur_link"
+  restore_etc "$old_ver"
+  refresh_units "$old_rel" "$mode"
+  db_now="$(db_schema_version "$cfg" "" "${PKG}/bin/monitor" || true)"
+  if [ -z "$db_now" ] || [ "$db_now" -gt "$old_max" ]; then
+    journal_phase "needs_data_rollback"
+    log "ERROR: database schema ${db_now:-unknown} cannot be opened by ${old_ver} (max ${old_max}); services left stopped"
+    return 1
+  fi
+  journal_phase "restoring_old"
+  start_services "$mode" && wait_ready 90
+}
+
 main() {
-  local etc cfg cur_link old_rel old_ver mode new_ver new_rel old_schema new_schema
-  local backup_json backup_dir snmp_up_src
+  local etc cfg cur_link old_rel old_ver mode new_ver new_rel old_schema new_schema new_max old_max
+  local backup_json backup_dir stage
 
   parse_common "$@"
   if [ "${#REST[@]}" -gt 0 ]; then
@@ -124,6 +173,7 @@ main() {
   require_root
   verify_package
   acquire_deploy_lock
+  check_journal upgrade
 
   etc="$(p "$ETC_DIR")"
   cfg="$(config_path)"
@@ -150,66 +200,72 @@ main() {
   fi
 
   if [ "$DRY_RUN" = "1" ]; then
-    record "dry-run: pre-stop schema-check with ${PKG}/bin/monitor and online backup-create + backup-verify"
+    record "dry-run: pre-stop schema check, online backup-create + backup-verify, staged config validation"
     return 0
   fi
 
-  # Pre-stop validation & online verified backup BEFORE stopping the live service.
-  old_schema="$(schema_version_ro "${PKG}/bin/monitor" "$cfg" 0)" || die "pre-stop schema compatibility check failed for ${PKG}; service left running"
+  # Everything below up to stop_services only reads or adds files: a failure
+  # leaves the running service untouched.
+  new_max="$(release_max_schema "$PKG")" || die "cannot determine the schema of ${PKG}; service left running"
+  old_schema="$(db_schema_version "$cfg" "" "${PKG}/bin/monitor" "${old_rel}/bin/monitor")" || \
+    die "cannot read the database schema read-only; service left running"
+  [ "$old_schema" -le "$new_max" ] || die "database schema ${old_schema} is newer than ${new_ver} (${new_max}); service left running"
+  old_max="$(release_max_schema "$old_rel" || true)"
+  # A running release has migrated the database to the newest schema it knows.
+  [ -n "$old_max" ] || old_max="$old_schema"
+  registry_set "$old_ver" "$old_max"
+  registry_set "$new_ver" "$new_max"
+
   backup_json="$(monitor_cmd backup-create -config "$cfg")" || die "pre-stop online backup-create failed; service left running"
   backup_dir="$(json_str_from_text "$backup_json" "path" || true)"
   [ -n "$backup_dir" ] || die "backup-create did not return backup path: ${backup_json}"
   monitor_cmd backup-verify -config "$cfg" -dir "$backup_dir" >/dev/null || die "pre-stop backup-verify failed for ${backup_dir}; service left running"
 
   new_rel="$(copy_release_dir "$new_ver")"
+  if [ "$mode" = "standalone" ]; then
+    stage="$(mktemp -d)"
+    register_temp_path "$stage"
+    stage_standalone_etc "$new_rel" "$stage"
+  fi
+  snapshot_etc "$old_ver"
 
+  journal_begin upgrade "old=${old_ver}" "new=${new_ver}" "backup=${backup_dir}" "old_schema=${old_schema}" "mode=${mode}"
   stop_services "$mode"
+  journal_phase stopped
   switch_link "releases/${old_ver}" "$(p "$PREFIX")/previous"
   switch_link "releases/$(basename "$new_rel")" "$cur_link"
+  journal_phase switched
 
   if ! monitor_cmd migrate -config "$cfg" >/dev/null; then
-    log "ERROR: migration failed; rolling program symlink back to ${old_rel}"
-    switch_link "releases/${old_ver}" "$cur_link"
-    if schema_check_ro "${old_rel}/bin/monitor" "$cfg" 0 >/dev/null; then
-      refresh_units "$old_rel" "$mode"
-      start_services "$mode"
-    else
-      log "ERROR: active database is incompatible with previous release ${old_rel}; run rollback.sh --level data --backup ${backup_dir} --with-program"
+    log "ERROR: migration failed; restoring ${old_ver}"
+    if restore_old "$mode" "$old_rel" "$old_ver" "$old_max"; then
+      journal_end
+      record "upgrade-failed-restored version=${new_ver} restored=${old_ver} stage=migrate readiness=${READINESS} backup=${backup_dir}"
+      die "upgrade failed during migration; ${old_ver} restored (backup: ${backup_dir})"
     fi
-    die "upgrade failed during migration; backup at ${backup_dir}"
+    die "upgrade failed during migration and ${old_ver} cannot open the database; run rollback.sh --level data --backup ${backup_dir} --with-program --to ${old_ver}"
   fi
-
-  new_schema="$(schema_version_ro "$(monitor_bin)" "$cfg" 0)"
+  journal_phase migrated
+  new_schema="$(db_schema_version "$cfg" "" "$(monitor_bin)")" || die "cannot read schema after migration"
 
   if [ "$mode" = "standalone" ]; then
-    cp "$(pkg_asset "$new_rel" "prometheus/monitor-v2.rules.yml")" "${etc}/prometheus/monitor-v2.rules.yml"
-    chmod 0644 "${etc}/prometheus/monitor-v2.rules.yml"
-    snmp_up_src="$(pkg_has_asset "$new_rel" "standalone/snmp-upstream.yml" || true)"
-    if [ -n "$snmp_up_src" ]; then
-      cp "$snmp_up_src" "${etc}/snmp/upstream.yml"
-      chmod 0644 "${etc}/snmp/upstream.yml"
-    fi
-    cp "$(pkg_asset "$new_rel" "standalone/snmp-modules.yml")" "${etc}/snmp/modules.yml"
-    chmod 0644 "${etc}/snmp/modules.yml"
-    validate_standalone_upgrade "$new_rel"
+    apply_standalone_etc "$stage"
+    journal_phase config_applied
   fi
-
   refresh_units "$new_rel" "$mode"
 
   if ! (start_services "$mode" && wait_ready 90); then
-    log "ERROR: new release failed readiness check; attempting rollback"
-    stop_services "$mode"
-    switch_link "releases/${old_ver}" "$cur_link"
-    if schema_check_ro "${old_rel}/bin/monitor" "$cfg" 0 >/dev/null; then
-      refresh_units "$old_rel" "$mode"
-      if start_services "$mode" && wait_ready 90; then
-        die "upgrade failed health check; restored previous release ${old_rel} (backup: ${backup_dir})"
-      fi
+    log "ERROR: ${new_ver} failed its readiness check; restoring ${old_ver}"
+    if restore_old "$mode" "$old_rel" "$old_ver" "$old_max"; then
+      journal_end
+      record "upgrade-failed-restored version=${new_ver} restored=${old_ver} stage=readiness readiness=${READINESS} backup=${backup_dir}"
+      die "upgrade failed its readiness check; ${old_ver} restored (backup: ${backup_dir})"
     fi
-    die "upgrade failed health check and DB schema (${new_schema}) cannot auto-downgrade cleanly; run rollback.sh --level data --backup ${backup_dir} --with-program"
+    die "upgrade failed its readiness check and schema ${new_schema} is newer than ${old_ver} supports; run rollback.sh --level data --backup ${backup_dir} --with-program --to ${old_ver}"
   fi
 
-  record "upgrade-done version=${new_ver} mode=${mode} schema=${old_schema}->${new_schema} backup=${backup_dir}"
+  journal_end
+  record "upgrade-done version=${new_ver} mode=${mode} schema=${old_schema}->${new_schema} readiness=${READINESS} backup=${backup_dir}"
 }
 
 main "$@"

@@ -506,11 +506,23 @@ installed_deploy_mode() {
   fi
 }
 
+# READINESS records whether readiness was actually verified. Without systemd
+# the scripts do not start the services, so readiness is NOT VERIFIED and is
+# recorded as such instead of being reported as passed.
+# shellcheck disable=SC2034 # read by the sourcing scripts
+READINESS="verified"
+
 wait_http_url() {
   local url timeout deadline now code
   url="$1"
   timeout="${2:-60}"
-  if [ "$DRY_RUN" = "1" ] || [ "$USE_SYSTEMD" = "0" ]; then
+  if [ "$DRY_RUN" = "1" ]; then
+    return 0
+  fi
+  if [ "$USE_SYSTEMD" = "0" ]; then
+    # shellcheck disable=SC2034
+    READINESS="not_verified"
+    log "readiness NOT VERIFIED for ${url}: --no-systemd, services were not started by this script"
     return 0
   fi
   command -v curl >/dev/null 2>&1 || die "curl is required to verify readiness of $url"
@@ -598,4 +610,206 @@ render_template() {
     -e "s|@BLACKBOX_LISTEN@|${esc_bb}|g" \
     -e "s|@SNMP_LISTEN@|${esc_snmp}|g" \
     "$src" >"$dst"
+}
+
+# ---------------------------------------------------------------------------
+# Deploy state: interruption journal, schema registry and config snapshots.
+# Everything lives under DATA_DIR/deploy-state (0700) and survives upgrades.
+
+state_dir() {
+  printf '%s/deploy-state\n' "$(p "$DATA_DIR")"
+}
+
+journal_file() {
+  printf '%s/inflight\n' "$(state_dir)"
+}
+
+# journal_begin OP KEY=VALUE... records an operation that changes the running
+# system. It is removed only when the operation finishes (successfully or
+# with a completed automatic recovery); an interrupted operation leaves it,
+# and the next run refuses to continue until it is recovered.
+journal_begin() {
+  local op dir
+  op="$1"
+  shift
+  [ "$DRY_RUN" = "1" ] && return 0
+  dir="$(state_dir)"
+  install -d -m 0700 "$dir"
+  {
+    printf 'op=%s\n' "$op"
+    printf 'started=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf 'pid=%s\n' "$$"
+    printf '%s\n' "$@"
+    printf 'phase=started\n'
+  } >"$(journal_file).tmp"
+  mv -f -- "$(journal_file).tmp" "$(journal_file)"
+}
+
+journal_phase() {
+  [ "$DRY_RUN" = "1" ] && return 0
+  [ -f "$(journal_file)" ] || return 0
+  printf 'phase=%s\n' "$1" >>"$(journal_file)"
+  record "journal phase=$1"
+  # Fault injection for the interruption tests: the operation dies exactly
+  # as a power loss or kill -9 at this phase would leave it.
+  if [ -n "${MONITOR_V2_DEPLOY_KILL_AT:-}" ] && [ "${MONITOR_V2_DEPLOY_KILL_AT}" = "$1" ]; then
+    kill -9 "$$"
+  fi
+}
+
+journal_end() {
+  [ "$DRY_RUN" = "1" ] && return 0
+  rm -f -- "$(journal_file)"
+}
+
+journal_get() {
+  local key
+  key="$1"
+  [ -f "$(journal_file)" ] || return 1
+  sed -n "s/^${key}=//p" "$(journal_file)" | tail -n1
+}
+
+# check_journal OP: refuses when an earlier operation was interrupted, unless
+# OP is allowed to resume it (install resumes install; rollback is the
+# recovery path for everything).
+check_journal() {
+  local op prev phase
+  op="$1"
+  [ -f "$(journal_file)" ] || return 0
+  prev="$(journal_get op || true)"
+  phase="$(journal_get phase || true)"
+  if [ "$op" = "rollback" ] || { [ "$op" = "install" ] && [ "$prev" = "install" ]; }; then
+    log "resuming after interrupted ${prev} (phase=${phase})"
+    return 0
+  fi
+  log "an earlier ${prev} was interrupted at phase=${phase}:"
+  sed 's/^/[monitor-v2]   /' "$(journal_file)" >&2
+  die "recover first: rollback.sh --level program --to <old release>, or rollback.sh --level data --backup <backup> --with-program --to <old release> (both clear the journal on success)"
+}
+
+registry_file() {
+  printf '%s/schema-registry\n' "$(state_dir)"
+}
+
+# registry_set VERSION SCHEMA remembers the highest schema a release runs on.
+registry_set() {
+  local ver schema f
+  ver="$1"
+  schema="$2"
+  [ "$DRY_RUN" = "1" ] && return 0
+  install -d -m 0700 "$(state_dir)"
+  f="$(registry_file)"
+  touch "$f"
+  grep -v "^${ver} " "$f" >"${f}.tmp" || true
+  printf '%s %s\n' "$ver" "$schema" >>"${f}.tmp"
+  mv -f -- "${f}.tmp" "$f"
+}
+
+registry_get() {
+  local f
+  f="$(registry_file)"
+  [ -f "$f" ] || return 1
+  awk -v v="$1" '$1 == v { print $2 }' "$f" | tail -n1
+}
+
+# release_max_schema REL prints the newest schema the release's program can
+# open: its own schema-check, else the release metadata, else the registry.
+# Unknown is an error: callers refuse instead of guessing.
+release_max_schema() {
+  local rel out v
+  rel="$1"
+  # Probe the program against a database path that does not exist: no file
+  # is created and only binary_schema is of interest.
+  out="$(MONITOR_DATA_DIR="$(state_dir)/.probe-absent-$$" "${rel}/bin/monitor" schema-check -allow-missing 2>/dev/null || true)"
+  v="$(json_int_from_text "$out" "binary_schema" || true)"
+  if [ -z "$v" ] && [ -f "${rel}/docs/RELEASE" ]; then
+    v="$(sed -n 's/^schema=\([0-9][0-9]*\)$/\1/p' "${rel}/docs/RELEASE" | head -n1)"
+  fi
+  if [ -z "$v" ]; then
+    v="$(registry_get "$(basename "$rel")" || true)"
+  fi
+  [ -n "$v" ] || return 1
+  printf '%s\n' "$v"
+}
+
+# sqlite_header_user_version FILE reads PRAGMA user_version from the database
+# header without opening it (offset 60, big-endian). Only valid when no WAL
+# holds newer pages: a non-empty -wal file makes it unknown.
+sqlite_header_user_version() {
+  local db wal
+  db="$1"
+  wal="${db}-wal"
+  [ -f "$db" ] || return 1
+  if [ -s "$wal" ]; then
+    return 1
+  fi
+  od -An -tu1 -j60 -N4 "$db" | awk 'NF == 4 { print $1 * 16777216 + $2 * 65536 + $3 * 256 + $4 }'
+}
+
+# db_schema_version CFG [DATA_OVERRIDE] [BIN...] prints the schema of the
+# database read-only: through the first given binary that has schema-check,
+# else from the file header. Never runs migrate.
+db_schema_version() {
+  local cfg data_override bin out v dbfile
+  cfg="$1"
+  data_override="$2"
+  shift 2
+  for bin in "$@"; do
+    [ -x "$bin" ] || continue
+    out="$(run_monitor_bin "$bin" "$data_override" schema-check -config "$cfg" 2>/dev/null || true)"
+    v="$(json_int_from_text "$out" "schema_version" || true)"
+    if [ -n "$v" ]; then
+      printf '%s\n' "$v"
+      return 0
+    fi
+  done
+  if [ -n "$data_override" ]; then
+    dbfile="${data_override}/monitor.db"
+  else
+    dbfile="$(p "$DATA_DIR")/monitor.db"
+  fi
+  sqlite_header_user_version "$dbfile"
+}
+
+# snapshot_etc VERSION copies the configuration a release runs with, so a
+# rollback to that release restores it (an older program may reject newer
+# config fields). SNMP credentials are not copied.
+snapshot_etc() {
+  local ver etc dst f
+  ver="$1"
+  [ "$DRY_RUN" = "1" ] && return 0
+  etc="$(p "$ETC_DIR")"
+  dst="$(state_dir)/etc-${ver}"
+  install -d -m 0700 "$(state_dir)"
+  rm -rf -- "${dst}.tmp"
+  install -d -m 0700 "${dst}.tmp"
+  for f in config.json monitor.json infra.json v2-scrape.env prometheus/prometheus.yml prometheus/monitor-v2.rules.yml \
+    blackbox/config.yml snmp/upstream.yml snmp/modules.yml; do
+    if [ -f "${etc}/${f}" ]; then
+      install -d -m 0700 "$(dirname "${dst}.tmp/${f}")"
+      cp -p -- "${etc}/${f}" "${dst}.tmp/${f}"
+    fi
+  done
+  rm -rf -- "$dst"
+  mv -T -- "${dst}.tmp" "$dst"
+}
+
+has_etc_snapshot() {
+  [ -f "$(state_dir)/etc-${1}/config.json" ]
+}
+
+# restore_etc VERSION puts the snapshot of VERSION back (the current files
+# were snapshotted under the current version first by the caller).
+restore_etc() {
+  local ver etc src f
+  ver="$1"
+  [ "$DRY_RUN" = "1" ] && return 0
+  etc="$(p "$ETC_DIR")"
+  src="$(state_dir)/etc-${ver}"
+  (cd "$src" && find . -type f) | while IFS= read -r f; do
+    f="${f#./}"
+    install -d "$(dirname "${etc}/${f}")"
+    cp -p -- "${src}/${f}" "${etc}/${f}.restore.$$"
+    mv -f -- "${etc}/${f}.restore.$$" "${etc}/${f}"
+  done
 }

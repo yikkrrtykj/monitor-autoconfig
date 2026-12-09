@@ -142,7 +142,7 @@ install_units() {
 }
 
 main() {
-  local mode ver etc data cfg prom_cfg rules_cfg bb_cfg snmp_mod snmp_auth snmp_up_src scrape_env
+  local mode ver etc data cfg prom_cfg rules_cfg bb_cfg snmp_mod snmp_auth snmp_up_src scrape_env max_schema db_schema
 
   parse_common "$@"
   if [ "${#REST[@]}" -gt 0 ]; then
@@ -157,10 +157,14 @@ main() {
   fi
 
   acquire_deploy_lock
+  check_journal install
   ensure_service_user
 
   ver="$(package_version "$PKG")"
+  # install_release_dir refuses another installed version and stages the
+  # release atomically, so the journal starts after it.
   install_release_dir "$ver"
+  journal_begin install "version=${ver}" "mode=${mode}"
 
   etc="$(p "$ETC_DIR")"
   data="$(p "$DATA_DIR")"
@@ -258,7 +262,11 @@ main() {
     if ! service_active; then
       monitor_cmd migrate -config "$cfg" >/dev/null
     fi
-    schema_check_ro "$(monitor_bin)" "$cfg" 0 >/dev/null
+    max_schema="$(release_max_schema "$(p "$PREFIX")/current")" || die "cannot determine the schema of release ${ver}"
+    db_schema="$(db_schema_version "$cfg" "" "$(monitor_bin)")" || die "cannot read the database schema after migration"
+    [ "$db_schema" = "$max_schema" ] || die "database schema ${db_schema} does not match release ${ver} (${max_schema})"
+    registry_set "$ver" "$max_schema"
+    snapshot_etc "$ver"
   fi
 
   install_units "$mode"
@@ -277,7 +285,8 @@ main() {
   systemctl_do enable --now "$UNIT_NAME"
   wait_ready 60
 
-  record "install-done version=${ver} mode=${mode} notifications_enabled=false"
+  journal_end
+  record "install-done version=${ver} mode=${mode} schema=${db_schema:-dry-run} readiness=${READINESS} notifications_enabled=false"
 }
 
 main "$@"
