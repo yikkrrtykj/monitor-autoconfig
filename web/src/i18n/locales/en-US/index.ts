@@ -372,6 +372,7 @@ const enUS: Messages = {
       notifications_disabled: "Notifications disabled at instance level",
       interrupted_in_flight: "Interrupted in flight (restart recovery)",
       lease_expired: "Delivery lease expired",
+      transport_ambiguous: "Connection broke after the request was sent (may have been delivered; not retried)",
       persist_after_send: "Persistence failed after send",
       lifecycle_unavailable: "Workspace lifecycle unavailable",
       lifecycle_changed: "Workspace lifecycle generation changed",

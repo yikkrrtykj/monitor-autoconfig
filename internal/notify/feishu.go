@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -282,8 +284,14 @@ func (s *HTTPSender) Post(ctx context.Context, ep Endpoint, signSecret string, c
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return &DeliveryError{Code: "redirect_refused"}
 	}
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+	switch {
+	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable:
+		// Explicit back-pressure: the request was refused, not processed.
 		return &DeliveryError{Code: fmt.Sprintf("http_%d", resp.StatusCode), Retry: true}
+	case resp.StatusCode >= 500:
+		// Any other 5xx (500, 502, 504, ...) may come from a gateway after the
+		// bot already accepted the message; a blind retry could duplicate it.
+		return &DeliveryError{Code: fmt.Sprintf("http_%d", resp.StatusCode), Uncertain: true}
 	}
 	if resp.StatusCode != http.StatusOK {
 		return &DeliveryError{Code: fmt.Sprintf("http_%d", resp.StatusCode)}
@@ -320,24 +328,43 @@ func feishuResult(data []byte) error {
 	return &DeliveryError{Code: "feishu_" + strconv.Itoa(code)}
 }
 
+// classifyTransport separates errors that provably happened before the
+// request left this host (DNS, dial, TLS handshake, proxy CONNECT: safe to
+// retry) from everything else. A timeout, cancellation, reset or EOF after
+// the connection was established may follow a request Feishu already
+// received, so it is Uncertain and never retried automatically: internal
+// deduplication covers attempts, not external receipt.
 func classifyTransport(err error) error {
-	var ne net.Error
-	switch {
-	case errors.Is(err, context.Canceled):
-		return &DeliveryError{Code: "cancelled", Uncertain: true}
-	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()):
-		return &DeliveryError{Code: "timeout", Uncertain: true}
-	}
+	var (
+		dnsErr  *net.DNSError
+		opErr   *net.OpError
+		recErr  tls.RecordHeaderError
+		certErr *tls.CertificateVerificationError
+		uaErr   x509.UnknownAuthorityError
+		hostErr x509.HostnameError
+		invErr  x509.CertificateInvalidError
+	)
 	msg := err.Error()
 	switch {
-	case strings.Contains(msg, "x509") || strings.Contains(msg, "tls"):
-		return &DeliveryError{Code: "tls", Retry: true}
-	case strings.Contains(msg, "no such host"):
+	case errors.As(err, &dnsErr) || strings.Contains(msg, "no such host"):
 		return &DeliveryError{Code: "dns", Retry: true}
-	case strings.Contains(msg, "proxy"):
+	case (errors.As(err, &opErr) && opErr.Op == "dial") || strings.Contains(msg, "dial tcp") || strings.Contains(msg, "connection refused"):
+		return &DeliveryError{Code: "connect", Retry: true}
+	case strings.Contains(msg, "proxyconnect"):
 		return &DeliveryError{Code: "proxy", Retry: true}
+	case errors.As(err, &certErr) || errors.As(err, &uaErr) || errors.As(err, &hostErr) || errors.As(err, &invErr) ||
+		errors.As(err, &recErr) || strings.Contains(msg, "tls: ") || strings.Contains(msg, "x509"):
+		return &DeliveryError{Code: "tls", Retry: true}
+	case errors.Is(err, context.Canceled):
+		return &DeliveryError{Code: "cancelled", Uncertain: true}
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &opErr) && opErr.Timeout()):
+		return &DeliveryError{Code: "timeout", Uncertain: true}
 	}
-	return &DeliveryError{Code: "connect", Retry: true}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return &DeliveryError{Code: "timeout", Uncertain: true}
+	}
+	return &DeliveryError{Code: "transport_ambiguous", Uncertain: true}
 }
 
 // Refuse is the shadow-mode transport: nothing leaves the process.

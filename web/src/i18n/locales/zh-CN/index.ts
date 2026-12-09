@@ -372,6 +372,7 @@ const zhCN = {
       notifications_disabled: "实例通知开关未启用",
       interrupted_in_flight: "发送过程中重启中断（状态待核对）",
       lease_expired: "投递租约超时（未自动重发）",
+      transport_ambiguous: "连接在请求发出后中断（可能已送达，未自动重发）",
       persist_after_send: "发送后状态落库失败",
       lifecycle_unavailable: "Workspace 生命周期不可用",
       lifecycle_changed: "Workspace 生命周期代际已变更",

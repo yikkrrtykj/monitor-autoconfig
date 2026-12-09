@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -239,7 +240,9 @@ func TestHTTPSenderClassifiesWithoutLeakingToken(t *testing.T) {
 		uncertain bool
 	}{
 		{resp(302, ""), nil, "redirect_refused", false, false},
-		{resp(500, ""), nil, "http_500", true, false},
+		{resp(500, ""), nil, "http_500", false, true},
+		{resp(503, ""), nil, "http_503", true, false},
+		{resp(502, ""), nil, "http_502", false, true},
 		{resp(429, ""), nil, "http_429", true, false},
 		{resp(400, ""), nil, "http_400", false, false},
 		{resp(200, `{"code":19021,"msg":"sign match fail"}`), nil, "feishu_19021", false, false},
@@ -249,6 +252,9 @@ func TestHTTPSenderClassifiesWithoutLeakingToken(t *testing.T) {
 		{nil, errors.New(`Post "https://open.feishu.cn/open-apis/bot/v2/hook/SECRET-TOKEN-123": dial tcp: connection refused`), "connect", true, false},
 		{nil, context.DeadlineExceeded, "timeout", false, true},
 		{nil, context.Canceled, "cancelled", false, true},
+		{nil, io.ErrUnexpectedEOF, "transport_ambiguous", false, true},
+		{nil, errors.New("read tcp 10.0.0.1:5000->1.2.3.4:443: read: connection reset by peer"), "transport_ambiguous", false, true},
+		{nil, &net.DNSError{Err: "no such host", Name: "open.feishu.cn", IsNotFound: true}, "dns", true, false},
 	}
 	for _, c := range cases {
 		next, nextErr = []*http.Response{c.resp}, c.err
