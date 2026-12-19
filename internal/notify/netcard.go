@@ -38,6 +38,7 @@ var netText = map[string]map[string]string{
 		"moves": "🔁 %s 秒移动次数：%s 次", "hint": "🧭 判断", "errdisable": "🟠 状态：Err-disable",
 		"recovered": "🟢 状态：已恢复", "took": "⏳ 恢复耗时", "unparsed": "未解析到", "unknown": "未知",
 		"flap_reason":  "MAC flap（MAC地址漂移）",
+		"flap_table":   "MAC flap（MAC地址漂移，交换机 MAC 表连续几次读到端口在变）",
 		"hint_jump":    "关键网关 MAC 在正常上联和其他接口之间移动，可能存在二层环路、错误跳线或网关双主。",
 		"hint_gateway": "关键网关 MAC 在统计窗口内频繁移动；若两端都是正常 HA 上联，先核对主备切换，否则检查二层环路、错误跳线或网关双主。",
 		"hint_mac":     "同一个 MAC 在两个接口之间频繁学习，常见于二层环路、无线桥接、AP Mesh/第二网口或错误跳线。",
@@ -50,6 +51,7 @@ var netText = map[string]map[string]string{
 		"moves": "🔁 Moves in %s s: %s", "hint": "🧭 Assessment", "errdisable": "🟠 Status: err-disabled",
 		"recovered": "🟢 Status: recovered", "took": "⏳ Recovered after", "unparsed": "not parsed", "unknown": "unknown",
 		"flap_reason":  "MAC flap",
+		"flap_table":   "MAC flap (the switch's MAC table showed the port changing read after read)",
 		"hint_jump":    "A critical gateway MAC moved between its normal uplink and another port: likely a layer 2 loop, a wrong patch or a dual-active gateway.",
 		"hint_gateway": "A critical gateway MAC moved often within the window; if both ends are normal HA uplinks, check the failover, otherwise a layer 2 loop, a wrong patch or a dual-active gateway.",
 		"hint_mac":     "The same MAC is learned on two ports in turn, usually a layer 2 loop, a wireless bridge, an AP mesh / second port or a wrong patch.",
@@ -104,7 +106,11 @@ func netCard(m Message, lang, colon string, duration string) (title string, line
 		line(t["local"], port+" / VLAN "+d("local_vlan"))
 		line(t["peer"], strings.TrimSpace(d("peer_device")+" "+d("peer_port"))+" / VLAN "+d("peer_vlan"))
 	case ClassNetMACFlap, ClassNetGatewayMAC:
-		line(t["reason"], t["flap_reason"])
+		if m.Detail["source"] == "mac_table" {
+			line(t["reason"], t["flap_table"])
+		} else {
+			line(t["reason"], t["flap_reason"])
+		}
 		line(t["mac"], d("mac"))
 		line(t["vlan"], d("vlan"))
 		if n, u := d("normal_port"), d("abnormal_port"); n != "" && u != "" {

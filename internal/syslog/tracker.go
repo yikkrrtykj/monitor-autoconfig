@@ -63,9 +63,13 @@ type active struct {
 	normal, unusual string
 	moves           int
 	window          time.Duration
-	started, last   time.Time
-	recovering      time.Time // port came up (zero: not recovering)
-	recovered       time.Time // zero: open
+	// fromTable: the flap was seen in the forwarding table, not in a log;
+	// quiet then follows the table's read period.
+	fromTable     bool
+	quiet         time.Duration
+	started, last time.Time
+	recovering    time.Time // port came up (zero: not recovering)
+	recovered     time.Time // zero: open
 }
 
 type pending struct {
@@ -299,6 +303,48 @@ func (t *Tracker) flapLocked(ws, host string, ev Event, cfg Config, now time.Tim
 	t.fireLocked(ws, host, ev, now, f)
 }
 
+// ObserveTableFlap evaluates a MAC flap seen in host's forwarding table
+// (the collector's MACFlap): read after read the MAC moved, so it fires at
+// once under the same key as the switch's MACFLAP log, and recovers after
+// quiet without a further move (never sooner than Quiet). A gateway MAC
+// moving between its uplink and another port is a gateway MAC alert, as
+// for the log.
+func (t *Tracker) ObserveTableFlap(ws, host, mac, vlan, from, to string, moves int, window, quiet time.Duration, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.flushLocked(now)
+	cfg := t.configs[ws]
+	if !cfg.enabled(KindMACFlap) {
+		return
+	}
+	ev := Event{Kind: KindMACFlap, MAC: FormatMAC(mac), VLAN: vlan, PortA: from, PortB: to}
+	uplinks := map[string]bool{}
+	for _, p := range cfg.UplinkPorts {
+		if n := NormalizeIface(p); n != "" {
+			uplinks[n] = true
+		}
+	}
+	gateway := false
+	for _, g := range cfg.GatewayMACs {
+		if n := NormalizeMAC(mac); n != "" && NormalizeMAC(g) == n {
+			gateway = true
+		}
+	}
+	f := &flapInfo{gateway: gateway, moves: moves, window: window}
+	if gateway {
+		switch a, b := uplinks[NormalizeIface(from)], uplinks[NormalizeIface(to)]; {
+		case a && !b:
+			f.normal, f.unusual = from, to
+		case b && !a:
+			f.normal, f.unusual = to, from
+		}
+	}
+	t.fireLocked(ws, host, ev, now, f)
+	if a := t.actives[ws+"|"+eventKey(host, ev, gateway)]; a != nil && a.last.Equal(now) {
+		a.fromTable, a.quiet = true, max(quiet, Quiet)
+	}
+}
+
 // moveHist is one MAC's recent moves, kept for its Workspace's window.
 type moveHist struct {
 	ws     string
@@ -348,6 +394,7 @@ func (t *Tracker) fireLocked(ws, host string, ev Event, now time.Time, flap *fla
 		t.actives[ws+"|"+key] = a
 	}
 	a.ev, a.last, a.recovering = ev, now, time.Time{}
+	a.fromTable, a.quiet = false, 0
 	if flap != nil {
 		a.gateway, a.normal, a.unusual, a.moves, a.window = flap.gateway, flap.normal, flap.unusual, flap.moves, flap.window
 	}
@@ -400,7 +447,7 @@ func (t *Tracker) flushLocked(now time.Time) {
 			}
 		case !a.recovering.IsZero() && now.Sub(a.recovering) >= RecoverStable:
 			a.recovered = now
-		case quietRecovery(a.ev.Kind) && now.Sub(a.last) >= Quiet:
+		case quietRecovery(a.ev.Kind) && now.Sub(a.last) >= max(Quiet, a.quiet):
 			a.recovered = now
 		}
 	}
@@ -438,6 +485,8 @@ const (
 	DetailUnusual    = "abnormal_port"
 	DetailMoves      = "moves"
 	DetailWindow     = "window_seconds"
+	// DetailSource is "mac_table" for a flap seen in the forwarding table.
+	DetailSource = "source"
 )
 
 func (a *active) class() string {
@@ -480,6 +529,9 @@ func (a *active) detail() map[string]string {
 	if a.moves > 0 {
 		d[DetailMoves] = strconv.Itoa(a.moves)
 		d[DetailWindow] = strconv.Itoa(int(a.window / time.Second))
+	}
+	if a.fromTable {
+		d[DetailSource] = "mac_table"
 	}
 	return d
 }

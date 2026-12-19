@@ -406,3 +406,48 @@ func TestFlapHistoryReachesTheLargestThreshold(t *testing.T) {
 		t.Fatalf("signals = %+v", s)
 	}
 }
+
+// A flap seen in the forwarding table fires at once under the log's key,
+// says where it came from, waits its own quiet time before recovering,
+// and a gateway MAC leaving its uplink is a gateway alert. A disabled kind
+// is ignored.
+func TestTableFlap(t *testing.T) {
+	tr := NewTracker()
+	c := &clock{time.Unix(1_800_000_000, 0)}
+	tr.ObserveTableFlap(ws, host, "00:11:22:33:44:55", "10", "Gi1/0/3", "Gi1/0/48", 3, 30*time.Second, 15*time.Minute, c.now)
+	sigs := tr.Signals(ws, c.now, nil)
+	if len(sigs) != 1 || sigs[0].Class != notify.ClassNetMACFlap || sigs[0].Detail["source"] != "mac_table" ||
+		sigs[0].Detail["moves"] != "3" || sigs[0].Detail["window_seconds"] != "30" || sigs[0].Detail["port_a"] != "Gi1/0/3" {
+		t.Fatalf("table flap: %+v", sigs)
+	}
+	// The same MAC in a log is the same alert, not a second one.
+	tr.Observe(ws, host, lineFlap, c.now)
+	tr.Observe(ws, host, lineFlap, c.now)
+	tr.Observe(ws, host, lineFlap, c.now)
+	if s := tr.Signals(ws, c.now, nil); len(s) != 1 || s[0].Detail["source"] != "" {
+		t.Fatalf("log and table: %+v", s)
+	}
+	// Table only: no recovery after Quiet, only after its own quiet time.
+	tr = NewTracker()
+	tr.ObserveTableFlap(ws, host, "00:11:22:33:44:55", "10", "Gi1/0/3", "Gi1/0/48", 3, 15*time.Minute, 15*time.Minute, c.now)
+	if s := tr.Signals(ws, c.add(Quiet), nil); s[0].Status != notify.StatusProblem {
+		t.Fatal("a table flap recovered before its quiet time")
+	}
+	if s := tr.Signals(ws, c.add(15*time.Minute), nil); s[0].Status != notify.StatusOK {
+		t.Fatal("a table flap did not recover after its quiet time")
+	}
+	// Gateway MAC from its uplink to another port.
+	tr = NewTracker()
+	tr.Configure(ws, Config{GatewayMACs: []string{"0011.2233.4455"}, UplinkPorts: []string{"GigabitEthernet1/0/48"}})
+	tr.ObserveTableFlap(ws, host, "00:11:22:33:44:55", "10", "Gi1/0/48", "Gi1/0/3", 3, 30*time.Second, 3*time.Minute, c.now)
+	if s := tr.Signals(ws, c.now, nil); len(s) != 1 || s[0].Class != notify.ClassNetGatewayMAC || s[0].Detail["normal_port"] != "Gi1/0/48" || s[0].Detail["abnormal_port"] != "Gi1/0/3" {
+		t.Fatalf("gateway: %+v", s)
+	}
+	// MAC flaps turned off for the Workspace.
+	tr = NewTracker()
+	tr.Configure(ws, Config{Kinds: []string{KindErrDisable}})
+	tr.ObserveTableFlap(ws, host, "00:11:22:33:44:55", "10", "Gi1/0/3", "Gi1/0/48", 3, 30*time.Second, 3*time.Minute, c.now)
+	if len(tr.Signals(ws, c.now, nil)) != 0 {
+		t.Fatal("a disabled kind alerted")
+	}
+}

@@ -94,10 +94,14 @@ type Engine struct {
 	seatPorts    map[string]seatDevicePorts // ws|address -> discovered ifAlias seat ports
 	stacks       map[string]StackStatus     // ws|address -> latest StackWise read
 	optics       map[string]OpticsStatus    // ws|address -> latest optical power read
-	counters     map[string]int64           // fixed counter names
-	gaps         map[string]int64           // evidence gaps by fixed reason
-	verdicts     map[string]int64           // boot epoch verdicts
-	qualities    map[string]int64           // intake qualities submitted
+	fdbLast      map[string]*fdbPorts       // ws|address -> last forwarding table (MAC flaps)
+	fdbStreaks   map[string]*fdbStreak      // ws|address|mac|fdb -> consecutive moves
+	ifNames      map[string]map[int]string  // ws|address -> ifIndex -> ifName
+	macFlap      MACFlapSink
+	counters     map[string]int64 // fixed counter names
+	gaps         map[string]int64 // evidence gaps by fixed reason
+	verdicts     map[string]int64 // boot epoch verdicts
+	qualities    map[string]int64 // intake qualities submitted
 	dispositions map[string]int64
 	staleReasons map[string]int64 // refused refreshes by fixed reason
 }
@@ -152,7 +156,8 @@ func NewEngine(d Deps) *Engine {
 		panic(err) // crypto/rand failure is unrecoverable
 	}
 	return &Engine{d: d, credKey: key, active: map[string]Workspace{}, plan: PlanStatus{State: "none"}, submitted: map[string]obsMemo{},
-		linkMemo: map[string]linkMemo{}, seatPorts: map[string]seatDevicePorts{}, stacks: map[string]StackStatus{}, optics: map[string]OpticsStatus{}, counters: map[string]int64{}, gaps: map[string]int64{},
+		linkMemo: map[string]linkMemo{}, seatPorts: map[string]seatDevicePorts{}, stacks: map[string]StackStatus{}, optics: map[string]OpticsStatus{},
+		fdbLast: map[string]*fdbPorts{}, fdbStreaks: map[string]*fdbStreak{}, ifNames: map[string]map[int]string{}, counters: map[string]int64{}, gaps: map[string]int64{},
 		verdicts: map[string]int64{}, qualities: map[string]int64{}, dispositions: map[string]int64{}}
 }
 
@@ -275,6 +280,7 @@ func (e *Engine) forgetTargetLocked(ws, address string) {
 	e.d.Epochs.Forget(key)
 	e.d.FDB.Forget(ws, address)
 	e.d.ARP.Forget(ws, address)
+	e.forgetFDBMovesLocked(key)
 }
 
 // forgetLostCapsLocked drops what a kept target cached through a
@@ -294,6 +300,7 @@ func (e *Engine) forgetLostCapsLocked(ws string, old, cur Target) {
 	}
 	if lost(snmp.CapFDB) {
 		e.d.FDB.Forget(ws, addr)
+		e.forgetFDBMovesLocked(ws + "|" + addr)
 	}
 	if lost(snmp.CapARP) {
 		e.d.ARP.Forget(ws, addr)
@@ -486,6 +493,7 @@ func (e *Engine) runInventory(ctx context.Context, info sched.RunInfo, ws string
 	defer end()
 	address := t.Address.String()
 	e.recordStack(ws, address, r)
+	e.rememberIfNames(ws, address, r)
 	e.recordOptics(ws, address, r)
 	e.seedEpoch(sub, ws, address)
 	// B2-R03: the WAN evidence is handed over only after this run's
@@ -737,6 +745,15 @@ func (e *Engine) publishFDB(ctx context.Context, info sched.RunInfo, ws string, 
 		e.d.FDB.ForgetWorkspace(ws)
 		out.Status, out.ErrorCategory = sched.StatusCanceled, "workspace_inactive"
 		return out, attr, false
+	}
+	// Every accepted read is compared; only a whole table (complete or
+	// truly empty) replaces what was seen before.
+	if !res.Rejected && !res.Late && (sec.Usable() || len(r.FDB) > 0) {
+		period := t.FDBPeriod
+		if t.SeatFDB {
+			period = SeatFDBPeriod
+		}
+		e.trackFDBMoves(ws, address, attr, r.Finished, r.FDB, sec.Usable(), period)
 	}
 	switch {
 	case res.Rejected:

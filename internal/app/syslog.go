@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"github.com/yikkrrtykj/monitor-autoconfig/internal/collect"
 	"net/netip"
 	"time"
 
@@ -45,6 +46,11 @@ func (a *App) newSyslog() {
 	}
 	if a.Collection != nil {
 		rt.readPorts = a.Collection.PortStates
+		// A flap seen in a switch's forwarding table alerts under the same
+		// key as its MACFLAP log, so a lost log does not hide a loop.
+		a.Collection.SetMACFlapSink(func(ws, host string, f collect.MACFlap, at time.Time) {
+			rt.Tracker.ObserveTableFlap(ws, host, f.MAC, f.VLAN, f.PortA, f.PortB, f.Moves, f.Window, f.Quiet, at)
+		})
 	}
 	a.Syslog = rt
 }
